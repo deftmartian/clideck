@@ -119,27 +119,9 @@ try {
     prevented && stopped && ws.sent.filter((m) => m.type === "input").length === 1
       && ws.last("input")?.data === pastePayload(longPaste));
 
-  ws.clear(); prevented = false; stopped = false;
-  const shot = { name: "image.png", type: "image/png", size: 10 };
-  document.getElementById("term")._fire("paste", {
-    target: terminal.textarea,
-    clipboardData: { files: [shot], getData: () => "" },
-    preventDefault: () => { prevented = true; },
-    stopPropagation: () => { stopped = true; },
-  });
-  await sleep(5);
-  ok("a pasted file uploads to the active session like a terminal drop",
-    prevented && stopped && uploads.length === 1 && /sessionId=A&name=image\.png/.test(uploads[0].url) && uploads[0].body === shot);
-  ok("the uploaded path is pasted, not sent", ws.last("input")?.data === pastePayload("/a/image.png"));
-
-  ws.clear(); uploads.length = 0;
-  document.getElementById("term")._fire("paste", {
-    target: terminal.textarea,
-    clipboardData: { files: [{ name: "bundle.zip", type: "application/zip", size: 10 }], getData: () => "" },
-    preventDefault: () => {}, stopPropagation: () => {},
-  });
-  await sleep(5);
-  ok("a pasted archive is refused like a dropped one", uploads.length === 0 && !ws.last("input"));
+  // Fork: pasted files never reach terminal.js. fork-clipboard.js intercepts them in the capture phase and
+  // stages them in the attachment tray, so upstream's upload-and-paste checks for files do not apply here.
+  const shot = { name: "image.png", type: "image/png", size: 10 };   // still used by the rich-clipboard checks below
 
   for (const bracketed of [true, false]) {
     store.applyEvent(snapshot(bracketed)); ws.clear(); uploads.length = 0;
@@ -156,51 +138,7 @@ try {
         : !prevented && !stopped && !ws.last("input")));
   }
 
-  holdUploads = true;
-  const changedFocus = el("input", "upload-focus-test");
-  const delayedPaste = (name) => document.getElementById("term")._fire("paste", {
-    target: terminal.textarea,
-    clipboardData: { files: [{ name, type: "image/png", size: 10 }], getData: () => "" },
-    preventDefault() {}, stopPropagation() {},
-  });
-  for (const scenario of ["focus", "restart", "switch", "stop", "disconnect", "reconnect"]) {
-    store.applyEvent(snapshot(true)); store.select("A"); store.setConnected(true);
-    await sleep(5); // Let session selection finish its scheduled terminal focus.
-    terminal.focus();
-    const originalSession = store.active();
-    ws.clear();
-    const name = scenario + ".png";
-    delayedPaste(name);
-    if (scenario === "focus") changedFocus.focus();
-    if (scenario === "restart") originalSession.pid = 2; // same object, new process
-    if (scenario === "switch") {
-      store.applyEvent({ ...snapshot(true), sessionId: "B", pid: 3 });
-      store.select("B");
-    }
-    if (scenario === "stop") originalSession.live = false;
-    if (scenario === "disconnect") store.setConnected(false);
-    if (scenario === "reconnect") { store.reset(); store.applyEvent(snapshot(true)); }
-    const focusBefore = document.activeElement;
-    pendingUploads.shift()();
-    await sleep(5);
-    ok("delayed paste after " + scenario + " leaves input and focus untouched",
-      !ws.last("input") && document.activeElement === focusBefore);
-    const notice = document.getElementById("toast-upload:A:" + name);
-    ok("delayed " + scenario + " upload reports the retained path without claiming insertion",
-      notice && notice.textContent.includes("Path not pasted") && notice.textContent.includes("/a/" + name));
-  }
-  store.applyEvent(snapshot(true)); store.select("A"); store.setConnected(true); document.body.focus();
-  ws.clear();
-  document.getElementById("term")._fire("paste", {
-    target: terminal.textarea,
-    clipboardData: { files: [{ name: "one.png" }, { name: "two.png" }], getData: () => "" },
-    preventDefault() {}, stopPropagation() {},
-  });
-  pendingUploads.shift()(); await sleep(5);
-  pendingUploads.shift()(); await sleep(5);
-  ok("multiple uploads retain the intended batch after the first paste focuses the terminal",
-    ws.sent.filter(m => m.type === "input").length === 2 && document.activeElement === terminal.textarea);
-  holdUploads = false;
+  // Fork: delayed file-paste uploads belong to upstream's terminal.js flow, replaced by the attachment tray.
 
   ws.clear();
   terminal.dataHandler("\r");

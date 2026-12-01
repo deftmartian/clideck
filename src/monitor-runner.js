@@ -7,8 +7,11 @@ function runMonitorCommand({ command, cwd, env, signal, timeoutMs = 30_000 }) {
   if (!['darwin', 'linux'].includes(process.platform)) return Promise.reject(new Error('Monitors currently support macOS and Linux.'));
   if (signal?.aborted) return Promise.reject(new Error('Check cancelled.'));
   return new Promise((resolve, reject) => {
+    // Fork: under CLIDECK_OFFLINE a check runs without network unless CLIDECK_OFFLINE_ALLOW_MONITORS is set.
+    const { monitorsAllowed, NETWORK_EXEMPT } = require('./network-guard');
     const child = spawn('/bin/sh', ['-c', command], {
       cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+      ...(monitorsAllowed() && { [NETWORK_EXEMPT]: 'monitors allowed by CLIDECK_OFFLINE_ALLOW_MONITORS' }),
     });
     let stdout = [], stderr = [], bytes = 0, failure = null;
     const kill = () => {

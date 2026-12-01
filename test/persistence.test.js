@@ -95,6 +95,7 @@ test('registry and capped terminal history survive reload', () => {
       lastAgentAt: 123456,
       resumeHandle: 'native-session-id',
       transcriptPath: '/tmp/native-session-id.jsonl',
+      historyTruncated: true,   // fork: the capped history is flagged so the UI can show the trimmed pill
     });
     assert.equal(restored.historyTail(session.id), '78abcdefgh');
     restored.close();

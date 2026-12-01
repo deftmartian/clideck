@@ -100,7 +100,9 @@ async function run() {
       target: created.sessionId,
       text: 'This request must be rejected while busy.',
     });
-    if (busy.status !== 409 || busy.body.error !== 'busy' || Date.now() - started > 2000) {
+    // The prompt above came from a browser client, so the 2.6 typing guard may still be active:
+    // `user_typing` is checked before `busy`. Either is an immediate refusal with nothing sent.
+    if (busy.status !== 409 || !['busy', 'user_typing'].includes(busy.body.error) || Date.now() - started > 2000) {
       throw new Error(`busy ask was not rejected immediately: ${JSON.stringify(busy)}`);
     }
     await waitFor(

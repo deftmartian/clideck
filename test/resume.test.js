@@ -38,7 +38,7 @@ test('provider launches carry native resume handles without changing hook setup'
   assert.match(codex.args.join(' '), /hooks\.UserPromptSubmit/);
 });
 
-test('dormant resume reuses metadata and falls back to a fresh provider launch without a handle', async () => {
+test('dormant resume reuses metadata and refuses a fresh provider launch without a handle (fork)', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'clideck-next-resume-unit-'));
   const server = new HeadlessServer({ port: 0, dataDir });
   const captured = [];
@@ -80,16 +80,17 @@ test('dormant resume reuses metadata and falls back to a fresh provider launch w
     assert.equal(server.resumeSession(codex.id).id, codex.id);
     assert.equal(captured[2].options.providerOptions.resumeHandle, 'codex-native');
 
+    // Fork: a provider that needs a native handle is not relaunched fresh under the old session.
     const fallback = registrySession('fresh-fallback');
     server.persistence.register(fallback);
-    assert.equal(server.resumeSession(fallback.id).id, fallback.id);
-    assert.equal(Object.hasOwn(captured[3].options.providerOptions, 'resumeHandle'), false);
+    assert.equal(server.resumeSession(fallback.id), null);
+    assert.equal(captured.length, 3);
 
     const shell = { ...registrySession('shell-resume'), provider: { id: 'shell' } };
     server.persistence.register(shell);
     assert.equal(server.resumeSession(shell.id).id, shell.id);
-    assert.equal(captured[4].options.provider.id, 'shell');
-    assert.equal(Object.hasOwn(captured[4].options.providerOptions, 'resumeHandle'), false);
+    assert.equal(captured[3].options.provider.id, 'shell');
+    assert.equal(Object.hasOwn(captured[3].options.providerOptions, 'resumeHandle'), false);
 
     const gemini = { ...registrySession('gemini-resume'), provider: { id: 'gemini' } };
     const geminiTranscript = join(dataDir, 'gemini-resume.json');
@@ -100,12 +101,12 @@ test('dormant resume reuses metadata and falls back to a fresh provider launch w
       transcriptPath: geminiTranscript,
     });
     assert.equal(server.resumeSession(gemini.id).id, gemini.id);
-    assert.equal(captured[5].options.providerOptions.resumeHandle, 'gemini-native');
+    assert.equal(captured[4].options.providerOptions.resumeHandle, 'gemini-native');
 
     server.sessions.set(native.id, { closed: false });
     assert.equal(server.resumeSession(native.id), null);
     assert.equal(server.resumeSession('unknown-session'), null);
-    assert.equal(captured.length, 6);
+    assert.equal(captured.length, 5);
     server.sessions.clear();
   } finally {
     await server.close();

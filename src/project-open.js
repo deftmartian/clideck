@@ -16,7 +16,8 @@ function openProjectPath(cwd, options = {}) {
     ? 'open'
     : platform === 'win32' ? 'explorer' : 'xdg-open';
   return new Promise((resolve) => {
-    run(command, [cwd], { shell: false }, (error) => {
+    // Fork: opening a folder hands off to the desktop; it is not CliDeck network activity.
+    run(command, [cwd], { shell: false, [Symbol.for('clideck.networkExempt')]: 'desktop hand-off' }, (error) => {
       resolve(error
         ? { success: false, code: 'open_failed', error: error.message }
         : { success: true });

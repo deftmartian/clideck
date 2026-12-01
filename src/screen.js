@@ -8,19 +8,22 @@ function positiveNumber(value, fallback = 1) {
   return Number.isFinite(number) && number > 0 ? number : fallback;
 }
 
-function rowText(row) {
+// `omitFaint` renders faint (SGR 2) cells as blanks: Claude Code draws its input placeholder
+// ("Try …") faint, and an input prompt holding only a placeholder is empty.
+function rowText(row, omitFaint = false) {
   let last = row.length - 1;
   while (last >= 0 && row[last] === undefined) last -= 1;
   let output = '';
   for (let index = 0; index <= last; index += 1) {
     const cell = row[index];
     if (cell === CONTINUATION) continue;
-    output += cell === undefined ? ' ' : cell;
+    output += cell === undefined || (omitFaint && row.faint?.has(index)) ? ' ' : cell;
   }
   return output;
 }
 
 function clearCell(row, index) {
+  row.faint?.delete(index);
   if (row[index] === CONTINUATION) {
     row[index] = undefined;
     if (index > 0) row[index - 1] = undefined;
@@ -39,14 +42,17 @@ class Screen {
     this.maxHistoryLines = Math.max(200, Number(maxHistoryLines));
     this.x = 0;
     this.y = 0;
+    this.cachedLines = null;
     this.history = [];
     this.screen = Array.from({ length: this.rows }, () => []);
     this.state = 'normal';
     this.sequence = '';
     this.oscEscape = false;
+    this.faint = false;
   }
 
   resize(cols, rows) {
+    this.cachedLines = null;
     this.cols = Math.max(20, Number(cols || this.cols));
     const nextRows = Math.max(5, Number(rows || this.rows));
     while (this.screen.length > nextRows) this.history.push(this.screen.shift() || []);
@@ -137,6 +143,8 @@ class Screen {
     clearCell(row, this.x);
     if (width === 2) clearCell(row, this.x + 1);
     row[this.x] = character;
+    if (this.faint) (row.faint ||= new Set()).add(this.x);
+    else row.faint?.delete(this.x);
     if (width === 2) row[this.x + 1] = CONTINUATION;
     this.x += width;
   }
@@ -189,22 +197,57 @@ class Screen {
     } else if (final === 'K') this.eraseLine(Number(parts[0] || 0));
     else if (final === 'J') this.eraseDisplay(Number(parts[0] || 0));
     else if (final === 'S') this.scroll(first);
+    else if (final === 'm' && !/^[<=>?]/.test(sequence)) this.applySgr(sequence.slice(0, -1));
+    else if (final === 'p' && sequence === '!p') this.faint = false;   // DECSTR soft reset
+  }
+
+  // Only the faint attribute is tracked. Extended colours (38/48/58;5;n and ;2;r;g;b) are skipped so
+  // their numbers are not mistaken for attributes; colon sub-parameters stay inside one field.
+  applySgr(raw) {
+    const parts = raw === '' ? ['0'] : raw.split(';');
+    for (let index = 0; index < parts.length; index += 1) {
+      const part = parts[index];
+      const code = part.includes(':') ? Number(part.split(':')[0]) : Number(part || 0);
+      if (code === 38 || code === 48 || code === 58) {
+        if (!part.includes(':')) index += parts[index + 1] === '5' ? 2 : parts[index + 1] === '2' ? 4 : 0;
+        continue;
+      }
+      if (code === 0) this.faint = false;
+      else if (code === 2) this.faint = true;
+      else if (code === 22) this.faint = false;
+    }
+  }
+
+  // Screen text with faint cells blanked; see rowText. Not cached: used only for prompt checks.
+  linesWithoutFaint() {
+    const lines = [...this.history.slice(-this.rows), ...this.screen].map((row) => rowText(row, true).replace(/[ \t]+$/g, ''));
+    while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+    return lines;
   }
 
   write(data) {
+    this.cachedLines = null;
     for (const character of Array.from(String(data || ''))) {
-      if (this.state === 'osc') {
-        if (character === '\x07') {
-          this.state = 'normal';
+      // Fork: DCS, SOS, PM and APC strings (ESC P/X/^/_ … ESC \\) are consumed, not printed. Claude Code
+      // 2.1.3xx probes for kitty graphics with an APC query; printed, its payload landed on the input
+      // prompt line, so the session never looked idle.
+      if (this.state === 'string' || this.state === 'osc') {
+        // Like xterm: ST (ESC \\) or BEL ends the string; CAN/SUB abort it; an ESC that does not
+        // start ST begins a new sequence, so an unterminated string cannot swallow later output.
+        if (this.oscEscape) {
           this.oscEscape = false;
+          if (character === '\\') { this.state = 'normal'; continue; }
+          this.state = 'escape';
+        } else {
+          if (character === '\x07' || character === '\x18' || character === '\x1a') { this.state = 'normal'; continue; }
+          if (character === '\x1b') this.oscEscape = true;
           continue;
         }
-        if (this.oscEscape && character === '\\') {
-          this.state = 'normal';
-          this.oscEscape = false;
-          continue;
-        }
-        this.oscEscape = character === '\x1b';
+      }
+
+      // Fork: the designated character set (ESC ( B and friends) takes one more byte; don't print it.
+      if (this.state === 'charset') {
+        this.state = 'normal';
         continue;
       }
 
@@ -229,6 +272,16 @@ class Screen {
           this.oscEscape = false;
           continue;
         }
+        if (character === 'P' || character === '_' || character === '^' || character === 'X') {
+          this.state = 'string';
+          this.oscEscape = false;
+          continue;
+        }
+        if ('()*+-./'.includes(character)) {
+          this.state = 'charset';
+          continue;
+        }
+        if (character === 'c') this.faint = false;   // RIS: full reset clears attributes
         this.state = 'normal';
         continue;
       }
@@ -245,10 +298,12 @@ class Screen {
   }
 
   lines() {
+    if (this.cachedLines) return this.cachedLines.slice();
     const lines = [...this.history, ...this.screen]
       .map((row) => rowText(row).replace(/[ \t]+$/g, ''));
     while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
-    return lines.slice(-this.maxHistoryLines);
+    this.cachedLines = lines.slice(-this.maxHistoryLines);
+    return this.cachedLines.slice();
   }
 }
 

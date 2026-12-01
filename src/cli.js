@@ -16,7 +16,11 @@ function usage(pluginCommands = []) {
     '  clideck --version',
     '  clideck agents [--all] [--json] [--url <url>]',
     '  clideck ask status [--all] [--json] [--url <url>]',
-    '  clideck ask <target> <message> [--timeout 10m] [--url <url>]',
+    '  clideck ask <target> <message> [--timeout 10m] [--interrupt-existing]',
+    '  clideck spawn --project <name|id> --name <name> --prompt <text> --wait [--worktree] [--command-id <id> | --preset <provider>]',
+    '  clideck worker list [--json] [--url <url>]',
+    '  clideck worker <status|wait|cancel> <session-id> [--timeout 10m]',
+    '  clideck config <status|recover> [--json] [--url <url>]',
     '  clideck ask <target> <message> --steer [--url <url>]',
     '  clideck monitor add --run <command> [--every 5m] [--wake <session>] [--resume-session]',
     '  clideck monitor list|read|pause|resume|remove|check|acknowledge [id] [--json]',
@@ -39,6 +43,8 @@ function usage(pluginCommands = []) {
     'Running clideck starts the local engine on port 4000; --port, CLIDECK_PORT, or PORT overrides it.',
     'Agents lists current-project sessions, including dormant (stopped) ones; --all groups every project.',
     'Use current addresses from agents, not old handoffs. last-active is recorded activity, not a shutdown time.',
+    'worker list shows workers this caller spawned: parent, age, state, and whether this engine can collect a result. A timed-out worker stays listed. After a restart, collection is unavailable and the saved conversation remains. Listing does not stop workers or reuse user sessions.',
+    'config status reports a settings file that could not be loaded. config recover archives the original bytes, then writes a new default config. Recovery is never automatic.',
     'Normal asks require an idle target and wait for its answer.',
     'If the target is working, --steer injects guidance immediately and returns without waiting.',
     'Example: clideck ask "@project/agent" "Use the new constraint" --steer',
@@ -112,6 +118,16 @@ function parseOptions(
     } else if (allowPromptOptions && argument === '--options') {
       options.promptOptions = args[++index];
       if (!options.promptOptions) throw new Error('--options requires a value.');
+    } else if (allowSteer && argument === '--interrupt-existing') {
+      options.interruptExisting = true;
+    } else if (allowSteer && argument === '--session') {
+      const target = args[++index];
+      if (!target) throw new Error('--session requires a target');
+      positional.unshift(target);
+    } else if (allowSteer && argument === '--message') {
+      const text = args[++index];
+      if (!text) throw new Error('--message requires text');
+      positional.push(text);
     } else if (allowSteer && argument === '--steer') {
       options.steer = true;
     } else if (argument === '--help' || argument === '-h') options.help = true;
@@ -140,6 +156,7 @@ function friendlyError(body, status, pathname) {
   if (body.error === 'cancelled' && (pathname === '/prompt' || pathname === '/annotate')) {
     return 'User dismissed the question without answering. No option was selected.';
   }
+  if (body.error === 'timeout' && body.message && ['/api/session/spawn', '/api/session/worker'].includes(pathname)) return body.message;
   if (body.error === 'timeout' && (pathname === '/prompt' || pathname === '/annotate')) {
     return 'Timed out waiting for the user. Hint: the question is closed; ask again only if an answer is still needed.';
   }
@@ -154,6 +171,9 @@ function friendlyError(body, status, pathname) {
     timeout: 'Timed out waiting for the target session.',
     unsupported_target: 'This session does not support ask.',
     target_closed: 'Target session stopped before answering.',
+    cancelled: 'The turn was cancelled before it answered.',
+    provider_error: 'The agent failed before it answered.',
+    no_answer: 'The turn ended without an answer.',
   };
   const hints = {
     user_typing: 'Try again after a few seconds without user input. --steer does not bypass this protection.',
@@ -168,6 +188,9 @@ function friendlyError(body, status, pathname) {
     timeout: 'Use clideck ask status to check progress. The work may still be running; do not resend it blindly.',
     unsupported_target: 'Run clideck agents and choose an idle agent without the no-ask marker.',
     target_closed: 'Run clideck agents again and choose a current peer.',
+    cancelled: 'The reservation is released. Send a new ask only if the work is still needed.',
+    provider_error: 'The reservation is released. Check the session before sending the work again.',
+    no_answer: 'The reservation is released. The turn ended without a canonical answer.',
     missing_caller: 'Run this command inside a live CliDeck session.',
     unknown_caller: 'Run this command from the current CliDeck terminal, not a saved session id.',
     unavailable: 'Refresh with clideck agents before retrying; the session may be closing.',
@@ -518,6 +541,7 @@ async function runAsk(args, env, io) {
         text: message,
         timeoutMs: options.timeoutMs,
         ...(options.steer && { steer: true }),
+        ...(options.interruptExisting && { interruptExisting: true }),
       }),
       timeoutMs: options.steer ? 5000 : options.timeoutMs + 5000,
     });
@@ -545,7 +569,7 @@ async function runShow(args, env, io) {
     if (options.stdin || options.kind || options.name || options.positional.length) {
       throw new Error('--template writes an HTML starter to stdout; use it without a path, --stdin, --kind or --name.');
     }
-    const css = await readFile(resolve(__dirname, '../public/css/preview.css'), 'utf8');
+    const css = await readFile(require('./static').publicFile('/css/preview.css'), 'utf8');
     return io.stdout.write(`<!doctype html>
 <html lang="en" data-clideck-theme="auto">
 <head>
@@ -668,6 +692,8 @@ async function run(args, env = process.env, io = process) {
   const [command, ...rest] = commandArgs;
   if (command === 'agents') return runAgents(rest, commandEnv, io);
   if (command === 'ask') return runAsk(rest, commandEnv, io);
+  // Fork: spawn, worker and config live in src/fork/cli.js and borrow this module's helpers.
+  if (['spawn', 'worker', 'config'].includes(command)) return require('./fork/cli').run(command, rest, commandEnv, io, { callerSessionId, DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseOptions, readStdin, requestJson, requireCaller, usage });
   if (command === 'monitor') return require('./monitor-cli').runMonitorCli(rest, commandEnv, io, requestJson);
   if (command === 'errors') return runErrors(rest, commandEnv, io);
   if (command === 'notify') return runNotify(rest, commandEnv, io);

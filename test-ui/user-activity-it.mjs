@@ -94,8 +94,9 @@ try {
   ok("untrusted composition sends nothing", inputs().length === 0);
 
   ws.clear(); terminal.dataHandler("x"); terminal.dataHandler("\x1b[12;40R"); terminal.dataHandler("\x1b[?62;c");
-  ok("raw xterm data, including protocol replies, is never marked",
-    inputs().length === 3 && inputs().every((m) => !("userActivity" in m)) && inputs()[1].data === "\x1b[12;40R" && inputs()[2].data === "\x1b[?62;c");
+  // Fork: the server's headless terminal owns query replies, so the browser drops CPR/DA replies instead of sending them.
+  ok("raw xterm data is never marked, and protocol replies are dropped",
+    inputs().length === 1 && inputs().every((m) => !("userActivity" in m)) && inputs()[0].data === "x");
   ws.clear(); terminal.dataHandler("\x1b[I"); terminal.dataHandler("\x1b[O"); terminal.dataHandler("\x1b[O\x1b[I\x1b[O");
   ok("pure focus-in/out reports (single or concatenated) are not sent, so focus can't cancel a phone reply", inputs().length === 0);
   ws.clear(); terminal.dataHandler("\x1b[Ia"); terminal.dataHandler("\x1b[A"); terminal.dataHandler("\x1b[200~\x1b[I\x1b[201~");

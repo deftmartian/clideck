@@ -152,6 +152,8 @@ class SpeechRuntime {
       '--asr.endpointing.enable=true'], {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, NEMO_SPEECH_HTTP_API_KEY: this.token },
+      // CliDeck offline mode: this binary serves the engine on 127.0.0.1, so it cannot run in an empty network namespace.
+      [Symbol.for('clideck.networkExempt')]: 'loopback speech server',
     });
     this.worker = child;
     let failure = null;

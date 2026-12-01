@@ -5,6 +5,7 @@ import { initAppMenu } from "./ui/app-menu.js";
 import { initUserNotices } from "./ui/user-notices.js";
 import { initUpdates } from "./ui/updates.js";
 import { initUiVersion } from "./ui/ui-version.js";
+import { initFork } from "./fork-init.js";
 // Bootstrap: wire the store to the components and open the socket.
 import { initSidebar } from "./ui/sidebar.js";
 import { initSidebarResize } from "./ui/sidebar-resize.js";
@@ -45,4 +46,5 @@ initVoice();           // plugin-owned dictation + the bundled Supertonic auto-r
 initReadAloud();       // per-session auto-read: finished replies sound only while their session is on screen
 initPluginHost();      // sandboxed client workers + host-owned actions/viewers/workspaces
 initTour();            // first-run walkthrough + unseen feature tips — decides ONCE, on the first config frame
+initFork();             // fork features: mobile, Files, clipboard/attachments, history retention, config notice, PWA
 connectWs();

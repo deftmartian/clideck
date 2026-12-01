@@ -34,8 +34,8 @@ test('project folder opener uses platform commands and detects headless Linux', 
     execFile,
   }), { success: true });
   assert.deepEqual(calls, [
-    { command: 'open', args: ['/tmp/project'], options: { shell: false } },
-    { command: 'explorer', args: ['C:\\work & calc'], options: { shell: false } },
+    { command: 'open', args: ['/tmp/project'], options: { shell: false, [Symbol.for('clideck.networkExempt')]: 'desktop hand-off' } },
+    { command: 'explorer', args: ['C:\\work & calc'], options: { shell: false, [Symbol.for('clideck.networkExempt')]: 'desktop hand-off' } },
   ]);
 
   let invoked = false;

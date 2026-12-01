@@ -1,6 +1,13 @@
+// Fork: CLIDECK_OFFLINE must be in force before any other module can open a socket (desktop runs this file directly).
+try { require('./network-guard').install(); }
+catch (error) { console.error(error.message); process.exit(1); }
 const http = require('http');
+const { resolve, isAbsolute } = require('path');
+const { ForkTransport, PROTOCOL: FORK_PROTOCOL } = require('./fork/transport');
+const { WorkerManager, canAskSession, workerMetadata } = require('./fork-workers');
+const { Files } = require('./files');
 const { serverUrl } = require('./hook-url');
-const { existsSync } = require('fs');
+const { existsSync, accessSync, statSync, readlinkSync, constants:fsConstants } = require('fs');
 const { WebSocketServer, WebSocket } = require('ws');
 const { AgentSession } = require('./session');
 const {
@@ -18,6 +25,7 @@ const {
   isKnownControlType,
 } = require('./control');
 const { ConfigStore } = require('./config-store');
+const { resolveResume } = require('./resume-diagnostics');
 const {
   ContentError,
   ContentStore,
@@ -61,7 +69,7 @@ const { createAgentSessionGuide } = require('./agent-session-guide');
 const { PluginHttp } = require('./plugin-http');
 const { MAX_BACKUP_BYTES, createBackup, previewBackup, restoreBackup } = require('./backup');
 
-const HOOK_ROUTE_RE = /^\/hooks\/([^/]+)\/(start|stop|idle|session-start|session-end|menu|context)$/;
+const HOOK_ROUTE_RE = /^\/hooks\/([^/]+)\/(start|stop|idle|stop-failure|stop-cancelled|session-start|session-end|menu|context)$/;
 const MAX_SHOW_REQUEST_BYTES = MAX_CONTENT_BYTES * 6 + 16 * 1024;
 
 function readJson(req, limit = 100 * 1024) {
@@ -143,6 +151,8 @@ class HeadlessServer {
       dataDir: options.dataDir || this.persistence.dataDir,
       freshInstall,
     });
+    const configRecovery = this.configStore.recoveryStatus();
+    if (configRecovery) console.warn(`CliDeck config: ${configRecovery.message}`);
     this.transcriptStore = options.transcriptStore || new TranscriptStore({
       dataDir: options.dataDir || this.persistence.dataDir,
       validIds: this.persistence.list().map((entry) => entry.id),
@@ -170,6 +180,13 @@ class HeadlessServer {
     this.archive.configure(this.configStore.get().archive);
     this.updates = options.updates || null;
     this.uiVersion = options.uiVersion || createUiVersion();
+    this.forkTransport = new ForkTransport(this);
+    this.clipboardImages = require('./fork/clipboard-image-http').createClipboardImageUploadHandler({
+      sessions: { getSessions: () => this.sessions, input: ({ id, data }) => this.sessions.get(id)?.writeInput(data) },
+      originPolicy: { allows: (origin, host) => isAllowedWebSocketOrigin(origin, host, this.host) },
+      store: require('./fork/clipboard-images').createClipboardImageStore({ directory: resolve(this.persistence.dataDir, 'uploads', 'images') }),
+    });
+    this.requireProtocol = options.requireProtocol === true;
     this.pluginManager = options.pluginManager || new PluginManager({
       dataDir: this.persistence.dataDir,
       configStore: this.configStore,
@@ -219,6 +236,8 @@ class HeadlessServer {
     this.notifications = new UserNotifications({ dataDir: this.persistence.dataDir, onChange: event => this.broadcast(event) });
     this.promptCoordinator = options.promptCoordinator
       || new PromptCoordinator((event) => this.broadcast(event));
+    this.workers = new WorkerManager(this);
+    this.files = new Files();
     this.closing = false;
     this.closePromise = null;
     this.httpServer = http.createServer((req, res) => this.handleHttp(req, res).catch(error => {
@@ -228,15 +247,19 @@ class HeadlessServer {
     this.webSocketServer = new WebSocketServer({
       server: this.httpServer,
       maxPayload: MAX_CONTROL_BYTES,
+      perMessageDeflate: { threshold: 16 * 1024, serverNoContextTakeover: true, clientNoContextTakeover: true,
+        concurrencyLimit: 2, zlibDeflateOptions: { level: 3 } },
       verifyClient: ({ origin, req }) => (
         isAllowedWebSocketOrigin(origin, req.headers.host, this.host)
+        && (!this.requireProtocol || new URL(req.url, 'http://localhost').searchParams.get('protocol') === FORK_PROTOCOL)
       ),
     });
-    this.webSocketServer.on('connection', (socket) => this.handleConnection(socket));
+    this.webSocketServer.on('connection', (socket, request) => this.handleConnection(socket, request));
   }
 
   async listen() {
     await this.pluginManager.start();
+    this.forkTransport.start();
     return new Promise((resolve, reject) => {
       this.httpServer.once('error', reject);
       this.httpServer.listen(this.port, this.host, () => {
@@ -263,7 +286,9 @@ class HeadlessServer {
     this.pluginManager?.emitCoreEvent?.(event);
     const message = JSON.stringify(event);
     for (const client of this.clients) {
-      if (client.readyState === WebSocket.OPEN) client.send(message);
+      if (client.forkTransport) {
+        if (event.type !== 'output') this.forkTransport.stream.sendControl(client, event);
+      } else if (client.readyState === WebSocket.OPEN) client.send(message);
     }
   }
 
@@ -398,7 +423,7 @@ class HeadlessServer {
     return this.startSession({
       provider,
       name: message.name,
-      providerOptions: this.providerLaunchOptions(provider.id),
+      providerOptions: { ...this.providerLaunchOptions(provider.id), touchUi: message.touchUi === true },
       command: customCommand?.command || this.commands[provider.id],
       commandId: customCommand?.id,
       commandLabel: customCommand?.label,
@@ -411,7 +436,7 @@ class HeadlessServer {
     }, true);
   }
 
-  resumeSession(sessionId, theme) {
+  resumeSession(sessionId, theme, touchUi = false) {
     const id = String(sessionId || '');
     if (this.sessions.has(id)) return null;
     const entry = this.persistence.get(id);
@@ -426,16 +451,32 @@ class HeadlessServer {
       return null;
     }
     if (!provider) return null;
-    const { providerOptions } = this.resumeLaunch(provider, entry);
-    return this.startSession({
+    const launch = this.resumeLaunch(provider, entry);
+    if (!launch.ok) {
+      this.broadcastSessionError(id, {
+        code: launch.code,
+        operation: 'session.resume',
+        message: launch.message,
+      });
+      return null;
+    }
+    this.warnResume(id, launch);
+    const { providerOptions } = launch;
+    providerOptions.touchUi = touchUi;
+    const shell = provider.id === 'shell' && !customCommand;
+    const cwd = shell ? shellResumeCwd(entry) : entry.cwd;
+    let session;
+    try {
+      session = this.startSession({
       id: entry.id,
+      ...workerMetadata(entry),
       provider,
       name: entry.name,
       providerOptions,
       command: customCommand?.command || this.commands[provider.id],
       commandId: entry.commandId,
       commandLabel: entry.commandLabel || customCommand?.label,
-      cwd: entry.cwd,
+      cwd,
       cols: entry.cols,
       rows: entry.rows,
       port: this.port,
@@ -445,18 +486,37 @@ class HeadlessServer {
       lastAgentAt: entry.lastAgentAt,
       contextTranscriptPath: entry.transcriptPath,
       ...(hasProjectId(entry) && { projectId: entry.projectId }),
-    }, false);
+      ...(shell && { seedHistory: true }),
+    }, false, {}, true);
+    } catch (error) {
+      this.broadcastSessionError(id, { code: 'resume_failed', operation: 'session.resume',
+        message: `Could not start ${provider.id === 'shell' ? 'the shell' : 'this session'} in ${cwd}: ${error.message}` });
+      return null;
+    }
+    return session;
   }
 
   resumeLaunch(provider, entry) {
+    const decision = resolveResume(provider, entry || {});
     const providerOptions = this.providerLaunchOptions(provider.id);
     delete providerOptions.resumeHandle;
-    // Native CLIs resolve their own conversation IDs. A missing cached transcript
-    // path (notably after a v1 import) must never silently turn Resume into New.
-    const resumed = Boolean(entry.resumeHandle
-      && (provider.id !== 'custom-command' || provider.canResume));
-    if (resumed) providerOptions.resumeHandle = entry.resumeHandle;
-    return { providerOptions, resumed };
+    // A missing cached transcript path must not turn a saved native handle
+    // into a new conversation. A missing required handle must not either.
+    if (decision.ok && decision.resumed && decision.handle) {
+      providerOptions.resumeHandle = decision.handle;
+    }
+    return { providerOptions, resumed: decision.resumed, ...decision };
+  }
+
+  warnResume(id, decision) {
+    if (!decision?.warnings?.length) return;
+    this.broadcast({
+      type: 'session.notice',
+      sessionId: id,
+      level: 'warning',
+      code: 'resume_transcript_unverified',
+      message: decision.warnings.join(' '),
+    });
   }
 
   providerLaunchOptions(providerId) {
@@ -594,12 +654,23 @@ class HeadlessServer {
     }
 
     const entry = this.persistence.get(id);
-    const { providerOptions, resumed } = this.resumeLaunch(session.provider, entry || {});
+    const launch = this.resumeLaunch(session.provider, entry || {});
+    if (!launch.ok) {
+      this.broadcastSessionError(id, {
+        code: launch.code,
+        operation: 'session.restart',
+        message: launch.message,
+      });
+      return null;
+    }
+    this.warnResume(id, launch);
+    const { providerOptions, resumed } = launch;
     const options = {
       id,
+      ...workerMetadata(session),
       provider: session.provider,
       name: session.name,
-      providerOptions,
+      providerOptions: { ...providerOptions, touchUi: message.touchUi ?? session.launchOptions?.touchUi },
       command: session.command,
       commandId: session.commandId,
       commandLabel: session.commandLabel,
@@ -640,17 +711,35 @@ class HeadlessServer {
   startSession(options, register, createdFields = {}, throwOnError = false) {
     const session = new AgentSession({ ...options, serverUrl: this.address().httpUrl });
     this.sessions.set(session.id, session);
+    this.forkTransport.attach(session);
     if (register) this.persistence.register(session);
+    if (options.seedHistory) this.seedShellHistory(session);
+    const shell = session.provider.id === 'shell' && !session.commandId;
+    if (shell) this.persistence.update(session.id, { resumeOnStart: true });
     const onEvent = (event) => {
       if (event.type === 'session.created' || (event.type === 'status' && event.state === 'idle')) {
         this.monitors.sessionReady?.(session.id);
         this.agentErrors.sessionReady(session.id);
       }
+      if (shell && event.type === 'status' && event.state === 'idle') this.recordShellCwd(session);
+      if (shell && event.type === 'session.closed' && !this.closing && !event.restarting) {
+        this.persistence.update(session.id, { resumeOnStart: false });
+      }
       if (event.type === 'session.created') this.archive.start(session, this.archiveInfo(session));
       this.archive.event(session, event);
+      if (event.type === 'session.closed') this.forkTransport.detach(session);
       if (event.type === 'session.closed' && event.restarting) return;
       let outbound = event;
-      if (event.type === 'output') this.persistence.appendHistory(session.id, event.data);
+      if (event.type === 'output') {
+        this.forkTransport.output(session, event.data);
+        if (this.persistence.appendHistory(session.id, event.data)) {
+          this.broadcast({
+            type: 'session.historyRetention',
+            sessionId: session.id,
+            historyRetention: this.persistence.historyRetention(session.id),
+          });
+        }
+      }
       else if (event.type === 'turn.user') this.storeTranscriptEntry(session.id, 'user', event.text);
       else if (event.type === 'agent.final') {
         this.persistence.recordFinal(session.id, event.text, event.at);
@@ -682,12 +771,50 @@ class HeadlessServer {
     try {
       session.start(createdFields);
     } catch (error) {
+      this.forkTransport.detach(session);
       this.sessions.delete(session.id);
       if (register) this.removeSessionState(session.id);
       if (!register && !throwOnError) return null;
       throw error;
     }
     return session;
+  }
+
+  // A resumed shell is a new process, so show what the old one printed above a marker instead of a
+  // blank screen. The bytes are already in the persisted history; only the marker is appended there.
+  seedShellHistory(session) {
+    const history = this.persistence.historyTail(session.id);
+    const at = new Date().toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+    const home = require('os').homedir();
+    const where = session.cwd === home || session.cwd.startsWith(`${home}/`) ? `~${session.cwd.slice(home.length)}` : session.cwd;
+    const marker = `\r\n\x1b[2m── shell restarted ${at} in ${where} ──\x1b[0m\r\n`;
+    // Leave any full-screen app, mouse mode or hidden cursor the old process left behind. Only leave the
+    // alternate screen if the history ended inside it: ?1049l also restores a saved cursor position.
+    const screens = [...history.matchAll(/\x1b\[\?(?:1049|1047|47)([hl])/g)];
+    const inAlternate = screens.at(-1)?.[1] === 'h';
+    const reset = `${inAlternate ? '\x1b[?1049l' : ''}\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m`;
+    if (history) this.forkTransport.output(session, history + reset + marker);
+    this.persistence.appendHistory(session.id, reset + marker);
+  }
+
+  recordShellCwd(session) {
+    const pid = session.terminal?.pid;
+    if (!pid || process.platform !== 'linux') return;
+    let cwd;
+    try { cwd = readlinkSync(`/proc/${pid}/cwd`); } catch { return; }
+    if (cwd && this.persistence.get(session.id)?.shellCwd !== cwd) this.persistence.update(session.id, { shellCwd: cwd });
+  }
+
+  // Plain shells cannot be resumed like agent conversations; start the ones that were still running
+  // when the engine stopped (reboot, service restart) so they are back where they were.
+  resumeShellsOnStart() {
+    if (this.configStore.get().resumeShellsOnStart === false) return [];
+    const started = [];
+    for (const entry of this.persistence.list()) {
+      if (entry.provider !== 'shell' || entry.commandId || !entry.resumeOnStart || this.sessions.has(entry.id)) continue;
+      if (this.resumeSession(entry.id)) started.push(entry.id);
+    }
+    return started;
   }
 
   archiveInfo(session) {
@@ -771,7 +898,13 @@ class HeadlessServer {
         commandId: entry.commandId,
         label: entry.commandLabel || '',
       }),
+      ...this.historyRetentionField(entry.id),
     };
+  }
+
+  historyRetentionField(id) {
+    const historyRetention = this.persistence.historyRetention(id);
+    return historyRetention.state === 'full' ? {} : { historyRetention };
   }
 
   getCustomCommand(id) {
@@ -975,8 +1108,10 @@ class HeadlessServer {
   }
 
   sendConfig(socket, requestId = '') {
+    const recovery = this.configStore.recoveryStatus();
     this.sendControlResult(socket, {
       type: 'config', config: this.configForClient(this.configStore.get()),
+      ...(recovery && { recovery }),
       ...(typeof requestId === 'string' && requestId && { requestId }),
     });
   }
@@ -991,6 +1126,24 @@ class HeadlessServer {
     this.archive.configure(config.archive, [...this.sessions.values()]
       .filter(session => !session.closed).map(session => ({ session, info: this.archiveInfo(session) })));
     this.broadcast({ type: 'config', config: this.configForClient(config) });
+  }
+
+  // GETs that return session data: a rebound DNS name reaches loopback with no Origin, so check Host too.
+  allowLocalHost(req) {
+    if (!isLoopbackHost(this.host)) return true;
+    const host = String(req.headers.host || '').trim();
+    try {
+      const hostname = new URL(`http://${host}`).hostname;
+      if (isLoopbackHost(hostname)) return true;
+    } catch { return false; }
+    const allowed = String(process.env.CLIDECK_ALLOWED_ORIGINS || '').split(',').map(value => value.trim());
+    return allowed.includes(`http://${host}`) || allowed.includes(`https://${host}`);
+  }
+
+  allowLocalApi(req) {
+    return isLoopbackAddress(req.socket?.remoteAddress)
+      && isAllowedWebSocketOrigin(req.headers.origin, req.headers.host, this.host)
+      && req.headers['sec-fetch-site'] !== 'cross-site';
   }
 
   updateConfig(config, socket) {
@@ -1104,12 +1257,14 @@ class HeadlessServer {
     return true;
   }
 
-  handleConnection(socket) {
+  handleConnection(socket, request) {
+    socket.forkTransport = new URL(request?.url || '/', 'http://localhost').searchParams.get('protocol') === FORK_PROTOCOL;
     if (this.closing) {
       socket.close();
       return;
     }
     this.clients.add(socket);
+    if (socket.forkTransport) this.forkTransport.register(socket);
     for (const entry of this.persistence.list()) {
       const session = this.sessions.get(entry.id);
       if (session && !session.closed) this.replayLiveSession(socket, session);
@@ -1120,6 +1275,7 @@ class HeadlessServer {
     socket.send(JSON.stringify({ type: 'monitors.updated', ...this.monitors.snapshot() }));
     socket.send(JSON.stringify({ type: 'user.notices', ...this.notifications.snapshot() }));
     socket.send(JSON.stringify({ type: 'transcript.cache', cache: this.transcriptStore.getCache() }));
+    this.forkTransport.inventory(socket);
     if (this.updates) socket.send(JSON.stringify(this.updates.snapshot()));
 
     socket.on('message', (raw) => {
@@ -1133,9 +1289,10 @@ class HeadlessServer {
     socket.on('close', () => {
       this.transcriptSearches.get(socket)?.abort();
       this.transcriptSearches.delete(socket);
+      this.forkTransport.unregister(socket);
       this.clients.delete(socket);
     });
-    socket.on('error', () => this.clients.delete(socket));
+    socket.on('error', () => { this.forkTransport.unregister(socket); this.clients.delete(socket); });
   }
 
   handleControl(socket, raw) {
@@ -1173,6 +1330,7 @@ class HeadlessServer {
       this.updates?.[action]().then(result => this.sendControlResult(socket, result)).catch(() => {});
       return;
     }
+    if (this.forkTransport.control(socket, message)) return;
     if (message.type === 'session.create') {
       const cwd = message.cwd || this.cwd;
       if (!existsSync(cwd)) {
@@ -1187,7 +1345,7 @@ class HeadlessServer {
       return;
     }
     if (message.type === 'session.resume') {
-      this.resumeSession(message.sessionId, message.theme);
+      this.resumeSession(message.sessionId, message.theme, message.touchUi === true);
       return;
     }
     if (message.type === 'session.rename') {
@@ -1385,6 +1543,7 @@ class HeadlessServer {
 
     const session = this.targetSession(message);
     if (!session) {
+      if (message.type === 'input' && message.requestId) socket.send(JSON.stringify({type:'input.accepted',requestId:message.requestId,ok:false,error:'The session is no longer running.'}));
       if (message.type === 'session.close' && this.removeSessionState(message.sessionId)) {
         this.transcriptStore.delete(message.sessionId);
         this.broadcast({
@@ -1396,10 +1555,24 @@ class HeadlessServer {
       }
       return;
     }
-    if (message.type === 'prompt') session.sendPrompt(message.text, { fromUser: true });
+    if (message.type === 'prompt') {
+      if (!session.sendPrompt(message.text, { fromUser: true })) socket.send(JSON.stringify({type:'input.rejected',error:'Prompt was not inserted. Wait for the attachment draft to finish, then send again.'}));
+    }
     else if (message.type === 'input') {
+      if (socket.forkTransport) this.forkTransport.stream.claimResize(socket, session.id);
       if (message.userActivity === true) session.markUserActivity();
-      if (message.data) session.writeInput(message.data, { fromUser: true });
+      if (!message.data && !message.frames && !message.paths?.length) return;
+      let ok = true, error;
+      try {
+        for (const path of message.paths || []) {
+          if (!isAbsolute(path) || !statSync(path).isFile()) throw new Error('Attachment unavailable. Remove and attach the file again.');
+          accessSync(path, fsConstants.R_OK);
+        }
+        if (session.inputSubmitTimer && message.requestId) throw new Error('The previous draft is still being inserted. Wait, then Send again.');
+        ok = message.frames ? session.writeAttachmentDraft(message.frames, message.submit === true, { fromUser: true }) : session.writeInput(message.data, { fromUser: true }) !== false;
+      } catch { ok = false; error = session.inputSubmitTimer ? 'The previous draft is still being inserted. Wait, then Send again.' : 'Attachment unavailable. Remove and attach the file again.'; }
+      if (message.requestId) socket.send(JSON.stringify({type:'input.accepted',requestId:message.requestId,ok,error}));
+      else if (!ok) socket.send(JSON.stringify({type:'input.rejected',error:'Input was not inserted. Wait for the attachment draft to finish, then paste again.'}));
     }
     else if (message.type === 'resize') {
       session.resize(message.cols, message.rows);
@@ -1413,9 +1586,8 @@ class HeadlessServer {
   }
 
   replayLiveSession(socket, session) {
-    socket.send(JSON.stringify(session.snapshot()));
-    const history = this.persistence.historyTail(session.id);
-    if (history) socket.send(JSON.stringify({ type: 'output', sessionId: session.id, data: history, replay: true }));
+    socket.send(JSON.stringify({ ...session.snapshot(), ...this.historyRetentionField(session.id) }));
+    this.forkTransport.replayHistory(socket, session.id);
     this.replayContent(socket, session.id).catch(() => {});
     if (session.status) {
       socket.send(JSON.stringify({
@@ -1447,8 +1619,7 @@ class HeadlessServer {
     if (entry.lastFinal) {
       socket.send(JSON.stringify({ type: 'agent.update', sessionId: entry.id, text: entry.lastFinal }));
     }
-    const history = this.persistence.historyTail(entry.id);
-    if (history) socket.send(JSON.stringify({ type: 'output', sessionId: entry.id, data: history, replay: true }));
+    this.forkTransport.replayHistory(socket, entry.id);
     this.replayContent(socket, entry.id).catch(() => {});
   }
 
@@ -1499,9 +1670,7 @@ class HeadlessServer {
     if (req.method === 'POST' && ['/api/session/backup', '/api/session/restore/preview', '/api/session/restore'].includes(pathname)) {
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      if (!isLoopbackAddress(req.socket?.remoteAddress)
-        || !isAllowedWebSocketOrigin(req.headers.origin, req.headers.host, this.host)
-        || req.headers['sec-fetch-site'] === 'cross-site') {
+      if (!this.allowLocalApi(req) || !this.allowLocalHost(req)) {
         sendJson(res, 403, { error: 'local_only' });
         return;
       }
@@ -1534,26 +1703,11 @@ class HeadlessServer {
       }
       return;
     }
-    if (req.method === 'GET' && pathname === '/api/session/backup') {
-      if (!isLoopbackAddress(req.socket?.remoteAddress)
-        || !isAllowedWebSocketOrigin(req.headers.origin, req.headers.host, this.host)
-        || req.headers['sec-fetch-site'] === 'cross-site') {
-        sendJson(res, 403, { error: 'local_only' });
-        return;
-      }
-      const createdAt = new Date().toISOString();
-      res.writeHead(200, {
-        'Content-Type': 'application/json; charset=utf-8',
-        'Content-Disposition': `attachment; filename="clideck-sessions-${createdAt.replace(/[:.]/g, '-')}.json"`,
-        'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
-      });
-      res.end(JSON.stringify({
-        format: 'clideck-session-backup', version: 1, createdAt,
-        sessions: this.persistence.list(),
-        projects: this.configStore.get().projects || [],
-      }, null, 2));
-      return;
+    // Fork routes (config status/recover, session backup, Files, spawn/worker): src/fork/http-routes.js.
+    if (await require('./fork/http-routes').handle(this, req, res, pathname, { sendJson, readJson })) return;
+    if (req.method === 'GET' && pathname === '/api/health') {
+      res.setHeader('Cache-Control', 'no-store');
+      sendJson(res, 200, {ok:true,version:ENGINE_BUILD_VERSION,protocol:FORK_PROTOCOL}); return;
     }
     if (await this.pluginHttp.handle(req, res, pathname)) return;
     if (req.method === 'POST' && (pathname === '/ask' || pathname === '/api/session/ask')) {
@@ -1571,6 +1725,9 @@ class HeadlessServer {
     if (req.method === 'POST' && pathname === '/show') {
       await this.handleShow(req, res);
       return;
+    }
+    if (req.method === 'POST' && /\/clipboard-image$/.test(pathname)) {
+      if (await this.clipboardImages.handle(req, res)) return;
     }
     if (req.method === 'PUT' && pathname === '/upload') {
       await this.handleUpload(req, res);
@@ -1593,6 +1750,11 @@ class HeadlessServer {
       return;
     }
 
+    if (req.method === 'POST' && /^\/hook\/grok\/(start|stop|idle|stop-failure|stop-cancelled|session-start|session-end|menu)$/.test(pathname)) {
+      await require('./fork/grok-provider').handleLegacyHook(this, req, res, pathname.split('/').at(-1), readJson);
+      return;
+    }
+
     const match = req.method === 'POST' ? req.url.match(HOOK_ROUTE_RE) : null;
     const session = match ? this.sessions.get(match[1]) : null;
     if (!match || !session) {
@@ -1601,7 +1763,8 @@ class HeadlessServer {
     }
 
     // A restarted terminal reuses its CliDeck ID; hooks from the old process do not.
-    if (session.provider.id === 'codex' && req.headers['x-clideck-launch'] !== session.hookToken) {
+    if ((session.provider.id === 'codex' || session.provider.id === 'claude-code')
+      && req.headers['x-clideck-launch'] !== session.hookToken) {
       res.writeHead(204).end();
       return;
     }
@@ -1680,6 +1843,11 @@ class HeadlessServer {
       });
       return;
     }
+    if (!canAskSession(caller?.entry, resolved.entry, request.interruptExisting)) {
+      sendJson(res, 403, { ok: false, error: 'existing_session_protected',
+        message: 'This is an existing user conversation. Spawn a worker, or use --interrupt-existing only when the user explicitly names this session.' });
+      return;
+    }
     const available = request.steer
       ? availableSteerSession(resolved.entry, this.sessions, this.askCoordinator)
       : availableAskSession(resolved.entry, this.sessions, this.askCoordinator);
@@ -1712,7 +1880,7 @@ class HeadlessServer {
     );
     const statusCode = result.ok ? 200
       : result.error === 'timeout' ? 504
-        : ['busy', 'unavailable', 'target_closed', 'user_typing', 'delivery_interrupted'].includes(result.error) ? 409 : 500;
+        : ['busy', 'unavailable', 'target_closed', 'user_typing', 'delivery_interrupted', 'cancelled', 'provider_error', 'no_answer'].includes(result.error) ? 409 : 500;
     sendJson(res, statusCode, result);
   }
 
@@ -1822,7 +1990,8 @@ class HeadlessServer {
       sendJson(res, 403, { ok: false, error: 'local_only' });
       return;
     }
-    if (!isAllowedWebSocketOrigin(req.headers.origin, req.headers.host, this.host)) {
+    if (!isAllowedWebSocketOrigin(req.headers.origin, req.headers.host, this.host)
+      || req.headers['sec-fetch-site'] === 'cross-site') {
       sendJson(res, 403, { ok: false, error: 'origin_forbidden' });
       return;
     }
@@ -1836,13 +2005,15 @@ class HeadlessServer {
     }
     const sessionId = String(url.searchParams.get('sessionId') || '').trim();
     const name = url.searchParams.get('name');
-    const caller = resolveLiveCaller(this.persistence.list(), this.sessions, sessionId);
-    if (!caller) {
+    const destination = url.searchParams.get('directory');
+    const entry = destination !== null ? this.persistence.get(sessionId)
+      : resolveLiveCaller(this.persistence.list(), this.sessions, sessionId)?.entry;
+    if (!entry) {
       req.resume();
       sendJson(res, 404, {
         ok: false,
         error: 'unknown_session',
-        message: 'Caller session is not active.',
+        message: destination !== null ? 'Session is unavailable.' : 'Caller session is not active.',
       });
       return;
     }
@@ -1857,9 +2028,12 @@ class HeadlessServer {
       return;
     }
     try {
-      const upload = await saveUpload(req, caller.entry.cwd, name);
-      const event = { type: 'upload.done', sessionId: caller.entry.id, ...upload };
-      this.archive.asset(this.sessions.get(caller.entry.id), { ...upload, origin: 'upload' });
+      if (destination !== null && (!isAbsolute(destination) || destination.length > 4096 || destination.includes('\0'))) {
+        throw new UploadError('invalid_directory', 'Upload destination must be an absolute folder path.', 400);
+      }
+      const upload = await saveUpload(req, destination || entry.cwd, name);
+      const event = { type: 'upload.done', sessionId: entry.id, ...upload };
+      this.archive.asset(this.sessions.get(entry.id), { ...upload, origin: 'upload' });
       this.broadcast(event);
       sendJson(res, 200, { ok: true, path: upload.path, name: upload.name });
     } catch (error) {
@@ -1966,7 +2140,7 @@ class HeadlessServer {
       res.writeHead(403).end();
       return;
     }
-    if (!isAllowedWebSocketOrigin(req.headers.origin, req.headers.host, this.host)) {
+    if (!isAllowedWebSocketOrigin(req.headers.origin, req.headers.host, this.host) || !this.allowLocalHost(req)) {
       res.writeHead(403).end();
       return;
     }
@@ -1983,7 +2157,7 @@ class HeadlessServer {
   }
 
   handleAgents(req, res) {
-    if (!isLoopbackAddress(req.socket?.remoteAddress)) {
+    if (!isLoopbackAddress(req.socket?.remoteAddress) || !this.allowLocalHost(req)) {
       sendJson(res, 403, { ok: false, error: 'local_only' });
       return;
     }
@@ -2037,6 +2211,7 @@ class HeadlessServer {
         const closed = sessions.map((session) => session.waitForClose?.() || Promise.resolve());
         for (const session of sessions) session.close();
         await Promise.all([...closed, requestsClosed]);
+        this.forkTransport.stop();
         await this.archive.close();
         await this.pluginManager.close();
         this.saveState('shutdown');
@@ -2054,6 +2229,17 @@ class HeadlessServer {
     })();
     return this.closePromise;
   }
+}
+
+function isDirectory(path) {
+  try { return Boolean(path) && statSync(path).isDirectory(); } catch { return false; }
+}
+
+// Where the shell last was, then where it was created, then home if both folders are gone.
+function shellResumeCwd(entry) {
+  if (isDirectory(entry.shellCwd)) return entry.shellCwd;
+  if (isDirectory(entry.cwd)) return entry.cwd;
+  return require('os').homedir();
 }
 
 function parseArgs(argv, env = process.env) {
@@ -2118,7 +2304,7 @@ async function main(argv = process.argv.slice(2), env = process.env) {
       const migrated = require('./legacy-migration').migrateLegacy({ dataDir: options.dataDir || DEFAULT_DATA_DIR });
       if (migrated) console.log(`Imported ${migrated.sessions} legacy CliDeck sessions. Resume them from the sidebar.`);
     }
-    server = new HeadlessServer({ ...options, serverLock: lock, freshInstall });
+    server = new HeadlessServer({ ...options, serverLock: lock, freshInstall, requireProtocol: true });
     address = await server.listen();
   } catch (error) {
     server?.persistence.close();
@@ -2129,7 +2315,12 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   console.log(startupBanner({
     version: ENGINE_BUILD_VERSION, url: address.httpUrl, isTTY: process.stdout.isTTY,
   }));
+  if (require('./network-guard').offline()) {
+    const monitors = require('./network-guard').monitorsAllowed() ? 'Monitors keep network access (CLIDECK_OFFLINE_ALLOW_MONITORS).' : 'Monitor checks run without network.';
+    console.log(`Offline mode (CLIDECK_OFFLINE): the engine, plugins and helper processes have no network access. Agent sessions are unaffected. ${monitors}`);
+  }
   installShutdownHandlers(server);
+  server.resumeShellsOnStart();
   const { Updates } = require('./updates');
   let notifiedVersion = '';
   server.updates = new Updates({ onChange: event => {
@@ -2137,6 +2328,7 @@ async function main(argv = process.argv.slice(2), env = process.env) {
     if (event.state === 'available' && event.latestVersion !== notifiedVersion) {
       notifiedVersion = event.latestVersion;
       void notifyUpdate({ currentVersion: event.currentVersion,
+        instruction: event.instruction,
         sourceCheckout: existsSync(require('path').join(__dirname, '../.git')),
         check: async () => event.latestVersion });
     }

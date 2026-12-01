@@ -100,9 +100,10 @@ process.stdin.resume();
     );
 
     writeFileSync(transcriptPath, 'CONTEXT_SURVIVED\n');
+    // Fork: Claude/Codex hooks must carry their launch token (a restarted process reuses the CliDeck ID).
     const hook = await fetch(`${address.httpUrl}/hooks/${created.sessionId}/session-start`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-clideck-launch': server.sessions.get(created.sessionId).hookToken },
       body: JSON.stringify({ transcript_path: transcriptPath }),
     });
     assert.equal(hook.status, 204);

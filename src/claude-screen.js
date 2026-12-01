@@ -100,14 +100,17 @@ function latestAgentText(lines, userPrompts = []) {
   return cleanAgentText(latest.text);
 }
 
-function hasInputPrompt(lines) {
-  return lines.slice(-8).some((line) => /^\s*[❯›](?:\s|\u00a0)*$/u.test(line));
+// `promptLines` (optional) is the same screen with faint text blanked: Claude Code 2.1.3xx draws its
+// input placeholder ("Try …") faint, and a prompt holding only a placeholder is empty.
+function hasInputPrompt(lines, promptLines = lines) {
+  return promptLines.slice(-8).some((line) => /^\s*[❯›](?:\s|\u00a0)*$/u.test(line));
 }
 
-function hasSettledPrompt(lines) {
-  const tail = lines.slice(-12);
-  return hasInputPrompt(tail)
-    && !tail.some((line) => /esc to interrupt|running stop hooks/i.test(line));
+// `promptLines` is the screen with faint text blanked (Claude draws its input placeholder faint);
+// busy markers are read from the full screen, since hints such as "esc to interrupt" may be faint too.
+function hasSettledPrompt(lines, promptLines = lines) {
+  return hasInputPrompt(lines, promptLines.slice(-12))
+    && !lines.slice(-12).some((line) => /esc to interrupt|running stop hooks/i.test(line));
 }
 
 module.exports = {

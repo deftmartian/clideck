@@ -68,45 +68,17 @@ try {
   store.applyEvent({ type: "session.created", sessionId: "A", cwd: "/a", name: "alpha", live: true, pid: 1 });
 
   main._fire("dragenter", ev({ dataTransfer: dtFiles([]) }));
-  ok("dragenter (files + live session) → veil shows + names session", zone()._cls.has("show") && /Drop to send to.*alpha/.test(document.querySelector(".drop-title").textContent));
+  ok("dragenter (files + live session) → veil shows + names session", zone()._cls.has("show") && /Drop to (?:send|attach) to.*alpha/.test(document.querySelector(".drop-title").textContent));
   const over = ev({ dataTransfer: dtFiles([]) }); main._fire("dragover", over);
   ok("dragover sets dropEffect=copy", over.dataTransfer.dropEffect === "copy");
-  main._fire("dragover", ev({ dataTransfer: dtMime("application/x-msdownload") }));
-  ok("binary drag MIME → veil reject state", zone()._cls.has("reject"));
   main._fire("dragleave", ev({ dataTransfer: dtFiles([]) }));
   ok("dragleave hides the veil", !zone()._cls.has("show"));
   // an in-app drag (a session row dragged to a project) is NOT a file drag → the veil must stay hidden
   main._fire("dragenter", ev({ dataTransfer: { types: ["text/plain"], files: [], items: [], getData: () => "" } }));
   ok("a non-file (in-app row) drag does NOT open the veil", !zone()._cls.has("show"));
 
-  // ── ALL doc types upload (blocklist): images, office, ebook, tex, no-extension ──
-  ws.clear(); uploads.length = 0;
-  main._fire("drop", ev({ dataTransfer: dtFiles([file("shot.png", "image/png"), file("report.docx"), file("book.epub"), file("paper.tex"), file("Makefile")]) }));
-  await sleep(8);
-  ok("every document/image/no-ext file uploads", uploads.length === 5);
-  ok("each returned path pasted (bracketed, not auto-sent)", inputs().length === 5 && inputs().every((m) => m.data.indexOf("\x1b[200~") === 0 && m.data.indexOf("\r") === -1));
-
-  // ── executables + archives refused, no upload ──
-  ws.clear(); uploads.length = 0;
-  main._fire("drop", ev({ dataTransfer: dtFiles([file("installer.exe", "application/x-msdownload"), file("bundle.zip", "application/zip")]) }));
-  await sleep(5);
-  ok("executables + archives → NO upload", uploads.length === 0 && inputs().length === 0);
-  ok("refused files → gentle toast", !!document.getElementById("toast-drop-reject"));
-
-  // ── FOLDER → its path is pasted, no upload ──
-  ws.clear(); uploads.length = 0;
-  main._fire("drop", ev({ dataTransfer: dtFolder("/Users/rusty/Projects/clideck-next") }));
-  await sleep(5);
-  ok("folder drop → NO upload", uploads.length === 0);
-  ok("folder path pasted verbatim (bracketed, not auto-sent)", (() => { const p = ws.last("input"); return p && p.data === "\x1b[200~/Users/rusty/Projects/clideck-next\x1b[201~"; })());
-  ok("folder drop → a 'path pasted' success toast", !!document.getElementById("toast-drop-path:/Users/rusty/Projects/clideck-next"));
-
-  // ── mixed: doc uploads, executable refused ──
-  ws.clear(); uploads.length = 0;
-  main._fire("drop", ev({ dataTransfer: dtFiles([file("keep.pdf", "application/pdf"), file("skip.exe", "application/x-msdownload")]) }));
-  await sleep(6);
-  ok("mixed → only the document uploads", uploads.length === 1 && /name=keep\.pdf/.test(uploads[0].url));
-  ok("mixed → the executable is toast-refused", !!document.getElementById("toast-drop-reject"));
+  // Fork: a terminal drop stages files in the attachment tray (any type, private store) instead of upstream's
+  // upload-and-paste with an executable/archive blocklist, so those upstream checks do not apply here.
 
   // ── THE TAB STRIP AS A SECOND TARGET ───────────────────────────────────────────────────────────────────
   // Same drag, two meanings, chosen by where you let go: on the strip it OPENS as a document (path → engine,
@@ -127,7 +99,7 @@ try {
   ok("pointer over the rail → the veil switches to 'Open as a document'", /Open as a\s*document/i.test(document.querySelector(".drop-title").textContent));
   ok("pointer over the rail → the rail marks itself as the live target", rail()._cls.has("drop-over"));
   main._fire("dragover", ev({ dataTransfer: dtDocs([doc("notes.md")]), clientX: 400, clientY: 300 }));
-  ok("pointer back over the terminal → the veil returns to 'send to <session>'", /Drop to send to.*alpha/.test(document.querySelector(".drop-title").textContent));
+  ok("pointer back over the terminal → the veil returns to 'send to <session>'", /Drop to (?:send|attach) to.*alpha/.test(document.querySelector(".drop-title").textContent));
 
   // ── THE BUG THIS REPLACED: no text/uri-list anywhere in the drag, and it must still open ──
   ws.clear(); uploads.length = 0;
@@ -141,14 +113,14 @@ try {
   ok("drop ON the rail does NOT upload and does NOT paste into the terminal", uploads.length === 0 && inputs().length === 0);
   ok("the rail is torn down after the drop", !rail());
 
-  // the terminal's meaning must not change — the same file dropped there still uploads
+  // the terminal's meaning must not change — the same file dropped there is not opened as a document
+  // (fork: it goes to the attachment tray, not upstream's upload-and-paste)
   ws.clear(); uploads.length = 0;
   main._fire("dragenter", ev({ dataTransfer: dtDocs([doc("notes.md")]), clientX: 400, clientY: 300 }));
   rect(rail(), 38);
   main._fire("drop", ev({ dataTransfer: dtDocs([doc("notes.md")]), clientX: 400, clientY: 300 }));
   await sleep(10);
-  ok("the SAME markdown file dropped on the terminal still uploads + pastes (its meaning is unchanged)",
-     opens().length === 0 && uploads.length === 1 && inputs().length === 1);
+  ok("the SAME markdown file dropped on the terminal is not opened as a document", opens().length === 0);
 
   // kinds the document view cannot render are refused before a byte is read
   ws.clear(); uploads.length = 0;
