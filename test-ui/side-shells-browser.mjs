@@ -48,9 +48,20 @@ try {
   };
   const waitText = (label, text) => page.waitForFunction(([l, t]) => (document.querySelector(`.side-term[aria-label="${l}"] .xterm-rows`)?.textContent || '').includes(t), [label, text], { timeout: 10000 });
 
-  // Open two side shells (shortcut, then the Terminal tab menu) and spread them over three groups.
-  await page.locator('#term-panel .xterm-screen').click();
-  await page.keyboard.press('Control+Alt+Backquote');
+  // A session with nothing open beside its terminal has no tab strip, so the header button is the visible way in.
+  assert.equal(await page.locator('#pane-tabs').isHidden(), true, 'a bare session shows no tab strip');
+  const shellButton = page.locator('#th-side-shell');
+  assert.equal(await shellButton.isVisible(), true, 'the header offers a side shell anyway');
+  assert.equal(await shellButton.getAttribute('aria-disabled'), 'false');
+  // Header buttons sit side by side: none overlaps its neighbour and none is narrower than its own content.
+  const header = await page.evaluate(() => [...document.querySelectorAll('.th-actions > button')].filter((b) => b.offsetParent).map((b) => {
+    const r = b.getBoundingClientRect(); return { id: b.id || b.getAttribute('aria-label'), left: r.left, right: r.right, overflow: b.scrollWidth > b.clientWidth + 1 };
+  }));
+  for (let i = 1; i < header.length; i++) assert.ok(header[i].left >= header[i - 1].right - 0.5, `header buttons overlap: ${header[i - 1].id} / ${header[i].id}`);
+  assert.deepEqual(header.filter((b) => b.overflow).map((b) => b.id), [], 'no header button spills past its own width');
+
+  // Open two side shells (header button, then the Terminal tab menu) and spread them over three groups.
+  await shellButton.click();
   await tab('Shell 1').waitFor();
   await page.waitForFunction(() => document.querySelector('.side-term[aria-label="Shell 1"] .xterm-screen'));
   assert.equal(await layout(), 'Terminal | Shell 1', 'the first side shell opens beside the terminal');
@@ -85,6 +96,30 @@ try {
   assert.ok(agentInput.slice(before).join('').includes('agent-only'), 'the agent terminal gets its own keys');
   assert.ok(!agentInput.join('').includes('one-$') && !agentInput.join('').includes('two-$'), 'keys typed in side shells never reach the agent');
   assert.ok(!(await paneText('Shell 1')).includes('AGENT<') && !(await paneText('Shell 2')).includes('AGENT<'), 'agent output never lands in a side shell');
+
+  // The other two ways in: the shortcut, and the sidebar session menu. Four is the cap, and every entry point knows it.
+  await page.locator('#term-panel .xterm-screen').click();
+  await page.keyboard.press('Control+Alt+Backquote');
+  await tab('Shell 3').waitFor();
+  const rowMenu = async () => { await page.locator(`.row[data-id="${agent.id}"] .r-menu-btn`).click(); await page.getByRole('menuitem').first().waitFor(); };
+  await rowMenu();
+  await page.getByRole('menuitem', { name: 'Open a side shell', exact: true }).click();
+  await tab('Shell 4').waitFor();
+  await page.waitForFunction(() => document.getElementById('th-side-shell')?.getAttribute('aria-disabled') === 'true', {}, { timeout: 5000 });
+  await rowMenu();
+  assert.equal(await page.getByRole('menuitem', { name: 'Open a side shell', exact: true }).count(), 0, 'at the cap the session menu drops the row');
+  await page.keyboard.press('Escape');
+  assert.equal(server.persistence.list().filter((entry) => entry.sideOf === agent.id).length, 4);
+  // Close the two extra shells again, so the rest of the lane works with two.
+  // A shell still printing its first prompt counts as busy, and closing a busy one asks first: say yes here.
+  const accept = (dialog) => dialog.accept(); page.on('dialog', accept);
+  for (const name of ['Shell 4', 'Shell 3']) { await tab(name).first().locator('.cd-tab-x').click(); await tab(name).waitFor({ state: 'detached' }); }
+  page.off('dialog', accept);
+  await page.waitForFunction(() => document.getElementById('th-side-shell')?.getAttribute('aria-disabled') === 'false', {}, { timeout: 5000 });
+  const closeDeadline = Date.now() + 5000;
+  while (server.persistence.list().filter((entry) => entry.sideOf === agent.id).length !== 2 && Date.now() < closeDeadline) await settle(50);
+  assert.equal(server.persistence.list().filter((entry) => entry.sideOf === agent.id).length, 2, 'the engine closed both');
+  assert.equal(await layout(), 'Terminal | Shell 1 | Shell 2');
 
   // A file dropped on a side shell is not a terminal drop: nothing is uploaded into the agent's draft.
   const posts = []; const onRequest = (r) => { if (r.method() === 'POST') posts.push(r.url()); }; page.on('request', onRequest);
@@ -128,6 +163,12 @@ try {
   await typeInto('Shell 2', 'echo back-$((9*9))');
   await waitText('Shell 2', 'back-81');
 
+  // The agent comes back dormant after an engine restart: no way in offers a side shell for it.
+  assert.equal(await page.locator('#th-side-shell').isHidden(), true, 'a dormant session has no header button');
+  await page.locator(`.row[data-id="${agent.id}"] .r-menu-btn`).click(); await page.getByRole('menuitem').first().waitFor();
+  assert.equal(await page.getByRole('menuitem', { name: 'Open a side shell', exact: true }).count(), 0, 'nor a session-menu row');
+  await page.keyboard.press('Escape');
+
   assert.deepEqual(errors, [], 'no browser runtime errors');
-  console.log(`PASS ${browserType.name()}: agent + two side shells on three slots of one socket, isolated input and output, survive a reconnect and an engine restart`);
+  console.log(`PASS ${browserType.name()}: header button in a bare session, agent + two side shells on three slots of one socket, isolated input and output, shortcut and session menu up to the cap, survive a reconnect and an engine restart, nothing offered for a dormant session`);
 } finally { await browser?.close(); await server.close(); rmSync(dir, { recursive: true, force: true }); }

@@ -2,7 +2,7 @@
 
 The maintenance record for the fork: what it changes and why, what to check when
 rebasing onto the next upstream release, how to verify, and the deployment
-boundary. The fork is `2.7.0-fork.11` on upstream `6bf390a` (CliDeck 2.7.0, tag
+boundary. The fork is `2.7.0-fork.12` on upstream `6bf390a` (CliDeck 2.7.0, tag
 `v2.7.0`). The v2 engine and plugin SDK replace v1; Autopilot is retired.
 
 ## Rebasing onto a new upstream release
@@ -23,6 +23,24 @@ Always commit `public/`: a package cannot restore client sources or tests.
    and packaging", then add a release entry here and update the hotspots.
 
 ## Releases
+
+### 2.7.0-fork.12
+
+- **Side shells you can find.** A session with nothing open beside its
+  terminal has no tab strip, so the tab menu's "Open a side shell" was
+  unreachable and `Ctrl+Alt+`` was the only, undocumented, way in. Added a
+  shell button in the session header (beside Files, shortcut in its tooltip)
+  and an "Open a side shell" row in the sidebar session menu. All entry points
+  share one gate; the button is hidden for a dormant session or an engine
+  without slots, and `aria-disabled` with the reason at the cap or offline.
+  See "Side shells".
+- **Attach no longer overlaps Trim & Copy.** The header's text button took the
+  30px icon-button width; it now sizes to its label. The side-shell browser
+  lane checks that no header button overlaps another or spills past its width.
+- **Antigravity sessions resume.** agy (1.5.22+) has no flag to pick a
+  conversation id up front, so its `SessionStart` hook reports `conversationId`
+  and `transcriptPath`, and a restart relaunches `agy --conversation <id>`.
+  See "Antigravity resume".
 
 ### 2.7.0-fork.11
 
@@ -251,7 +269,12 @@ group stores nothing and renders upstream's DOM exactly. Files:
 `test-ui/groups-it.mjs`, `test-ui/groups-browser.mjs`.
 
 **Side shells** (split-pane step 4). A plain shell owned by an agent session
-(`sideOf`), opened from any tab menu ("Open a side shell") or `Ctrl+Alt+``.
+(`sideOf`), opened from the session header's shell button, the sidebar session
+menu, any tab menu ("Open a side shell") or `Ctrl+Alt+``. The header button and
+the session-menu row exist because a session with nothing open beside its
+terminal has no tab strip; the row is a host action (`clideck-fork`) in the
+`session.menu` placement, so `session-menu.js` stays upstream. Every entry
+point uses the same gate: a live parent, a connection, slots, under the cap.
 The engine (`src/fork/side-shells.js`) starts it in the parent's current
 folder and project (refused if that folder is gone), at most four per parent;
 it rides worker metadata into persistence and both `session.created`
@@ -409,6 +432,31 @@ conflict but must follow upstream API changes.
 | `public/js/app.js` | `initFork()` only |
 | `public/js/notify.js`, `ui/session-menu.js` | `canAlertSession()` suppresses idle sound/browser alerts (and hides Mute) for plain shells and non-agent custom commands |
 | `public/js/ui/settings.js` | the "Agent previews" row (`placementSettingRow` from `fork-groups.js`) |
+
+## Antigravity resume
+
+`src/fork/antigravity-hooks.js` owns one named hook, `clideck`, in agy's global
+`~/.gemini/config/hooks.json` and leaves every other key alone; a file it can't
+parse is left untouched (no handle, nothing else breaks). Its `SessionStart`
+handler is the env-driven `src/codex-hook.js`, which posts only inside a CliDeck
+session and exits 0 everywhere else, so agy outside CliDeck is unaffected. It is
+written (atomically, mode kept, default 0600) by a real launch only: one with a
+hook token. The server requires the launch token for agy hooks. The first prompt
+creates the conversation and fires the hook; a session that never got a prompt
+has no handle and restarts as a fresh agy. The handle stays optional in
+`resume-diagnostics.js`: with one, resume passes `--conversation <id>`; without,
+agy starts fresh, as before. A launcher that picks its own conversation (`-c`,
+`-r`, `--continue`, `--conversation`, `--resume`) keeps it. To remove the
+integration, delete the `clideck` key from that hooks.json. The command is
+guarded (`[ -x node ] && [ -f helper ] || exit 0`), so an entry left by a
+removed install is a silent no-op until the next launch rewrites it.
+
+Known limits: an `agy` started inside an Antigravity session inherits its
+session ID and token, so its first prompt replaces the parent's handle. And
+`/resume` inside agy may not fire `SessionStart`, so the handle can lag a
+conversation switch made that way; `/clear` starts a new conversation and does.
+
+Fork-only files added with 2.7.0-fork.12: `src/fork/antigravity-hooks.js`.
 
 Fork-only files added with 2.7.0-fork.11 (no upstream conflicts, but they follow
 `content-dock.js`, the stream protocol and session events):

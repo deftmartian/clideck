@@ -7,7 +7,9 @@ import { installFakeDom, installFakeWs, bubbleFire } from "./fakedom.mjs";
 const dom = installFakeDom();
 const ws = installFakeWs();
 const mk = (tag, id, parent = document.body) => { const el = document.createElement(tag); el.id = id; parent.appendChild(el); return el; };
-mk("div", "rp"); mk("button", "th-files");
+mk("div", "rp");
+const thActions = document.createElement("div"); thActions.className = "th-actions"; document.body.appendChild(thActions);
+mk("button", "th-files", thActions);
 const paneTabs = mk("div", "pane-tabs"), paneBody = mk("div", "pane-body");
 const termPanel = mk("div", "term-panel", paneBody); mk("div", "term", termPanel);
 const WIDE = { left: 0, top: 0, right: 1200, bottom: 800, width: 1200, height: 800 };
@@ -35,6 +37,7 @@ const { initContentDock, presentInDock } = await import("../public/js/ui/content
 const { configureTerminalStream, resumeTerminal } = await import("../public/js/terminal-stream.js");
 const side = await import("../public/js/fork-side-terminal.js");
 const { initFiles } = await import("../public/js/ui/files.js");
+const { resolveActions, runAction } = await import("../public/js/ui/action-registry.js");
 const checks = [];
 const ok = (name, pass) => { checks.push([name, !!pass]); console.log((pass ? "  ok   " : "  FAIL ") + name); };
 const tick = async () => { for (let i = 0; i < 8; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
@@ -49,6 +52,8 @@ const tabEl = (id) => document.querySelectorAll(".cd-tab").find((t) => name(t) =
 const menuFor = (id) => { tabEl(id)._fire("contextmenu", { clientX: 1, clientY: 1 }); return [...document.querySelectorAll(".menu-item")]; };
 const shellCreates = () => ws.sent.filter((m) => m.type === "session.create" && m.sideOf);
 const slotMessages = (type) => ws.sent.filter((m) => m.type === type && m.slot);
+const headerBtn = () => document.getElementById("th-side-shell");
+const menuAction = async (id) => (await resolveActions("session.menu", { session: { id, live: true } })).find((a) => a.id === "open-side-shell");
 const created = (id, extra = {}) => side.interceptSideShell({ type: "session.created", sessionId: id, sideOf: "P", name: "Shell " + id.slice(-1), live: true, provider: "shell", ...extra });
 
 connectWs(); await tick();
@@ -64,10 +69,13 @@ resumeTerminal({ type: "sessions.inventory", ids: ["P"] });
 dom.winFire("keydown", { ctrlKey: true, altKey: true, code: "Backquote", stopPropagation() {} });
 presentInDock({ sessionId: "P", contentId: "DOC", kind: "text", name: "doc.txt", url: "/content/DOC" }); await tick();
 ok("an engine without slots offers no side shell (shortcut or menu)", shellCreates().length === 0 && !menuFor("T").some((m) => m.textContent === "Open a side shell"));
+ok("nor a header button or a session-menu row", headerBtn()?.parentNode === thActions && headerBtn().hidden === true && !(await menuAction("P")));
 
 // ── open one with the shortcut ──
 resumeTerminal({ type: "sessions.inventory", ids: ["P"], features: ["slots"] });
 document.querySelector(".cd-tab-term")._fire("click"); await tick();
+ok("with slots the header button shows, enabled, naming its shortcut", headerBtn().hidden === false && headerBtn().getAttribute("aria-disabled") === "false" && headerBtn().title.includes("Ctrl+Alt+`"));
+ok("and the session menu offers a side shell", !!(await menuAction("P")));
 dom.winFire("keydown", { ctrlKey: true, altKey: true, code: "Backquote", stopPropagation() {} });
 ok("Ctrl+Alt+` asks the engine for a side shell of the selected session", shellCreates().length === 1 && shellCreates()[0].sideOf === "P" && shellCreates()[0].provider === "shell");
 ok("its session.created is taken before the store", created("SH1") === true && !store.sessions.has("SH1"));
@@ -137,6 +145,15 @@ for (const id of ["SH3", "SH4", "SH5", "SH6"]) created(id);
 await tick();
 ok("at four side shells the menu row is disabled", menuFor("T").find((m) => m.textContent === "Open a side shell").disabled === true);
 ok("and the shortcut asks for nothing", side.openSideShell("P") === false);
+ok("the header button is disabled and says why, in its label too", headerBtn().getAttribute("aria-disabled") === "true" && /limit of 4 reached/.test(headerBtn().title) && /limit of 4 reached/.test(headerBtn().getAttribute("aria-label")));
+const capCreates = shellCreates().length; headerBtn()._fire("click");
+ok("clicking it at the cap asks for nothing", shellCreates().length === capCreates);
+ok("the Terminal tab menu row is disabled by the same gate", menuFor("T").find((m) => m.textContent === "Open a side shell").disabled === true);
+side.interceptSideShell({ type: "session.created", sessionId: "SH6", sideOf: "P", name: "Shell 6", live: false, resumable: true }); await tick();
+ok("a shell paused by an engine stop frees a place: button and menu agree", headerBtn().getAttribute("aria-disabled") === "false" && !!(await menuAction("P")));
+created("SH6"); await tick();
+ok("resumed, it is back at the cap: button and menu agree", headerBtn().getAttribute("aria-disabled") === "true" && !(await menuAction("P")));
+ok("and the session menu drops the row", !(await menuAction("P")));
 store.applyEvent({ type: "session.closed", sessionId: "P" }); await tick();
 ok("when the agent session goes, its side shells are forgotten", side.__sideShellsForTest().length === 0);
 
@@ -144,7 +161,10 @@ ok("when the agent session goes, its side shells are forgotten", side.__sideShel
 store.applyEvent({ type: "session.created", sessionId: "Q", provider: "claude-code", name: "Agent 2", cwd: "/tmp", live: true, pid: 2 });
 store.select("Q"); await tick();
 document.body.classList.add("mobile-ui"); resizeCallbacks.forEach((fn) => fn());
-side.openSideShell("Q");
+const beforeQ = shellCreates().length;
+ok("a new session's header button is enabled again", headerBtn().hidden === false && headerBtn().getAttribute("aria-disabled") === "false");
+headerBtn()._fire("click");
+ok("the header button opens a side shell for the session on screen", shellCreates().length === beforeQ + 1 && shellCreates().at(-1).sideOf === "Q");
 side.interceptSideShell({ type: "session.created", sessionId: "QS", sideOf: "Q", name: "Shell 1", live: true }); await tick();
 ok("on a phone a side shell opens as a tab", strips().length === 0 && tabsOf(paneTabs).join() === "T,shell:QS" && side.__sideShellsForTest().find((s) => s.id === "QS").slot);
 document.body.classList.remove("mobile-ui");
@@ -243,9 +263,25 @@ store.select("CRE"); await tick();
 ok("openSideShell sends theme and touchUi", side.openSideShell("CRE") === true && typeof shellCreates().at(-1)?.theme === "string" && typeof shellCreates().at(-1)?.touchUi === "boolean");
 const interceptedFail = side.interceptSideShell({ type: "session.create.result", sideOf: "CRE", success: false, error: "spawn failed" });
 ok("failed session.create.result for sideOf is intercepted and shows a toast", interceptedFail === true && !!document.querySelector(".toast"));
+presentInDock({ sessionId: "CRE", contentId: "CDOC", kind: "text", name: "c.txt", url: "/content/CDOC" }); await tick();
 store.setConnected(false);
 ok("openSideShell refuses when disconnected", side.openSideShell("CRE") === false);
+ok("the header button is disabled while disconnected", headerBtn().getAttribute("aria-disabled") === "true" && /not connected/.test(headerBtn().title));
+ok("and so is the Terminal tab menu row", menuFor("T").find((m) => m.textContent === "Open a side shell")?.disabled === true);
 store.setConnected(true);
+ok("and enabled again on reconnect", headerBtn().getAttribute("aria-disabled") === "false");
+
+// ── the sidebar session menu, for a session that is not on screen ──
+store.applyEvent({ type: "session.created", sessionId: "ROW", provider: "claude-code", name: "Row", cwd: "/tmp", live: true, pid: 9 });
+store.applyEvent({ type: "session.created", sessionId: "DORM", provider: "claude-code", name: "Dormant", cwd: "/tmp", live: false });
+await tick();
+ok("a dormant session's menu offers no side shell", !(await menuAction("DORM")));
+const rowAction = await menuAction("ROW");
+const beforeRow = shellCreates().length;
+ok("the row action runs", store.activeId === "CRE" && (await runAction(rowAction, rowAction.context)) === true);
+ok("it selects that session, then asks for its side shell", store.activeId === "ROW" && shellCreates().length === beforeRow + 1 && shellCreates().at(-1).sideOf === "ROW");
+store.select("DORM"); await tick();
+ok("the header button hides for a dormant session", headerBtn().hidden === true);
 
 if (checks.some(([, pass]) => !pass)) process.exitCode = 1;
 else console.log(`\n${checks.length}/${checks.length} side shell checks passed`);

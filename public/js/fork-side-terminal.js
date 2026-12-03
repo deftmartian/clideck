@@ -20,6 +20,7 @@ import { openWorkspaceTab, dropWorkspaceTab } from "./ui/content-dock.js";
 import { toast } from "./ui/toast.js";
 import { subscribe as subscribeSlot, slotsSupported, onSlotsReady, SIDE_SLOTS } from "./terminal-slots.js";
 import { registerTabMenuRows, onAfterRender } from "./fork-groups.js";
+import { registerAction } from "./ui/action-registry.js";
 
 export const MAX_SIDE_SHELLS = 4;              // per agent session; the engine enforces the same cap
 const OPEN_WINDOW_MS = 15000;
@@ -30,14 +31,21 @@ const gone = new Set();                        // closed side shells whose last 
 
 const tabId = (shell) => "workspace:$core/shell:" + shell.id;
 const liveShellsOf = (parentId) => [...shells.values()].filter((shell) => shell.parent === parentId && shell.live);
+const SHORTCUT = "Ctrl+Alt+`";
+let headerButton = null;
+
+// Whether `parentId` can take another side shell now. Every entry point (button, menus, shortcut) asks this.
+function canOpenFor(parentId) {
+  const parent = store.sessions.get(parentId);
+  return !!parent && parent.live !== false && store.connected && slotsSupported() && liveShellsOf(parentId).length < MAX_SIDE_SHELLS;
+}
 
 export function initSideShells() {
   setEventInterceptor(interceptSideShell);
   registerTabMenuRows((entry) => {
     const parent = store.sessions.get(entry && entry.sid);
     if (!parent || parent.live === false || !slotsSupported()) return [];
-    const full = liveShellsOf(parent.id).length >= MAX_SIDE_SHELLS;
-    return [{ label: "Open a side shell", disabled: full, onSelect: (ctl) => { ctl.close(); openSideShell(parent.id); } }];
+    return [{ label: "Open a side shell", disabled: !canOpenFor(parent.id), onSelect: (ctl) => { ctl.close(); openSideShell(parent.id); } }];
   });
   // Ctrl+Alt+` opens a side shell for the selected session. Physical key, never with AltGr.
   window.addEventListener("keydown", (e) => {
@@ -48,6 +56,7 @@ export function initSideShells() {
     e.preventDefault(); e.stopPropagation();
     openSideShell(parent.id);
   }, true);
+  initEntryPoints();
   onAfterRender(syncSlots);
   onSlotsReady(syncSlots);
   // A side terminal wears its agent session's theme, and follows it when the theme or app mode changes.
@@ -56,8 +65,62 @@ export function initSideShells() {
   store.on("session:remove", (id) => { for (const shell of [...shells.values()]) if (shell.parent === id) forget(shell); });
 }
 
+// The tab menu row and the shortcut need a tab strip or a known key. A session with nothing open beside its
+// terminal has no strip at all (content-dock hides an empty one), so two entry points don't depend on it: a
+// button in the session header, and a row in the sidebar session menu. The row is a host action in the
+// "session.menu" placement, the same surface plugins use, so the core menu file stays untouched.
+function initEntryPoints() {
+  const actions = typeof document !== "undefined" && document.querySelector(".th-actions");
+  if (actions && !document.getElementById("th-side-shell")) {
+    headerButton = document.createElement("button");
+    headerButton.type = "button"; headerButton.id = "th-side-shell"; headerButton.className = "th-side-shell";
+    headerButton.setAttribute("aria-label", "Open a side shell");
+    headerButton.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M12 15h5"/></svg>';
+    headerButton.hidden = true;
+    // aria-disabled, not disabled: the button stays focusable, so a keyboard or screen-reader user still hears why.
+    headerButton.addEventListener("click", () => { const parent = store.active(); if (parent && canOpenFor(parent.id)) openSideShell(parent.id); });
+    // Beside Files: both open a tab in this session's pane.
+    const files = document.getElementById("th-files");
+    actions.insertBefore(headerButton, (files && files.parentNode === actions ? files.nextElementSibling : actions.firstElementChild) || null);
+  }
+  for (const event of ["active", "session:update", "session:remove", "connection", "reset"]) store.on(event, syncEntryPoints);
+  onSlotsReady(syncEntryPoints);
+  syncEntryPoints();
+  registerAction("clideck-fork", {
+    id: "open-side-shell", label: "Open a side shell", placements: ["session.menu"], hasWhen: true,
+  }, async (kind, _id, context) => {
+    const parentId = context && context.session && context.session.id;
+    if (kind === "match-action") return !!parentId && canOpenFor(parentId);
+    if (kind !== "run-action" || !parentId || !canOpenFor(parentId)) return false;
+    // A throw here would reach the registry's error handler and show as "Plugin client stopped"; it's not a plugin.
+    try {
+      // The shell opens in its session's pane, so that pane has to be the one on screen.
+      if (store.activeId !== parentId) store.select(parentId);
+      return openSideShell(parentId);
+    } catch (error) {
+      toast.warn({ title: "Couldn't open side shell", body: String(error && error.message || error) });
+      return false;
+    }
+  });
+}
+
+// Hidden where a side shell can't exist (no session, a dormant one, no slots); disabled while the session is
+// at the cap or the engine is away, with the reason in the tooltip.
+function syncEntryPoints() {
+  if (!headerButton) return;
+  const parent = store.active();
+  headerButton.hidden = !parent || parent.live === false || !slotsSupported();
+  if (headerButton.hidden) return;
+  const full = liveShellsOf(parent.id).length >= MAX_SIDE_SHELLS;
+  const reason = full ? `limit of ${MAX_SIDE_SHELLS} reached` : !store.connected ? "not connected" : "";
+  headerButton.setAttribute("aria-disabled", reason ? "true" : "false");
+  // The label carries the reason too: the mobile menu shows aria-label as the row's text, and touch has no tooltip.
+  headerButton.setAttribute("aria-label", reason ? `Open a side shell (${reason})` : "Open a side shell");
+  headerButton.title = reason ? `Open a side shell — ${reason}` : `Open a side shell (${SHORTCUT})`;
+}
+
 export function openSideShell(parentId) {
-  if (!store.connected || !slotsSupported() || liveShellsOf(parentId).length >= MAX_SIDE_SHELLS) return false;
+  if (!canOpenFor(parentId)) return false;
   opening.set(parentId, Date.now());
   send({
     type: "session.create", provider: "shell", sideOf: parentId, cols: 80, rows: 24,
@@ -97,7 +160,8 @@ function upsert(ev) {
     shell = { id: ev.sessionId, parent: ev.sideOf, name: ev.name || "Shell", live: ev.live !== false, status: "idle",
       node: null, mount: null, term: null, handle: null, sent: "", observer: null };
     shells.set(shell.id, shell);
-  } else { shell.live = ev.live !== false; shell.name = ev.name || shell.name; }
+    syncEntryPoints();
+  } else { shell.live = ev.live !== false; shell.name = ev.name || shell.name; syncEntryPoints(); }   // a pause or resume moves the count
   if (!shell.live) {
     // Stopped with the engine (it resumes on start): keep its tab and xterm, give back the slot, and wait.
     // Exited or closed: it goes. A dormant side shell otherwise has no tab in v1 (Reopen is a later step).
@@ -245,6 +309,7 @@ function ended(shell) {
 function forget(shell, dropTab = true) {
   disposeTerm(shell);
   shells.delete(shell.id);
+  syncEntryPoints();
   gone.add(shell.id);
   if (gone.size > 64) gone.delete(gone.values().next().value);   // only late events need it; keep it small
   if (dropTab && shell.tabbed) dropWorkspaceTab(shell.parent, tabId(shell));

@@ -1757,7 +1757,7 @@ class HeadlessServer {
     }
 
     // A restarted terminal reuses its CliDeck ID; hooks from the old process do not.
-    if (['codex', 'claude-code', 'grok'].includes(session.provider.id)
+    if (['codex', 'claude-code', 'grok', 'antigravity'].includes(session.provider.id)
       && !tokensMatch(req.headers['x-clideck-launch'], session.hookToken)) {
       res.writeHead(204).end();
       return;

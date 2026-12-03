@@ -82,6 +82,8 @@ body:not(.mobile-ui) #interface-mode{display:block;position:fixed;right:8px;bott
 .attachment-label small { font-size:11px; opacity:.75; }
 .attachment-item button { flex:none; min-width:36px; min-height:36px; }
 .attachment-item[data-state="error"] { border-color:#d87560; }
+/* Attach is the one text button in the header; the 30px icon-button width made "Attach" spill over Trim & Copy. */
+#terminal-attach { width:auto; padding:0 8px; font:12px var(--sans); }
 .mobile-ui #terminal-attach { display:none; }
 .mobile-ui .attachment-tray { flex-wrap:nowrap; max-height:90px; flex:none; }
 .mobile-ui .attachment-item { flex:0 0 auto; max-width:260px; }
