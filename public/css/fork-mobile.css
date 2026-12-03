@@ -1,5 +1,5 @@
 .fork-mobile-nav,.mobile-sidebar-backdrop,.mobile-git,.mobile-more,#mobile-composer,#mobile-page-reload,.th-actions>select{display:none}
-#pwa-update-banner{position:fixed;top:0;left:0;right:0;z-index:200;background:var(--surface-2);padding:10px;gap:12px}
+#pwa-update-banner{position:fixed;top:0;left:0;right:0;z-index:200;background:var(--surface-2);padding:calc(10px + env(safe-area-inset-top)) 10px 10px;gap:12px}
 #pwa-update-banner:not([hidden]){display:flex}
 #pwa-update-banner button{padding:6px 12px}
 .terminal-draft .pc-draft{display:block;width:100%;min-height:80px;resize:vertical;font:16px var(--sans);background:var(--surface-1);color:var(--text);border:1px solid var(--border);padding:8px}

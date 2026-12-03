@@ -20,7 +20,7 @@ export function initMobile() {
   const button = (label, text = label) => { const el = document.createElement('button'); el.type='button'; el.textContent=text; el.setAttribute('aria-label',label); return el; };
   const nav=button('Sessions','☰'); nav.className='fork-mobile-nav'; app.prepend(nav);
   const backdrop=button('Close sessions'); backdrop.className='mobile-sidebar-backdrop'; app.append(backdrop);
-  const closeNav=(focus=false)=>{document.body.classList.remove('fork-sidebar-open');nav.setAttribute('aria-expanded','false');if(focus)nav.focus({preventScroll:true});};
+  const closeNav=(focus=false)=>{const wasOpen=document.body.classList.contains('fork-sidebar-open');document.body.classList.remove('fork-sidebar-open');nav.setAttribute('aria-expanded','false');if(focus&&wasOpen)nav.focus({preventScroll:true});};
   nav.onclick=()=>{const open=!document.body.classList.contains('fork-sidebar-open');document.body.classList.toggle('fork-sidebar-open',open);nav.setAttribute('aria-expanded',String(open));};
   backdrop.onclick=()=>closeNav(true); closeNav();
   const git=button('Git changes','Git'), more=button('Session actions','•••'); git.className='mobile-git';more.className='mobile-more';header.append(git,more);
@@ -60,13 +60,17 @@ export function initMobile() {
   const discard=button('Discard current draft','Discard');accessories.append(discard);
   discard.onclick=()=>{const id=store.activeId;if(id&&confirm('Discard the current unsent draft?'))discardDraft(id);};
   const recovery=document.createElement('select');recovery.setAttribute('aria-label','Recovered drafts');accessories.append(recovery);
-  recovery.onchange=()=>{if(recovery.value)recoverDraft(store.activeId,Number(recovery.value));};
+  recovery.onchange=()=>{if(!store.activeId)return;if(recovery.value)recoverDraft(store.activeId,Number(recovery.value));};
   function focusEditor(){if(enabled&&!editor.disabled&&!root.hidden)editor.focus({preventScroll:true});}
   function resizeEditor(){editor.style.height='44px';editor.style.height=`${Math.min(82,Math.max(44,editor.scrollHeight))}px`;}
   function setTools(open){toolsOpen=!!open;accessories.hidden=!toolsOpen;tools.setAttribute('aria-expanded',String(toolsOpen));}
+  const isVoiceActive=()=>{const c=pluginCompositionState();return !!c&&c.pluginId!=='$terminal-draft';};
   const selection=createMobileSelection({getActiveId:()=>store.activeId,getEntry:id=>id===store.activeId?mobileTerminalEntry():null,available:()=>enabled,
+    isToggleDisabled:isVoiceActive,
     writeText:writeClipboardText,onActivate:()=>{showTerminalTab();setTools(false);editor.blur();},onModeChange:()=>refresh(),
-    onCopied:length=>toast.success({title:'Copied',body:`${length} characters copied.`}),onCopyError:()=>toast.error({title:'Copy failed',body:'Allow clipboard access and try again.'})});
+    onCopied:length=>toast.success({title:'Copied',body:`${length} characters copied.`}),
+    onEmptyCopy:()=>toast.info({title:'Nothing to copy',body:'Selection contained only blank spaces.'}),
+    onCopyError:()=>toast.error({title:'Copy failed',body:'Allow clipboard access and try again.'})});
   const scroll=createMobileTouchScroll({isSelectionActive:()=>!enabled||selection.isActive()||panel.hidden||document.hidden,
     isNativeScroll:id=>store.activeId===id&&store.active()?.nativeScroll===true,
     sendInput:(id,data)=>{if(enabled&&!document.hidden&&!panel.hidden&&id===store.activeId&&store.connected&&store.active()?.live!==false)send({type:'input',sessionId:id,data});},
@@ -96,7 +100,7 @@ export function initMobile() {
     if(!terminalVisible&&document.activeElement===editor)editor.blur();
     editor.disabled=!live||voice||direct.has(s?.id);editor.placeholder=direct.has(s?.id)?'Direct input · Tools → Composer':'Write a prompt or command…';
     const d=s?getDraft(s.id):null;if(editor.value!==(d?.draft||''))editor.value=d?.draft||'';
-    discard.disabled=(!d?.draft && !d?.attachments.length)||voice;
+    discard.disabled=(!d?.draft && !d?.attachments.length)||!!d?.sending||voice;
     sendButton.disabled=!live||voice||direct.has(s?.id)||!d?.canSend;paste.disabled=sendButton.disabled;
     tools.disabled=!live||voice;attach.disabled=!live||voice;directButton.disabled=!live||voice||!store.connected;
     directButton.textContent=direct.has(s?.id)?'Composer':'Direct';directButton.setAttribute('aria-pressed',String(!!s&&direct.has(s.id)));
@@ -109,7 +113,9 @@ export function initMobile() {
   }
   registerMobileDraftView({enabled:()=>enabled,open:({focus})=>{direct.delete(store.activeId);selection.deactivate();refresh();if(focus)focusEditor();}});
   onDraftChange(refresh);onPluginCompositionChange(refresh);onActionsChange(refresh);
-  for(const event of ['session:update','connection','reset'])store.on(event,refresh);
+  for(const event of ['session:update','connection'])store.on(event,refresh);
+  store.on('session:remove',id=>{direct.delete(id);refresh();});
+  store.on('reset',()=>{direct.clear();refresh();});
   store.on('active',()=>{closeNav();closeMenu();setTools(false);if(attached){selection.detach(attached);scroll.detach(attached);}attached=store.activeId;const entry=mobileTerminalEntry();if(attached&&entry){selection.attach(attached,entry.term,entry.host);scroll.attach(attached,entry.term,entry.host);}selection.refresh();refresh();});
   document.addEventListener('visibilitychange',refresh);
   panel.addEventListener('click',event=>{if(event.target.closest('.scroll-btn')&&attached)scroll.interrupt(attached);});
@@ -122,6 +128,7 @@ export function initMobile() {
     const viewport=window.visualViewport,zoomed=Math.abs((viewport?.scale||1)-1)>.01;
     if(enabled){const height=zoomed?innerHeight:Math.round(viewport?.height||innerHeight),top=zoomed?0:Math.round(viewport?.offsetTop||0);app.style.setProperty('--mobile-height',`${height}px`);app.style.setProperty('--mobile-top',`${top}px`);app.classList.toggle('mobile-short',height<420);closeTerminalDraft();}
     else{app.style.removeProperty('--mobile-height');app.style.removeProperty('--mobile-top');app.classList.remove('mobile-short');closeNav();closeMenu();}
+    selection.refresh();
     refresh();
   }
   const schedule=()=>{if(!viewportRaf)viewportRaf=requestAnimationFrame(fitViewport);};

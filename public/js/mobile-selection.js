@@ -1,17 +1,9 @@
 import { copyTrimmedTerminalSelection } from './terminal-clipboard.js';
 import { onTouchUiChange } from './touch-ui.js';
+import { touchFrom } from './mobile-touch-scroll.js';
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
-}
-
-function touchFrom(list, identifier = null) {
-  if (!list) return null;
-  for (let index = 0; index < list.length; index += 1) {
-    const touch = list.item ? list.item(index) : list[index];
-    if (touch && (identifier === null || touch.identifier === identifier)) return touch;
-  }
-  return null;
 }
 
 function stopTouch(event) {
@@ -41,10 +33,12 @@ export function createMobileSelection({
   getActiveId,
   getEntry,
   available,
+  isToggleDisabled,
   writeText,
   onActivate,
   onModeChange,
   onCopied,
+  onEmptyCopy,
   onCopyError,
 }) {
   const attachments = new Map();
@@ -80,7 +74,7 @@ export function createMobileSelection({
 
     document.body.classList.toggle('mobile-selection-active', active);
     toggleButton?.setAttribute('aria-pressed', active ? 'true' : 'false');
-    if (toggleButton) toggleButton.disabled = !activeId || !isAvailable();
+    if (toggleButton) toggleButton.disabled = !activeId || !isAvailable() || !!isToggleDisabled?.();
     actions?.setAttribute('aria-hidden', active ? 'false' : 'true');
     if (copyButton) copyButton.disabled = !selection;
     if (status) status.textContent = selection
@@ -121,7 +115,11 @@ export function createMobileSelection({
     if (!text) return;
     try {
       const result = await copyTrimmedTerminalSelection(text, writeText);
-      if (!result.copied) return;
+      if (!result.copied) {
+        deactivate();
+        onEmptyCopy?.();
+        return;
+      }
       deactivate();
       onCopied?.(result.length);
     } catch {
@@ -182,7 +180,7 @@ export function createMobileSelection({
       touchId = null;
     };
     const onClick = event => {
-      if (modeId !== id) return;
+      if (!isAvailable() || modeId !== id) return;
       event.preventDefault();
       event.stopPropagation();
     };

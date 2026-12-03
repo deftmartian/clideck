@@ -25,9 +25,12 @@ try {
     window.copiedSelections=[];
     Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>window.copiedSelections.push(text)}});
   });
+  // The phone layout keeps #conn-text in the off-canvas sidebar drawer, so it is never visible there; the
+  // user-facing signal is the .connection-status banner, hidden while connected and showing the reason otherwise.
+  const connected=async timeout=>{await page.locator('#conn-text').filter({hasText:'live'}).waitFor({state:'attached',timeout});await page.locator('.connection-status').waitFor({state:'hidden',timeout});};
   const errors=[]; page.on('pageerror', error=>errors.push(error.message));
   await page.goto(httpUrl);
-  await page.locator('#conn-text').filter({hasText:'live'}).waitFor();
+  await connected();
   await page.getByRole('button',{name:'Sessions',exact:true}).click();
   await page.locator(`.row[data-id="${session.id}"]`).click();
   await page.waitForFunction(()=>document.querySelector('.xterm-screen'));
@@ -42,7 +45,7 @@ try {
   assert.equal(submitted.length,1,'multiline prompt sent exactly once');
   assert.match(submitted[0],/first line[\s\S]*second line[\s\S]*\r$/);
   await page.reload();
-  await page.locator('#conn-text').filter({hasText:'live'}).waitFor();
+  await connected();
   await page.waitForTimeout(300);
   assert.equal(inputs.filter(s=>s.includes('xterm.js(')).length,1,'only headless replies, across page refresh');
   await page.getByRole('button',{name:'Session actions',exact:true}).click();

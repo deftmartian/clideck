@@ -83,9 +83,11 @@ function hasValidControlFields(message) {
   if (message.type === 'transcript.cache.get') return true;
   if (['session.subscribe', 'session.unsubscribe', 'session.ack', 'session.claimResize'].includes(message.type)) {
     if (!isString(message.id, 200)) return false;
+    if (message.slot !== undefined && !isString(message.slot, 16)) return false;
     if (message.type === 'session.subscribe') return isDimension(message.cols, 20, 500)
       && isDimension(message.rows, 5, 300)
-      && (message.claim === undefined || typeof message.claim === 'boolean')
+      && (message.claimResize === undefined || typeof message.claimResize === 'boolean')
+      && (message.strategy === undefined || ['auto', 'delta', 'snapshot'].includes(message.strategy))
       && (message.cursor === undefined || (message.cursor && isString(message.cursor.generation, 200)
         && Number.isSafeInteger(message.cursor.seq) && message.cursor.seq >= 0));
     if (message.type === 'session.ack') return Number.isSafeInteger(message.streamId) && message.streamId >= 0
@@ -132,8 +134,8 @@ function hasValidControlFields(message) {
   if (message.type === 'dirs.mkdir') {
     return isString(message.parent, 4096) && isString(message.name, 255, true);
   }
-  if (message.type === 'session.history.get') return typeof message.sessionId === 'string' && message.sessionId.length <= 200
-    && typeof message.requestId === 'string' && message.requestId.length <= 100;
+  if (message.type === 'session.history.get') return isString(message.sessionId, MAX_SESSION_ID)
+    && isString(message.requestId, 100);
   if (message.type === 'session.create') {
     if (message.touchUi !== undefined && typeof message.touchUi !== 'boolean') return false;
     return (message.provider === undefined || isString(message.provider, 100))
@@ -143,7 +145,8 @@ function hasValidControlFields(message) {
       && (message.cols === undefined || isDimension(message.cols, 20, 500))
       && (message.rows === undefined || isDimension(message.rows, 5, 300))
       && (message.theme === undefined || isTheme(message.theme))
-      && (message.projectId === undefined || isProjectId(message.projectId));
+      && (message.projectId === undefined || isProjectId(message.projectId))
+      && (message.sideOf === undefined || isString(message.sideOf, MAX_SESSION_ID));
   }
   if (!isString(message.sessionId, MAX_SESSION_ID)) return false;
   if (message.type === 'transcript.page') {
@@ -176,8 +179,8 @@ function hasValidControlFields(message) {
       && message.frames.every(frame => typeof frame === 'string' && frame.startsWith('\x1b[200~') && frame.endsWith('\x1b[201~'))
       && message.frames.reduce((bytes, frame) => bytes + Buffer.byteLength(frame), 0) <= 66 * 1024;
     const paths = message.paths === undefined || (Array.isArray(message.paths) && message.paths.length <= 32
-      && message.paths.every(path => isString(path,8192)) && isString(message.requestId,100));
-    return paths && (data || frames)
+      && message.paths.every(path => isString(path, 8192)) && isString(message.requestId, 100));
+    return hasValidRequestId(message) && paths && (data || frames)
       && (message.userActivity === undefined || typeof message.userActivity === 'boolean');
   }
   if (message.type === 'resize') {
@@ -185,10 +188,12 @@ function hasValidControlFields(message) {
   }
   if (message.type === 'session.rename') return isString(message.name, 200, true);
   if (message.type === 'session.resume') {
-    return message.theme === undefined || isTheme(message.theme);
+    return (message.theme === undefined || isTheme(message.theme))
+      && (message.touchUi === undefined || typeof message.touchUi === 'boolean');
   }
   if (message.type === 'session.restart') {
     return (message.theme === undefined || isTheme(message.theme))
+      && (message.touchUi === undefined || typeof message.touchUi === 'boolean')
       && (message.cols === undefined || isDimension(message.cols, 20, 500))
       && (message.rows === undefined || isDimension(message.rows, 5, 300));
   }

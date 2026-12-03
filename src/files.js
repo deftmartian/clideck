@@ -48,14 +48,18 @@ async function listFiles(path, showHidden) {
   for await (const entry of dir) {
     if (!showHidden && entry.name.startsWith('.')) continue;
     if (entries.length >= MAX_ENTRIES) { truncated = true; break; }
+    const fullPath = join(directory, entry.name);
     let kind = entry.isDirectory() ? 'directory' : entry.isFile() ? 'file' : 'other';
+    let info = null;
     if (entry.isSymbolicLink()) {
-      try { kind = (await fs.stat(join(directory, entry.name))).isDirectory() ? 'directory' : 'link'; }
-      catch { kind = 'link'; }
+      info = await fs.stat(fullPath).catch(() => null);
+      kind = info?.isDirectory() ? 'directory' : 'link';
+      if (!info) info = await fs.lstat(fullPath).catch(() => null);
+    } else if (kind !== 'directory') {
+      // One unreadable or vanished entry must not fail the whole listing.
+      // Folders show no size; skipping them avoids touching a hung mount inside the listing.
+      info = await fs.stat(fullPath).catch(() => fs.lstat(fullPath)).catch(() => null);
     }
-    // One unreadable or vanished entry must not fail the whole listing.
-    // Folders show no size; skipping them avoids touching a hung mount inside the listing.
-    const info = kind === 'directory' && !entry.isSymbolicLink() ? null : await fs.stat(join(directory, entry.name)).catch(() => fs.lstat(join(directory, entry.name))).catch(() => null);
     entries.push({ name: entry.name, kind, symlink: entry.isSymbolicLink(),
       size: info?.isFile() ? info.size : null, modified: info ? info.mtimeMs : null });
   }
@@ -113,7 +117,14 @@ class Files {
       const temp = join(dirname(path), `.clideck-${randomUUID()}.tmp`);
       try {
         await fs.writeFile(temp, body.text, { flag: 'wx', mode: 0o600 });
-        await fs.chown(temp, current.uid, current.gid);
+        const tempInfo = await fs.stat(temp);
+        if (tempInfo.uid !== current.uid || tempInfo.gid !== current.gid) {
+          try {
+            await fs.chown(temp, current.uid, current.gid);
+          } catch (error) {
+            if (!['EPERM', 'ENOTSUP', 'ENOSYS'].includes(error.code)) throw error;
+          }
+        }
         await fs.chmod(temp, current.mode);
         // Recheck immediately before replacement; a stale editor must not overwrite newer text.
         if ((await readText(path)).revision !== current.revision) fail('The file changed while saving. Reopen it before saving.', 'conflict');
@@ -126,7 +137,20 @@ class Files {
       const target = child(body.destination, body.name || basename(path));
       try { await fs.lstat(target); fail('A file or folder with that name already exists.', 'EEXIST'); }
       catch (error) { if (error.code !== 'ENOENT') throw error; }
-      await fs.rename(path, target);
+      try {
+        await fs.rename(path, target);
+      } catch (error) {
+        if (error.code !== 'EXDEV') throw error;
+        const info = await fs.lstat(path);
+        if (!info.isFile()) fail('Moving folders or links across filesystems is not supported.', 'EXDEV');
+        await fs.copyFile(path, target, constants.COPYFILE_EXCL);
+        try {
+          await fs.unlink(path);
+        } catch (unlinkError) {
+          await fs.unlink(target).catch(() => {});
+          throw unlinkError;
+        }
+      }
       return { path: target };
     }
     if (body.action === 'delete') {

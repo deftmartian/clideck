@@ -827,3 +827,49 @@ test('Codex mobile paste submits separately, preserves following input order and
   writes.length=0;session.writeInput('\x1b[200~close this\x1b[201~\r');session.handleExit(0,null);
   await new Promise(resolve=>setTimeout(resolve,30));assert.deepEqual(writes,['\x1b[200~close this\x1b[201~']);
 });
+
+test('session.close clears activityTimer, guards late handleOutput, failTurn ends reply, and writeAttachmentDraft requires terminal', async () => {
+  const provider = {
+    id: 'shell',
+    statusFromActivity: true,
+    activityIdleMs: 25,
+    closeInput: '\x04',
+  };
+  const session = new AgentSession({ provider, port: 4100, closeGraceMs: 500 });
+  assert.equal(session.attachmentFrames, null);
+  assert.equal(session.writeAttachmentDraft(['\x1b[200~hi\x1b[201~'], true), false, 'requires live terminal');
+  const statuses = [];
+  const outputs = [];
+  const replies = [];
+  session.on('event', (e) => {
+    if (e.type === 'status') statuses.push(e.state);
+    if (e.type === 'output') outputs.push(e.data);
+  });
+  session.on('reply', (e) => replies.push(e));
+  session.terminal = { write() {}, kill() {} };
+
+  session.replyOwner = { requestId: 'req-1', origin: 'desktop', nativeTurnId: '' };
+  session.turnOpen = true;
+  session.failTurn('provider_error');
+  assert.equal(session.replyOwner, null);
+  assert.equal(replies.at(-1).type, 'turn.ended');
+  assert.match(replies.at(-1).reason, /failed before answering/i);
+
+  session.handleOutput('working...');
+  assert.notEqual(session.activityTimer, null);
+  session.close();
+  assert.equal(session.activityTimer, null, 'close clears activityTimer');
+  statuses.length = 0;
+  session.handleOutput('late bytes during close');
+  assert.equal(session.activityTimer, null, 'closeRequested does not re-arm activityTimer');
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual(statuses, [], 'no idle status after close');
+  session.handleExit(0, null);
+  outputs.length = 0;
+  statuses.length = 0;
+  session.handleOutput('post-exit bytes');
+  assert.deepEqual(outputs, [], 'closed session emits no late output');
+  assert.equal(session.outputBuffer, '', 'closed session buffers no late output');
+  assert.equal(session.activityTimer, null, 'closed session does not re-arm activityTimer');
+  assert.deepEqual(statuses, [], 'closed session emits no status');
+});

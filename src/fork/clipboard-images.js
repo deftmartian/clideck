@@ -25,6 +25,8 @@ const IMAGE_MIME_EXT = new Map([
   ['image/gif', 'gif'],
 ]);
 const MANAGED_IMAGE = /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z-[a-zA-Z0-9-]{1,8}-[0-9a-f]{8}\.(?:png|jpg|webp|gif)$/;
+const TEMP_UPLOAD = /^\.upload-[0-9a-f-]+\.tmp$/;
+const STALE_TEMP_AGE_MS = 60 * 60 * 1000;
 
 function normalizeImageMime(value) {
   return String(value || '').toLowerCase().split(';')[0].trim();
@@ -48,10 +50,6 @@ function looksLikeImage(buf, mime) {
     return header === 'GIF87a' || header === 'GIF89a';
   }
   return false;
-}
-
-function bracketedPaste(text) {
-  return `\x1b[200~${text}\x1b[201~`;
 }
 
 function createClipboardImageStore(options = {}) {
@@ -83,6 +81,13 @@ function createClipboardImageStore(options = {}) {
 
   function prune(incomingBytes, now = Date.now()) {
     ensureDirectory();
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (!entry.isFile() || !TEMP_UPLOAD.test(entry.name)) continue;
+      const path = join(directory, entry.name);
+      try {
+        if (now - statSync(path).mtimeMs > STALE_TEMP_AGE_MS) unlinkSync(path);
+      } catch {}
+    }
     let entries = managedEntries();
     for (const entry of entries.filter(file => now - file.mtimeMs > maxAgeMs)) {
       try { unlinkSync(entry.path); } catch {}
@@ -121,14 +126,27 @@ function createClipboardImageStore(options = {}) {
       return Promise.resolve({ success: false, status: 413, error: 'Clipboard image is too large.' });
     }
 
-    ensureDirectory();
-    const tempPath = join(directory, `.upload-${crypto.randomUUID()}.tmp`);
-    const output = createWriteStream(tempPath, { flags: 'wx', mode: 0o600 });
-    let bytes = 0;
-    let prefix = Buffer.alloc(0);
-    let complete = false;
-
     return new Promise(resolve => {
+      try {
+        ensureDirectory();
+      } catch (error) {
+        req.resume?.();
+        resolve({
+          success: false,
+          status: 500,
+          error: `Clipboard image could not be stored: ${error.message || 'filesystem error'}`,
+        });
+        return;
+      }
+      const tempPath = join(directory, `.upload-${crypto.randomUUID()}.tmp`);
+      const output = createWriteStream(tempPath, { flags: 'wx', mode: 0o600 });
+      let bytes = 0;
+      let prefix = Buffer.alloc(0);
+      let complete = false;
+      let failed = false;
+      let opened = false;
+      let committedOk = false;
+
       function removeTemp() {
         try { unlinkSync(tempPath); } catch {}
       }
@@ -136,11 +154,23 @@ function createClipboardImageStore(options = {}) {
       function finish(result, { drain = false } = {}) {
         if (complete) return;
         complete = true;
+        failed = true;
         if (drain) req.resume?.();
         try { output.destroy(); } catch {}
-        removeTemp();
+        if (opened) removeTemp();
         resolve(result);
       }
+
+      output.on('open', () => {
+        opened = true;
+        if (failed) {
+          try { output.destroy(); } catch {}
+          removeTemp();
+        }
+      });
+      output.on('close', () => {
+        if (failed && !committedOk) removeTemp();
+      });
 
       req.on('aborted', () => finish({ success: false, aborted: true, status: 499 }));
       req.on('error', error => finish({
@@ -209,6 +239,7 @@ function createClipboardImageStore(options = {}) {
           });
           return;
         }
+        committedOk = true;
         complete = true;
         resolve({ success: true, path: committed, bytes });
       });
@@ -221,7 +252,6 @@ function createClipboardImageStore(options = {}) {
 module.exports = {
   DEFAULT_MAX_IMAGE_BYTES,
   IMAGE_MIME_EXT,
-  bracketedPaste,
   createClipboardImageStore,
   looksLikeImage,
   normalizeImageMime,

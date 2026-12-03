@@ -19,7 +19,7 @@ const disabledOf = (label) => {
 };
 
 try {
-  store.applyEvent({ type: "session.created", sessionId: "T1", provider: "shell", cwd: "/a", name: "term", live: true, pid: 7 });
+  store.applyEvent({ type: "session.created", sessionId: "T1", provider: "claude-code", cwd: "/a", name: "term", live: true, pid: 7 });
 
   // ── the terminal menu, with a selection and the voice plugin contributing ──────────────────────
   let spoke = "";

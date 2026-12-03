@@ -16,6 +16,7 @@ function isSessionWorking(session, coordinator) {
 
 function listSessionAgents(entries, sessions, coordinator, caller, projects = [], { all = false } = {}) {
   return entries.flatMap((entry) => {
+    if (entry.sideOf) return [];   // fork: side shells belong to their agent session, not to the team
     if (!all && !sameSessionScope(entry, caller.entry)) return [];
     const session = sessions.get(entry.id);
     const live = Boolean(session && !session.closed);

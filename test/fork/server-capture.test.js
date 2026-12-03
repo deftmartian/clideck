@@ -115,3 +115,35 @@ test('menu capture can inspect only the latest 80 lines', async () => {
   assert.ok(lines.some(line => line.includes('line-159')));
   capture.dispose();
 });
+
+test('suppressReplies drops replies for replayed queries while preserving live replies', async () => {
+  const replies = [];
+  const capture = new ServerCapture({ cols: 80, rows: 24, onReply: data => replies.push(data) });
+  const replayWrite = capture.write('\x1b[6n\x1b[c', 7, { suppressReplies: true });
+  const liveWrite = capture.write('\x1b[6n', 11);
+  await Promise.all([replayWrite, liveWrite]);
+  assert.equal(replies.filter(reply => /c$/.test(reply)).length, 0, 'replayed DA query is suppressed');
+  assert.equal(replies.filter(reply => /R$/.test(reply)).length, 1, 'live DSR query still replies');
+  capture.dispose();
+});
+
+test('empty write waits for queued writes before advancing processedSeq', async () => {
+  const capture = new ServerCapture({ cols: 80, rows: 24 });
+  const first = capture.write('hello', 5);
+  const empty = capture.write('', 10);
+  assert.equal(capture.stats().processedSeq, 0, 'empty write must not jump processedSeq ahead of queued data');
+  await Promise.all([first, empty]);
+  assert.equal(capture.stats().processedSeq, 10);
+  capture.dispose();
+});
+
+test('oversize scrollback=0 snapshot falls back to bounded viewport text instead of throwing', async () => {
+  const capture = new ServerCapture({ cols: 80, rows: 10 });
+  await capture.write('VISIBLE_ROW\r\n', 13);
+  capture.serializer.serialize = () => 'x'.repeat(MAX_SNAPSHOT_BYTES + 100);
+  const snap = await capture.snapshot(100);
+  assert.equal(snap.truncated, true);
+  assert.ok(snap.bytes <= MAX_SNAPSHOT_BYTES);
+  assert.match(snap.data, /VISIBLE_ROW/);
+  capture.dispose();
+});

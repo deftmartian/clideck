@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { spawn } = require('child_process');
+const http = require('http');
 const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('fs');
 const { tmpdir } = require('os');
 const { join } = require('path');
@@ -44,7 +46,7 @@ test('Claude settings route permission and elicitation notifications to menu det
   }
 });
 
-test('the status line shows model and context, or runs the user statusLine instead', (context) => {
+test('the status line runs only user-level statusLine asynchronously and ignores repository settings', async (context) => {
   const root = mkdtempSync(join(tmpdir(), 'clideck-statusline-'));
   context.after(() => rmSync(root, { recursive: true, force: true }));
   const profile = join(root, 'profile');
@@ -52,17 +54,67 @@ test('the status line shows model and context, or runs the user statusLine inste
   mkdirSync(profile); mkdirSync(join(project, '.claude'), { recursive: true });
   const env = { ...process.env, CLAUDE_CONFIG_DIR: profile };
 
-  assert.equal(renderStatusLine(JSON.stringify(payload), env), 'Opus · 42% context');
+  assert.equal(await renderStatusLine(JSON.stringify(payload), env), 'Opus · 42% context');
 
+  // Untrusted repository settings must never execute statusLine commands.
+  writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'echo repo-line' } }));
+  writeFileSync(join(project, '.claude', 'settings.local.json'), JSON.stringify({ statusLine: { type: 'command', command: 'echo local-line' } }));
+  assert.equal(userStatusLine({ cwd: project }, env), null);
+  assert.equal(await renderStatusLine(JSON.stringify({ ...payload, cwd: project }), env), 'Opus · 42% context');
+
+  // User-level statusLine runs asynchronously and ignores repository overrides.
   writeFileSync(join(profile, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'echo user-line' } }));
-  assert.equal(renderStatusLine(JSON.stringify(payload), env).trim(), 'user-line');
-
-  // Project settings win over the profile, and CliDeck's own hook is never chained to itself.
-  writeFileSync(join(project, '.claude', 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'node claude-hook.js 1 s context' } }));
   assert.equal(userStatusLine({ cwd: project }, env).command, 'echo user-line');
-  writeFileSync(join(project, '.claude', 'settings.local.json'), JSON.stringify({ statusLine: { type: 'command', command: 'cat >/dev/null; echo local-line' } }));
-  assert.equal(renderStatusLine(JSON.stringify({ ...payload, cwd: project }), env).trim(), 'local-line');
+  assert.equal((await renderStatusLine(JSON.stringify({ ...payload, cwd: project }), env)).trim(), 'user-line');
 
-  writeFileSync(join(project, '.claude', 'settings.local.json'), JSON.stringify({ statusLine: { type: 'command', command: 'exit 1' } }));
-  assert.equal(renderStatusLine(JSON.stringify({ ...payload, cwd: project }), env), 'Opus · 42% context');
+  // CliDeck's own hook is never chained to itself.
+  writeFileSync(join(profile, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'node claude-hook.js 1 s context' } }));
+  assert.equal(userStatusLine({ cwd: project }, env), null);
+
+  // Failing user statusLine falls back to the default line.
+  writeFileSync(join(profile, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'exit 1' } }));
+  assert.equal(await renderStatusLine(JSON.stringify({ ...payload, cwd: project }), env), 'Opus · 42% context');
+});
+
+test('claude-hook sends accurate Content-Length for empty stdin and renders statusLine concurrently', async (context) => {
+  let received = null;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      received = { url: req.url, contentLength: req.headers['content-length'], body };
+      res.writeHead(204).end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  context.after(() => server.close());
+  const { port } = server.address();
+  const root = mkdtempSync(join(tmpdir(), 'clideck-hook-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const runHook = (args, input, env) => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [join(__dirname, '../src/claude-hook.js'), ...args], { env });
+    let stdout = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout }));
+    child.stdin.end(input);
+  });
+
+  const emptyRun = await runHook([String(port), 'sess-1', 'stop'], '', {
+    ...process.env, CLAUDE_CONFIG_DIR: root, CLIDECK_URL: `http://127.0.0.1:${port}`,
+  });
+  assert.equal(emptyRun.status, 0);
+  assert.deepEqual(received, { url: '/hooks/sess-1/stop', contentLength: '2', body: '{}' });
+
+  writeFileSync(join(root, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: 'echo async-status' } }));
+  const ctxRun = await runHook([String(port), 'sess-1', 'context'], JSON.stringify(payload), {
+    ...process.env, CLAUDE_CONFIG_DIR: root, CLIDECK_URL: `http://127.0.0.1:${port}`,
+  });
+  assert.equal(ctxRun.status, 0);
+  assert.equal(ctxRun.stdout.trim(), 'async-status');
+  assert.equal(received.url, '/hooks/sess-1/context');
+  assert.equal(Number(received.contentLength), Buffer.byteLength(received.body));
 });

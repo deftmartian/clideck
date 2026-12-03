@@ -55,6 +55,7 @@
   --pv-antigravity-a:#dddafa; --pv-antigravity-b:#c9d8f4; --pv-antigravity-ink:#51469e; /* antigravity orbital indigo */
   --pv-codex-a:#cde9d4;  --pv-codex-b:#b6ddc0;  --pv-codex-ink:#2c6b3e;   /* codex green */
   --pv-gemini-a:#d5e2f9; --pv-gemini-b:#c1d0f2; --pv-gemini-ink:#2c50ab;  /* Gemini blue */
+  --pv-grok-a:#f4e3bf;   --pv-grok-b:#e8d09f;   --pv-grok-ink:#875d16;    /* grok amber-gold */
   --pv-opencode-a:#c9e8ea; --pv-opencode-b:#b1dddf; --pv-opencode-ink:#1b5e64;  /* opencode teal */
   --pv-pi-a:#eed6f1;     --pv-pi-b:#e1c1e4;     --pv-pi-ink:#7b3d83;      /* pi plum-mauve */
   --pv-shell-a:#e6e8eb;  --pv-shell-b:#d7dade;  --pv-shell-ink:#464b52;   /* neutral graphite — the deliberate non-provider treatment */
@@ -237,7 +238,7 @@ body { font-family:var(--sans); background:var(--bg); color:var(--text); font-si
     worktrees(payload.worktrees, payload.repoRoot);
 
     if (payload.ok === false) {
-      fileSelect.replaceChildren();fileSelect.disabled=true;
+      setFileOptions([]);
       copyBtn.hidden = true;
       const bad = node('div', 'note bad');
       bad.append(node('h4', null, 'Could not read this folder'), node('div', null, String(payload.error || 'Unknown error.')));
@@ -251,7 +252,7 @@ body { font-family:var(--sans); background:var(--bg); color:var(--text); font-si
     // ⚠️ "No changes" IS A CLAIM, and it is false whenever something was left out. A file omitted for size,
     // a worktree that could not be read — any of those and this says what it could not see instead.
     if (!patch.trim() && !warnings.length) {
-      fileSelect.replaceChildren();fileSelect.disabled=true;
+      setFileOptions([]);
       copyBtn.hidden = true;
       const done = node('div', 'empty');
       done.appendChild(node('div', null, scope === 'base'
@@ -285,11 +286,10 @@ body { font-family:var(--sans); background:var(--bg); color:var(--text); font-si
     copyBtn.hidden = !patch.trim();
     copyBtn.textContent = warnings.length ? 'Copy preview' : 'Copy patch';
 
-    const scrollTop=scrollEl.scrollTop;
+    const scrollTop = scrollEl.scrollTop;
     scrollEl.replaceChildren(...parts);
-    scrollEl.scrollTop=scrollTop;
-    fileSelect.replaceChildren(...[...scrollEl.querySelectorAll('details')].map(section=>new Option(section.dataset.file,section.dataset.file)));
-    fileSelect.disabled=!fileSelect.options.length;
+    scrollEl.scrollTop = scrollTop;
+    setFileOptions([...scrollEl.querySelectorAll('details')]);
   }
 
   function worktrees(list, payloadRoot) {
@@ -340,19 +340,96 @@ body { font-family:var(--sans); background:var(--bg); color:var(--text); font-si
     return root;
   }
 
-  const closedFiles=new Set(),fileSelect=el('files');
-  function renderDiff(src){
-    const root=node('div','diff-files');
-    for(const patch of String(src).split(/(?=^diff --git )/m).filter(Boolean)){
-      const header=patch.split('\n')[0],name=header.replace(/^diff --git a\/\S+ b\//,'');
-      const section=node('details','diff-file');section.dataset.file=name;section.open=!closedFiles.has(header);
-      section.append(node('summary','',name),renderFileDiff(patch));
-      section.addEventListener('toggle',()=>{if(section.open)closedFiles.delete(header);else closedFiles.add(header);});
+  const closedFiles = new Set(), fileSelect = el('files');
+  function setFileOptions(sections) {
+    if (!sections.length) {
+      fileSelect.replaceChildren(new Option('No files', ''));
+      fileSelect.disabled = true;
+      return;
+    }
+    const prev = fileSelect.value;
+    const names = sections.map(section => section.dataset.file);
+    fileSelect.replaceChildren(
+      new Option('Jump to file…', ''),
+      ...names.map(name => new Option(name, name))
+    );
+    fileSelect.value = names.includes(prev) ? prev : '';
+    fileSelect.disabled = false;
+  }
+  function unquoteGitPath(raw) {
+    const text = String(raw || '').trim();
+    if (!(text.startsWith('"') && text.endsWith('"'))) return text;
+    const bytes = [];
+    for (let i = 1; i < text.length - 1; i++) {
+      if (text[i] === '\\' && i + 1 < text.length - 1) {
+        const next = text[++i];
+        if (/[0-7]/.test(next)) {
+          let oct = next;
+          while (oct.length < 3 && i + 1 < text.length - 1 && /[0-7]/.test(text[i + 1])) oct += text[++i];
+          bytes.push(parseInt(oct, 8));
+        } else {
+          const esc = { a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11, '\\': 92, '"': 34 }[next];
+          const ch = esc != null ? String.fromCharCode(esc) : next;
+          for (const b of new TextEncoder().encode(ch)) bytes.push(b);
+        }
+      } else {
+        for (const b of new TextEncoder().encode(text[i])) bytes.push(b);
+      }
+    }
+    return new TextDecoder().decode(new Uint8Array(bytes));
+  }
+  function stripDiffPrefix(p, prefix) {
+    return p.startsWith(prefix) ? p.slice(prefix.length) : p;
+  }
+  function parseDiffFileName(patch) {
+    const lines = String(patch).replace(/\r\n?/g, '\n').split('\n');
+    const header = lines[0] || '';
+    let fromPath = '', toPath = '', renameTo = '';
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.startsWith('@@ ')) break;
+      if (line.startsWith('+++ ')) {
+        const raw = line.slice(4).replace(/\t.*$/, '');
+        if (raw !== '/dev/null') toPath = stripDiffPrefix(unquoteGitPath(raw), 'b/');
+      } else if (line.startsWith('--- ')) {
+        const raw = line.slice(4).replace(/\t.*$/, '');
+        if (raw !== '/dev/null') fromPath = stripDiffPrefix(unquoteGitPath(raw), 'a/');
+      } else if (line.startsWith('rename to ')) {
+        renameTo = unquoteGitPath(line.slice(10));
+      }
+    }
+    if (toPath) return toPath;
+    if (renameTo) return renameTo;
+    if (fromPath) return fromPath;
+    const rest = header.replace(/^diff --git /, '');
+    const quoted = rest.match(/^(?:"(?:[^"\\]|\\.)*"|\S+) ("(?:[^"\\]|\\.)*")$/);
+    if (quoted) return stripDiffPrefix(unquoteGitPath(quoted[1]), 'b/');
+    if (rest.startsWith('a/')) {
+      for (let idx = rest.indexOf(' b/'); idx !== -1; idx = rest.indexOf(' b/', idx + 1)) {
+        const left = rest.slice(2, idx), right = rest.slice(idx + 3);
+        if (left === right) return right;
+      }
+      const last = rest.lastIndexOf(' b/');
+      if (last !== -1) return rest.slice(last + 3);
+    }
+    return header.replace(/^diff --git a\/\S+ b\//, '');
+  }
+  function renderDiff(src) {
+    const root = node('div', 'diff-files');
+    for (const patch of String(src).split(/(?=^diff --git )/m).filter(Boolean)) {
+      const header = patch.split('\n')[0], name = parseDiffFileName(patch);
+      const section = node('details', 'diff-file'); section.dataset.file = name; section.open = !closedFiles.has(header);
+      section.append(node('summary', '', name), renderFileDiff(patch));
+      section.addEventListener('toggle', () => { if (section.open) closedFiles.delete(header); else closedFiles.add(header); });
       root.append(section);
     }
     return root;
   }
-  fileSelect.addEventListener('change',()=>{const section=[...scrollEl.querySelectorAll('details')].find(el=>el.dataset.file===fileSelect.value);if(section){section.open=true;section.scrollIntoView({block:'start'});}});
+  fileSelect.addEventListener('change', () => {
+    if (!fileSelect.value) return;
+    const section = [...scrollEl.querySelectorAll('details')].find(el => el.dataset.file === fileSelect.value);
+    if (section) { section.open = true; section.scrollIntoView({ block: 'start' }); }
+  });
   el('wrap').addEventListener('click',()=>{const off=document.body.classList.toggle('no-wrap');el('wrap').setAttribute('aria-pressed',String(!off));});
 
   // ── controls ────────────────────────────────────────────────────────────────

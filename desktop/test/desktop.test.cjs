@@ -98,18 +98,29 @@ test('real engine survives launcher exit, reuses its lock and runs a shell witho
   assert.equal(state.state, 'ready'); assert.equal(alive(pid), true); assert.equal(await probe(state.url), true);
   const again = new Engine({ dataDir, profile, runtime: () => { throw new Error('must reuse existing engine'); } });
   assert.equal((await again.start()).pid, pid);
-  // Fork: the engine requires its transport protocol on every WebSocket.
+  // Fork: the engine requires its transport protocol on every WebSocket and explicit session.subscribe for PTY output.
   const ws = new WebSocket(state.url.replace('http:', 'ws:') + '?protocol=' + require(path.join(root, 'src/fork/transport')).PROTOCOL);
   t.after(() => ws.terminate());
-  // Fork: terminal output travels over the fork transport (subscribe + sequenced frames), which this upstream
-  // lifecycle test does not speak; shell round-trips are covered by test/fork. Here the engine only has to accept
-  // a protocol-tagged client and create a shell session.
   await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Shell session timeout')), 7000);
+    const timeout = setTimeout(() => reject(new Error('Shell output timeout')), 7000);
+    let output = '';
+    let sentInput = false;
     ws.on('open', () => ws.send(JSON.stringify({ type: 'session.create', provider: 'shell', cwd: directory, name: 'desktop lifecycle', cols: 80, rows: 24 })));
     ws.on('message', raw => {
       let event; try { event = JSON.parse(raw); } catch { return; }
-      if (event.type === 'session.created') { clearTimeout(timeout); resolve(); }
+      if (event.type === 'session.created') {
+        ws.send(JSON.stringify({ type: 'session.subscribe', id: event.sessionId, strategy: 'snapshot', claimResize: true, cols: 80, rows: 24 }));
+      } else if (event.type === 'session.subscribed' && !sentInput) {
+        sentInput = true;
+        ws.send(JSON.stringify({ type: 'input', sessionId: event.id, data: "printf 'DESKTOP_%s\\n' 'SURVIVED'\r" }));
+      } else if (event.type === 'session.snapshot') {
+        ws.send(JSON.stringify({ type: 'session.ack', id: event.id, streamId: event.streamId, generation: event.generation, seq: event.atSeq, part: event.part }));
+        output += event.data || '';
+      } else if (event.type === 'output') {
+        ws.send(JSON.stringify({ type: 'session.ack', id: event.id, streamId: event.streamId, generation: event.generation, seq: event.endSeq }));
+        output += event.data || '';
+      }
+      if (output.includes('DESKTOP_SURVIVED')) { clearTimeout(timeout); resolve(); }
     });
     ws.on('error', reject);
   });

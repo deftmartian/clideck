@@ -21,6 +21,7 @@ import { realtimeMediaOwner } from "./plugin-media.js";
 import { backupControls, isRestoreOpen, isBackupBusy } from "./backup-restore.js";
 import { isDesktop, desktop, desktopState } from "./desktop.js";
 import { hotkeyComboFromEvent, hotkeyConflict, hotkeyCodeFromEvent, isFunctionKey, ctrlVPasteEnabled } from "./hotkeys.js";
+import { placementSettingRow } from "../fork-groups.js";
 
 const CLOSE = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
 const FOLDER = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
@@ -243,6 +244,7 @@ function renderGeneral() {
   });
   paste.querySelector("[role=switch]").setAttribute("aria-label", "Paste with Ctrl+V");
   beh.append(paste);
+  beh.append(placementSettingRow());   // fork: where agent previews open (tab groups)
   els.body.append(beh);
 
   // Say what is in the file, in the row. A backup nobody understands the scope of is a backup nobody trusts.

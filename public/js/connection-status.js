@@ -1,4 +1,5 @@
 // Connection presentation only. ws.js owns every retry and the active socket.
+export const FORK_PROTOCOL = 'fork-v6';
 let banner;
 let shown = '';
 export function connectionStatus(state, retry) {
@@ -27,6 +28,6 @@ export async function diagnoseConnection(signal) {
     if (!response.ok) return 'unavailable';
     if (!response.headers.get('content-type')?.includes('application/json')) return 'auth';
     const status = await response.json();
-    return status.protocol === 'fork-v6' ? 'unavailable' : 'incompatible';
+    return status.protocol === FORK_PROTOCOL ? 'unavailable' : 'incompatible';
   } catch { return navigator.onLine === false ? 'offline' : 'unavailable'; }
 }

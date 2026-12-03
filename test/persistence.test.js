@@ -294,3 +294,133 @@ test('late clients receive live terminal history before current live state', asy
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('debounced persistence timers catch transient disk errors and keep dirty state for retry', async () => {
+  const dataDir = temporaryDirectory('clideck-next-debounce-err-');
+  const persistence = new SessionPersistence({ dataDir, debounceMs: 15 });
+  try {
+    persistence.register(fakeSession('s1'));
+    const origSave = persistence.saveRegistry.bind(persistence);
+    const origFlush = persistence.flushHistory.bind(persistence);
+    let saveAttempts = 0;
+    let flushAttempts = 0;
+    persistence.saveRegistry = () => { saveAttempts += 1; throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }); };
+    persistence.flushHistory = () => { flushAttempts += 1; throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' }); };
+    persistence.update('s1', { name: 'Updated' });
+    persistence.appendHistory('s1', 'buffered line\r\n');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.ok(saveAttempts >= 1);
+    assert.ok(flushAttempts >= 1);
+    // Restore real methods and flush: dirty state was preserved and writes cleanly.
+    persistence.saveRegistry = origSave;
+    persistence.flushHistory = origFlush;
+    persistence.flush();
+    const reloaded = new SessionPersistence({ dataDir });
+    assert.equal(reloaded.get('s1').name, 'Updated');
+    assert.equal(reloaded.historyTail('s1'), 'buffered line\r\n');
+    reloaded.close();
+  } finally {
+    persistence.close();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('ConfigStore detects broken symlinks, recovers deleted config.json with preserved:null, and writes 0600', () => {
+  const { symlinkSync, statSync, unlinkSync, writeFileSync } = require('fs');
+  const { ConfigStore, DEFAULT_CONFIG } = require('../src/config-store');
+
+  const brokenDir = temporaryDirectory('clideck-next-config-link-');
+  try {
+    symlinkSync(join(brokenDir, 'does-not-exist.json'), join(brokenDir, 'config.json'));
+    const store = new ConfigStore({ dataDir: brokenDir, freshInstall: true });
+    assert.equal(store.recoveryStatus().reason, 'not_a_file');
+    assert.throws(() => store.recover(), { code: 'config_recovery_required' });
+    unlinkSync(join(brokenDir, 'config.json'));
+    const recovered = store.recover();
+    assert.equal(recovered.recovered, true);
+    assert.equal(recovered.preserved, null);
+    assert.deepEqual(recovered.config, DEFAULT_CONFIG);
+    assert.equal(store.recoveryStatus(), null);
+    assert.equal(statSync(join(brokenDir, 'config.json')).mode & 0o777, 0o600);
+  } finally {
+    rmSync(brokenDir, { recursive: true, force: true });
+  }
+
+  const deletedDir = temporaryDirectory('clideck-next-config-del-');
+  try {
+    writeFileSync(join(deletedDir, 'config.json'), '{broken');
+    const store = new ConfigStore({ dataDir: deletedDir });
+    assert.equal(store.recoveryStatus().reason, 'malformed_json');
+    unlinkSync(join(deletedDir, 'config.json'));
+    const result = store.recover();
+    assert.equal(result.recovered, true);
+    assert.equal(result.preserved, null);
+    assert.equal(statSync(join(deletedDir, 'config.json')).mode & 0o777, 0o600);
+  } finally {
+    rmSync(deletedDir, { recursive: true, force: true });
+  }
+});
+
+test('ContentStore.addOpenFile wraps readText failures as ContentError and Files handles symlinks, chown EPERM, and EXDEV', async () => {
+  const { mkdirSync, symlinkSync, writeFileSync } = require('fs');
+  const fsp = require('fs/promises');
+  const { ContentError, ContentStore } = require('../src/content-store');
+  const { Files } = require('../src/files');
+
+  const dir = temporaryDirectory('clideck-next-files-fix-');
+  try {
+    const binPath = join(dir, 'binary.unknownext');
+    writeFileSync(binPath, Buffer.from([0x00, 0x01, 0x02, 0xff]));
+    const store = new ContentStore();
+    await assert.rejects(
+      () => store.addOpenFile('s1', binPath),
+      (err) => err instanceof ContentError && err.status === 415,
+    );
+
+    const files = new Files();
+    const textPath = join(dir, 'note.txt');
+    const subDir = join(dir, 'sub');
+    mkdirSync(subDir);
+    writeFileSync(textPath, 'hello');
+    symlinkSync(textPath, join(dir, 'file-link'));
+    symlinkSync(subDir, join(dir, 'dir-link'));
+    symlinkSync(join(dir, 'missing'), join(dir, 'broken-link'));
+
+    const listed = await files.request({ action: 'list', path: dir, showHidden: false });
+    const byName = Object.fromEntries(listed.entries.map((entry) => [entry.name, entry]));
+    assert.equal(byName['file-link'].kind, 'link');
+    assert.equal(byName['file-link'].size, 5);
+    assert.equal(byName['dir-link'].kind, 'directory');
+    assert.equal(byName['broken-link'].kind, 'link');
+
+    // save skips/ignores EPERM on chown
+    const read = await files.request({ action: 'read', path: textPath });
+    const origChown = fsp.chown;
+    fsp.chown = async () => { throw Object.assign(new Error('nope'), { code: 'EPERM' }); };
+    try {
+      const saved = await files.request({ action: 'save', path: textPath, text: 'updated', revision: read.revision });
+      assert.equal(saved.path, textPath);
+    } finally {
+      fsp.chown = origChown;
+    }
+
+    // move handles EXDEV by copying + unlinking for regular files, and rejects folders cleanly.
+    const dest = join(dir, 'dest');
+    mkdirSync(dest);
+    const origRename = fsp.rename;
+    fsp.rename = async () => { throw Object.assign(new Error('cross-device'), { code: 'EXDEV' }); };
+    try {
+      const moved = await files.request({ action: 'move', path: textPath, destination: dest });
+      assert.equal(moved.path, join(dest, 'note.txt'));
+      assert.equal((await files.request({ action: 'read', path: moved.path })).text, 'updated');
+      await assert.rejects(
+        () => files.request({ action: 'move', path: subDir, destination: dest }),
+        (err) => err.code === 'EXDEV',
+      );
+    } finally {
+      fsp.rename = origRename;
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

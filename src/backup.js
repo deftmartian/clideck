@@ -139,7 +139,7 @@ function createBackup(server, browser = {}) {
   }]));
   const backup = {
     format: 'clideck-backup', version: 1, createdAt: new Date().toISOString(), settings,
-    projects: config.projects || [], sessions: server.persistence.list().map(sessionDefinition),
+    projects: config.projects || [], sessions: server.persistence.list().filter((entry) => !entry.sideOf).map(sessionDefinition),   // fork: side shells are not portable
     sessionThemes: config.sessionThemes || {},
   };
   parseBackup(backup); // Never offer a file that our restore cannot read.
@@ -164,7 +164,7 @@ function parseBackup(input) {
   requireValid(object(sessionThemes) && Object.entries(sessionThemes).every(([key, value]) => id(key) && text(value, 100)));
   return {
     createdAt: text(input.createdAt, 100) ? input.createdAt : '', settings,
-    projects: copy(input.projects), sessions: input.sessions.map(sessionDefinition), sessionThemes: copy(sessionThemes),
+    projects: copy(input.projects), sessions: input.sessions.filter((s) => !s.sideOf).map(sessionDefinition), sessionThemes: copy(sessionThemes),
   };
 }
 

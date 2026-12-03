@@ -69,8 +69,9 @@ async function upload(job) {
 export function stageFiles(session, files, directory) {
   if (!session || session.live === false) return Promise.resolve();
   return Promise.all([...files].map(file => new Promise(resolve => {
-    const limit = imageType(file) ? 25 : 100;
-    if (file.size > limit*1024*1024) { toast.warn({title:'File not attached',body:`Each ${imageType(file) ? 'image' : 'file'} must be ${limit} MiB or smaller.`}); resolve(); return; }
+    const asImage = imageType(file) && !directory;
+    const limit = asImage ? 25 : 100;
+    if (file.size > limit*1024*1024) { toast.warn({title:'File not attached',body:`Each ${asImage ? 'image' : 'file'} must be ${limit} MiB or smaller.`}); resolve(); return; }
     const ticket = beginDraftAttachment(session.id,file);
     if (!ticket) { toast.warn({title:'Attachment limit',body:'Send or remove attachments before adding more (32 per draft).'}); resolve(); return; }
     const controller = new AbortController();
@@ -86,27 +87,67 @@ export function stageFiles(session, files, directory) {
 export function initAttachmentTray() {
   const tray = document.createElement('div'); tray.className = 'attachment-tray';
   tray.setAttribute('aria-label','Draft attachments'); tray.setAttribute('role','list');
+  const items = new Map();
+  let renderedId = null;
   function render() {
     const id = store.activeId;
     const mobile = document.body.classList.contains('mobile-ui');
     const parent = mobile ? document.getElementById('mobile-composer') : document.querySelector('.terminal-draft .pc-content');
     if (!parent || !id) { tray.remove(); return; }
     if (tray.parentNode !== parent) parent.prepend(tray);
+    if (renderedId !== id) {
+      for (const entry of items.values()) entry.item.remove();
+      items.clear();
+      renderedId = id;
+    }
     const attachments = getDraft(id).attachments;
     tray.hidden = !attachments.length;
-    tray.replaceChildren(...attachments.map(a => {
-      const item = document.createElement('div'); item.className = 'attachment-item'; item.setAttribute('role','listitem');
-      item.dataset.state = a.status; item.title = a.path || a.name;
-      if (a.preview) { const image = document.createElement('img'); image.src = a.preview; image.alt = ''; item.append(image); }
-      const label = document.createElement('span'); label.className = 'attachment-label';
-      const name = document.createElement('strong'); name.textContent = a.name;
-      const status = document.createElement('small');
-      status.textContent = a.status === 'ready' ? 'Ready' : a.status === 'error' ? a.error : a.status === 'queued' ? 'Queued' : `Uploading ${a.progress || 0}%`;
-      label.append(name,status);
-      const remove = document.createElement('button'); remove.type = 'button'; remove.textContent = '×'; remove.setAttribute('aria-label',`Remove ${a.name}`);
-      remove.onclick = () => removeDraftAttachment(id,a.key);
-      item.append(label,remove); return item;
-    }));
+    const nextKeys = new Set(attachments.map(a => a.key));
+    for (const [key, entry] of items) {
+      if (!nextKeys.has(key)) {
+        entry.item.remove();
+        items.delete(key);
+      }
+    }
+    attachments.forEach((a, index) => {
+      let entry = items.get(a.key);
+      if (!entry) {
+        const item = document.createElement('div'); item.className = 'attachment-item'; item.setAttribute('role','listitem');
+        const label = document.createElement('span'); label.className = 'attachment-label';
+        const name = document.createElement('strong');
+        const status = document.createElement('small');
+        label.append(name, status);
+        const remove = document.createElement('button'); remove.type = 'button'; remove.textContent = '×';
+        entry = { item, img: null, name, status, remove, sessionId: id, state: null, title: null, fileName: null, statusText: null, preview: '' };
+        remove.onclick = () => removeDraftAttachment(entry.sessionId, a.key);
+        item.append(label, remove);
+        items.set(a.key, entry);
+      }
+      entry.sessionId = id;
+      const title = a.path || a.name;
+      const statusText = a.status === 'ready' ? 'Ready' : a.status === 'error' ? a.error : a.status === 'queued' ? 'Queued' : `Uploading ${a.progress || 0}%`;
+      if (entry.state !== a.status) { entry.state = a.status; entry.item.dataset.state = a.status; }
+      if (entry.title !== title) { entry.title = title; entry.item.title = title; }
+      if (entry.fileName !== a.name) { entry.fileName = a.name; entry.name.textContent = a.name; entry.remove.setAttribute('aria-label', `Remove ${a.name}`); }
+      if (entry.statusText !== statusText) { entry.statusText = statusText; entry.status.textContent = statusText; }
+      const preview = a.preview || '';
+      if (entry.preview !== preview) {
+        entry.preview = preview;
+        if (preview) {
+          if (!entry.img) {
+            entry.img = document.createElement('img');
+            entry.img.alt = '';
+            entry.item.prepend(entry.img);
+          }
+          entry.img.src = preview;
+        } else if (entry.img) {
+          entry.img.remove();
+          entry.img = null;
+        }
+      }
+      const current = tray.children[index];
+      if (current !== entry.item) tray.insertBefore(entry.item, current || null);
+    });
   }
   onDraftChange(render); onPluginCompositionChange(() => queueMicrotask(render)); store.on('active',render); store.on('reset',render);
   window.addEventListener('resize',render); render();

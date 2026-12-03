@@ -75,7 +75,7 @@ async function serveStatic(req, res, { uiVersion } = {}) {
     const accepted = new Map(String(req.headers['accept-encoding'] || '').toLowerCase().split(',').map(part => {
       const [name, ...params] = part.trim().split(';');
       const quality = params.find(param => param.trim().startsWith('q='));
-      return [name, quality ? Number(quality.trim().slice(2)) : 1];
+      return [name.trim(), quality ? Number(quality.trim().slice(2)) : 1];
     }));
     const quality = name => accepted.get(name) ?? accepted.get('*') ?? 0;
     // index.html gets the UI-version meta injected below, so it is always served uncompressed.

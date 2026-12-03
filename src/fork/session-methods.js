@@ -32,11 +32,19 @@ module.exports = {
     return Boolean(promptId && this.grokSeenPromptIds.has(promptId) && promptId !== this.grokActivePromptId);
   },
 
+  clearPendingInput() {
+    clearTimeout(this.inputSubmitTimer);
+    this.inputSubmitTimer = null;
+    this.queuedInput = [];
+    this.queuedInputBytes = 0;
+    this.attachmentFrames = null;
+  },
+
   writeAttachmentDraft(frames, submit, { fromUser = false } = {}) {
     if (!Array.isArray(frames) || !frames.length || frames.length > 33
       || frames.some(frame => typeof frame !== 'string' || !frame.startsWith(BRACKETED_PASTE_START) || !frame.endsWith(BRACKETED_PASTE_END))
       || frames.reduce((bytes, frame) => bytes + Buffer.byteLength(frame), 0) > 66 * 1024
-      || this.inputSubmitTimer || this.closed || this.closeRequested) return false;
+      || this.inputSubmitTimer || !this.terminal || this.closed || this.closeRequested) return false;
     this.attachmentFrames = [...frames.slice(1), ...(submit ? ['\r'] : [])];
     this.writeInput(frames[0], { fromUser });
     // Native image decoding is asynchronous; keep frames separate and pacing alive across browser navigation.
@@ -57,7 +65,8 @@ module.exports = {
     const attachment = this.attachmentFrames;
     this.attachmentFrames = null;
     const queued = this.queuedInput;
-    this.queuedInput = []; this.queuedInputBytes = 0; this.attachmentFrames = null;
+    this.queuedInput = [];
+    this.queuedInputBytes = 0;
     if (this.closed) return;
     if (!attachment) this.writeInput('\r', { replay: true });
     for (const data of queued) this.writeInput(data, { replay: true });

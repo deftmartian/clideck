@@ -7,35 +7,87 @@
 const THRESHOLD = 4;     // px before a press becomes a drag (a click still selects the tab)
 const EDGE = 36;         // px band inside each strip edge that auto-scrolls during a drag
 const MAX_STEP = 14;     // px per frame at the very edge (and anywhere past it)
+const ESCAPE = 24;       // fork: px outside the strip at which a drag is offered to `escape` (another tab group)
+const ESCAPE_DOWN = 8;   // fork: below the strip is the pane's body, so a downward pull leaves it quickly
 
-export function initTabDrag(strip, { commit }) {
+export function initTabDrag(strip, { commit, escape }) {
   let ds = null;
+  let lastEv = null;
+
   strip.addEventListener("wheel", (e) => {
     if (Math.abs(e.deltaY) <= Math.abs(e.deltaX) || strip.scrollWidth <= strip.clientWidth) return;
     strip.scrollLeft += e.deltaY; e.preventDefault();
   }, { passive: false });
+
+  function onMove(e) {
+    if (e === lastEv || !ds || e.pointerId !== ds.pointerId) return;
+    lastEv = e;
+    if (e.buttons === 0 && !ds.active) { cancelPending(); return; }
+    ds.x = e.clientX;
+    // Fork: with `escape`, a drag straight down (out to another group or to split the pane) starts it too (mouse/pen only).
+    if (!ds.active) {
+      const dx = Math.abs(e.clientX - ds.startX), dy = Math.abs(e.clientY - ds.startY);
+      if (dx < THRESHOLD && !(escape && ds.pointerType !== "touch" && dy >= THRESHOLD)) return;
+      if (!start(dx >= dy)) return;
+    }
+    if (!ds.tab.isConnected) { finish(false); return; }   // the strip re-rendered under the drag
+    if (escape && outside(e) && escape({ id: ds.tab.dataset.itemId, tab: ds.tab, pointerId: ds.pointerId, x: e.clientX, y: e.clientY, pointerType: e.pointerType })) { abandon(); return; }
+    layout();
+  }
+  function onUp(e) {
+    if (e === lastEv || !ds || e.pointerId !== ds.pointerId) return;
+    lastEv = e;
+    finish(true);
+  }
+  function onCancel(e) {
+    if (e === lastEv || !ds || (e && e.pointerId !== undefined && e.pointerId !== ds.pointerId)) return;
+    lastEv = e;
+    finish(false);
+  }
+  function onLost() {
+    if (ds) finish(false);
+  }
+
+  function bindGlobal(tab) {
+    window.addEventListener("pointermove", onMove, true);
+    window.addEventListener("pointerup", onUp, true);
+    window.addEventListener("pointercancel", onCancel, true);
+    window.addEventListener("blur", onLost);
+    tab.addEventListener("lostpointercapture", onLost);
+  }
+  function unbindGlobal(tab) {
+    window.removeEventListener("pointermove", onMove, true);
+    window.removeEventListener("pointerup", onUp, true);
+    window.removeEventListener("pointercancel", onCancel, true);
+    window.removeEventListener("blur", onLost);
+    tab?.removeEventListener("lostpointercapture", onLost);
+  }
+  function cancelPending() {
+    const d = ds; ds = null;
+    if (d) unbindGlobal(d.tab);
+  }
+
   strip.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 || ds || e.target.closest("button")) return;
     const tab = e.target.closest(".cd-tab[data-item-id]");
-    if (tab) ds = { tab, pointerId: e.pointerId, startX: e.clientX, x: e.clientX, active: false };
+    if (tab) {
+      ds = { tab, pointerId: e.pointerId, pointerType: e.pointerType, startX: e.clientX, startY: e.clientY, x: e.clientX, active: false, horizontal: false };
+      bindGlobal(tab);
+    }
   });
-  strip.addEventListener("pointermove", (e) => {
-    if (!ds || e.pointerId !== ds.pointerId) return;
-    ds.x = e.clientX;
-    if (!ds.active) { if (Math.abs(e.clientX - ds.startX) < THRESHOLD) return; if (!start()) return; }
-    if (!ds.tab.isConnected) { finish(false); return; }   // the strip re-rendered under the drag
-    layout();
-  });
-  strip.addEventListener("pointerup", (e) => { if (ds && e.pointerId === ds.pointerId) finish(true); });
-  strip.addEventListener("pointercancel", (e) => { if (ds && e.pointerId === ds.pointerId) finish(false); });
+  strip.addEventListener("pointermove", onMove);
+  strip.addEventListener("pointerup", onUp);
+  strip.addEventListener("pointercancel", onCancel);
+  strip.addEventListener("lostpointercapture", onLost);
 
-  function start() {
+  function start(horizontal) {
     const tabs = [...strip.querySelectorAll(".cd-tab[data-item-id]")];
     const from = tabs.indexOf(ds.tab);
-    if (from < 0 || tabs.length < 2) { ds = null; return false; }
-    ds.active = true; ds.tabs = tabs; ds.from = ds.to = from; ds.scroll = strip.scrollLeft;
+    // A lone tab has nothing to pass in its strip, but may still leave it for another group (fork: escape).
+    if (from < 0 || (tabs.length < 2 && !(escape && ds.pointerType !== "touch"))) { cancelPending(); return false; }
+    ds.active = true; ds.horizontal = !!horizontal; ds.tabs = tabs; ds.from = ds.to = from; ds.scroll = strip.scrollLeft;
     ds.box = tabs.map((t) => ({ left: t.offsetLeft, width: t.offsetWidth }));
-    ds.gap = Math.max(0, ds.box[1].left - (ds.box[0].left + ds.box[0].width));
+    ds.gap = tabs.length > 1 ? Math.max(0, ds.box[1].left - (ds.box[0].left + ds.box[0].width)) : 0;
     try { ds.tab.setPointerCapture(ds.pointerId); } catch {}
     strip.classList.add("tab-dragging"); ds.tab.classList.add("dragging");
     ds.raf = requestAnimationFrame(edgeScroll);
@@ -50,6 +102,7 @@ export function initTabDrag(strip, { commit }) {
     for (let i = from + 1; i < box.length; i++) if (center > box[i].left + box[i].width / 2) to = i;
     for (let i = from - 1; i >= 0; i--) if (center < box[i].left + box[i].width / 2) to = i;
     ds.to = to;
+    if (to !== from) ds.horizontal = true;
     const shift = me.width + ds.gap;
     ds.tabs.forEach((t, i) => {
       if (i === from) return;
@@ -59,6 +112,7 @@ export function initTabDrag(strip, { commit }) {
   }
   function edgeScroll() {
     if (!ds || !ds.active) return;
+    if (!ds.tab.isConnected) { finish(false); return; }
     const r = strip.getBoundingClientRect(), before = strip.scrollLeft;
     const edge = Math.min(EDGE, r.width / 4);
     const depth = ds.x < r.left + edge ? ds.x - (r.left + edge) : ds.x > r.right - edge ? ds.x - (r.right - edge) : 0;
@@ -66,9 +120,28 @@ export function initTabDrag(strip, { commit }) {
     if (strip.scrollLeft !== before && ds.tab.isConnected) layout();
     ds.raf = requestAnimationFrame(edgeScroll);
   }
+  // Fork: the pointer left the strip for another tab group, which took the drag over (pointer capture stays on
+  // the tab). Use tight ESCAPE_DOWN only when pulling downward; keep 24px forgiveness during horizontal reorders.
+  function outside(e) {
+    const r = strip.getBoundingClientRect();
+    if (!(r.width > 0)) return false;
+    const dx = Math.abs(e.clientX - ds.startX), dy = Math.abs(e.clientY - ds.startY);
+    const downEscape = !ds.horizontal && dy > dx && e.clientY > ds.startY ? ESCAPE_DOWN : ESCAPE;
+    return e.clientX < r.left - ESCAPE || e.clientX > r.right + ESCAPE || e.clientY < r.top - ESCAPE || e.clientY > r.bottom + downEscape;
+  }
+  function abandon() {
+    const d = ds; ds = null;
+    if (!d) return;
+    unbindGlobal(d.tab);
+    cancelAnimationFrame(d.raf);
+    strip.classList.remove("tab-dragging"); d.tab.classList.remove("dragging");
+    for (const t of d.tabs) t.style.transform = "";
+  }
   function finish(drop) {
     const d = ds; ds = null;
-    if (!d || !d.active) return;
+    if (!d) return;
+    unbindGlobal(d.tab);
+    if (!d.active) return;
     cancelAnimationFrame(d.raf);
     const id = d.tab.dataset.itemId, released = d.tab.getBoundingClientRect().left;
     strip.classList.remove("tab-dragging"); d.tab.classList.remove("dragging");

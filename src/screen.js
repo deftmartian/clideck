@@ -26,7 +26,10 @@ function clearCell(row, index) {
   row.faint?.delete(index);
   if (row[index] === CONTINUATION) {
     row[index] = undefined;
-    if (index > 0) row[index - 1] = undefined;
+    if (index > 0) {
+      row[index - 1] = undefined;
+      row.faint?.delete(index - 1);
+    }
     return;
   }
   if (row[index] !== undefined && row[index + 1] === CONTINUATION) {
@@ -58,8 +61,16 @@ class Screen {
     while (this.screen.length > nextRows) this.history.push(this.screen.shift() || []);
     while (this.screen.length < nextRows) this.screen.push([]);
     for (const row of this.screen) {
-      if (row[this.cols] === CONTINUATION) row[this.cols - 1] = undefined;
+      if (row[this.cols] === CONTINUATION) {
+        row[this.cols - 1] = undefined;
+        row.faint?.delete(this.cols - 1);
+      }
       row.length = Math.min(row.length, this.cols);
+      if (row.faint) {
+        for (const index of row.faint) {
+          if (index >= this.cols) row.faint.delete(index);
+        }
+      }
     }
     this.rows = nextRows;
     this.y = Math.min(this.y, this.rows - 1);
@@ -109,10 +120,16 @@ class Screen {
       && this.x === previous.index + 1) {
       if (previous.index === this.cols - 1) {
         const cluster = previous.row[previous.index];
+        const wasFaint = Boolean(previous.row.faint?.delete(previous.index));
         previous.row[previous.index] = undefined;
         this.wrap();
-        this.screen[this.y][0] = cluster;
-        this.screen[this.y][1] = CONTINUATION;
+        const nextRow = this.screen[this.y];
+        clearCell(nextRow, 0);
+        clearCell(nextRow, 1);
+        nextRow[0] = cluster;
+        nextRow[1] = CONTINUATION;
+        if (wasFaint) (nextRow.faint ||= new Set()).add(0);
+        else nextRow.faint?.delete(0);
         this.x = 2;
       } else {
         clearCell(previous.row, previous.index + 1);
@@ -197,7 +214,7 @@ class Screen {
     } else if (final === 'K') this.eraseLine(Number(parts[0] || 0));
     else if (final === 'J') this.eraseDisplay(Number(parts[0] || 0));
     else if (final === 'S') this.scroll(first);
-    else if (final === 'm' && !/^[<=>?]/.test(sequence)) this.applySgr(sequence.slice(0, -1));
+    else if (/^[0-9;:]*m$/.test(sequence)) this.applySgr(sequence.slice(0, -1));
     else if (final === 'p' && sequence === '!p') this.faint = false;   // DECSTR soft reset
   }
 
@@ -209,7 +226,10 @@ class Screen {
       const part = parts[index];
       const code = part.includes(':') ? Number(part.split(':')[0]) : Number(part || 0);
       if (code === 38 || code === 48 || code === 58) {
-        if (!part.includes(':')) index += parts[index + 1] === '5' ? 2 : parts[index + 1] === '2' ? 4 : 0;
+        if (!part.includes(':')) {
+          const mode = Number(parts[index + 1]);
+          index += mode === 5 ? 2 : mode === 2 ? 4 : 0;
+        }
         continue;
       }
       if (code === 0) this.faint = false;
@@ -235,6 +255,7 @@ class Screen {
         // Like xterm: ST (ESC \\) or BEL ends the string; CAN/SUB abort it; an ESC that does not
         // start ST begins a new sequence, so an unterminated string cannot swallow later output.
         if (this.oscEscape) {
+          if (character === '\x1b') continue;
           this.oscEscape = false;
           if (character === '\\') { this.state = 'normal'; continue; }
           this.state = 'escape';

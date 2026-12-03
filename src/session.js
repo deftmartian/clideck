@@ -88,6 +88,7 @@ class AgentSession extends EventEmitter {
     this.inputSubmitTimer = null;
     this.queuedInput = [];
     this.queuedInputBytes = 0;
+    this.attachmentFrames = null;
     this.submitRetryTimer = null;
     this.promptSubmitDelay = options.promptSubmitDelay
       || ((length) => Math.min(1500, Math.max(250, 200 + Math.ceil(length / 100) * 75)));
@@ -185,6 +186,7 @@ class AgentSession extends EventEmitter {
       ...(this.lastAgentAt && { lastAgentAt: this.lastAgentAt }),
       ...(this.contextUsage !== undefined && { contextUsage: this.contextUsage }),
       ...(this.commandId && { commandId: this.commandId, label: this.commandLabel }),
+      ...(this.sideOf && { sideOf: this.sideOf }),
       ...createdFields,
     });
   }
@@ -379,6 +381,7 @@ class AgentSession extends EventEmitter {
   }
 
   handleOutput(data) {
+    if (this.closed) return;
     this.queueOutput(data, Boolean(this.provider.screen));
     if (!this.resumeHandle && this.provider.captureResumeHandle) {
       this.resumeOutput = `${this.resumeOutput}${data}`.slice(-64 * 1024);
@@ -388,14 +391,17 @@ class AgentSession extends EventEmitter {
         this.emit('resume-metadata', { handle });
       }
     }
-    if (this.provider.statusFromActivity) {
+    if (this.provider.statusFromActivity && !this.closeRequested) {
       this.setStatus('working');
       clearTimeout(this.activityTimer);
       this.activityTimer = setTimeout(() => {
+        this.activityTimer = null;
+        if (this.closed || this.closeRequested) return;
         this.flushPending();
         if (this.provider.finalizeOnActivityIdle && !this.menu.length) this.finalizeTurn();
         this.setStatus('idle');
       }, this.provider.activityIdleMs);
+      this.activityTimer.unref?.();
       return;
     }
     if (this.closeRequested) this.flushScreen();
@@ -463,6 +469,7 @@ class AgentSession extends EventEmitter {
 
   failTurn(error) {
     const active = this.turnOpen || this.pendingFinal;
+    this.endReply('The agent failed before answering.');
     this.pendingPromptEchoes = [];
     this.pendingFinal = false;
     this.pendingFinalText = '';
@@ -686,10 +693,9 @@ class AgentSession extends EventEmitter {
     clearTimeout(this.submitTimer);
     clearTimeout(this.submitRetryTimer);
     this.submitTimer = this.submitRetryTimer = null;
-    clearTimeout(this.inputSubmitTimer);
-    this.inputSubmitTimer = null;
-    this.queuedInput = []; this.queuedInputBytes = 0; this.attachmentFrames = null;
+    this.clearPendingInput();
     clearTimeout(this.activityTimer);
+    this.activityTimer = null;
     this.submitTimer = setTimeout(() => {
       this.submitTimer = null;
       if (!this.closed && this.pendingSubmission === pending) {
@@ -723,8 +729,7 @@ class AgentSession extends EventEmitter {
     if (this.inputSubmitTimer) {
       // Explicit cancellation must never be followed by a delayed Enter.
       if (input === '\x03' || input === '\x1b') {
-        clearTimeout(this.inputSubmitTimer); this.inputSubmitTimer = null;
-        this.queuedInput = []; this.queuedInputBytes = 0; this.attachmentFrames = null;
+        this.clearPendingInput();
       } else {
         const bytes = Buffer.byteLength(input);
         if (this.queuedInputBytes + bytes <= 256 * 1024) {
@@ -803,6 +808,7 @@ class AgentSession extends EventEmitter {
       ...(this.lastAgentAt && { lastAgentAt: this.lastAgentAt }),
       ...(this.contextUsage !== undefined && { contextUsage: this.contextUsage }),
       ...(this.commandId && { commandId: this.commandId, label: this.commandLabel }),
+      ...(this.sideOf && { sideOf: this.sideOf }),
     };
   }
 
@@ -856,9 +862,9 @@ class AgentSession extends EventEmitter {
     this.pendingSubmission = null;
     clearTimeout(this.submitTimer);
     clearTimeout(this.submitRetryTimer);
-    clearTimeout(this.inputSubmitTimer);
-    this.inputSubmitTimer = null;
-    this.queuedInput = []; this.queuedInputBytes = 0; this.attachmentFrames = null;
+    this.clearPendingInput();
+    clearTimeout(this.activityTimer);
+    this.activityTimer = null;
     const pendingTranscript = this.provider.requiresResumeTranscript
       && this.userPrompts.length > 0
       && this.resumeTranscriptPath
@@ -882,10 +888,9 @@ class AgentSession extends EventEmitter {
     this.pendingSubmission = null;
     clearTimeout(this.submitTimer);
     clearTimeout(this.submitRetryTimer);
-    clearTimeout(this.inputSubmitTimer);
-    this.inputSubmitTimer = null;
-    this.queuedInput = []; this.queuedInputBytes = 0; this.attachmentFrames = null;
+    this.clearPendingInput();
     clearTimeout(this.activityTimer);
+    this.activityTimer = null;
     this.killTerminal();
     return this.closedPromise;
   }
@@ -907,10 +912,9 @@ class AgentSession extends EventEmitter {
     this.outputTimer = null;
     clearTimeout(this.submitTimer);
     clearTimeout(this.submitRetryTimer);
-    clearTimeout(this.inputSubmitTimer);
-    this.inputSubmitTimer = null;
-    this.queuedInput = []; this.queuedInputBytes = 0; this.attachmentFrames = null;
+    this.clearPendingInput();
     clearTimeout(this.activityTimer);
+    this.activityTimer = null;
     clearTimeout(this.closeKillTimer);
     this.closeKillTimer = null;
     this.stopContextMonitor();

@@ -10,7 +10,7 @@ async function buildClient(output = resolve(__dirname, '../dist/public')) {
   mkdirSync(join(output,'vendor'),{recursive:true});
   const xterm = require.resolve('@xterm/xterm');
   for (const [name,source] of [
-    ['xterm.js',xterm],['xterm.css',resolve(dirname(xterm),'../css/xterm.css')],
+    ['xterm.css',resolve(dirname(xterm),'../css/xterm.css')],
     ['xterm-webgl.js',require.resolve('@xterm/addon-webgl')],['addon-unicode11.js',require.resolve('@xterm/addon-unicode11')],
     ['mermaid.js',resolve(dirname(require.resolve('mermaid/package.json')),'dist/mermaid.min.js')],
   ]) cpSync(source,join(output,'vendor',name));

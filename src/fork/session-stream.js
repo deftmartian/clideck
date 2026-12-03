@@ -6,6 +6,13 @@ const { normalizeTerminalSize } = require('./terminal-size');
 
 const BATCH_MAX_BYTES = 32 * 1024;
 const APPLICATION_CREDIT_BYTES = 128 * 1024;
+// Transport slots: one socket can stream up to four terminals at once — `main` (the selected session, and the
+// only slot an older client ever uses) plus side1..side3. Each slot has its own subscription, cursor, snapshot
+// and credit; a side slot's credit is half of main's, so the worst case in flight is 320 KiB under the shared
+// socket high-water mark. A frame for a side slot carries `slot`; main's frames are exactly as before.
+const SIDE_CREDIT_BYTES = 64 * 1024;
+const MAIN_SLOT = 'main';
+const SLOTS = Object.freeze([MAIN_SLOT, 'side1', 'side2', 'side3']);
 const FAST_DELTA_BYTES = 64 * 1024;
 const MAX_DELTA_BYTES = 256 * 1024;
 const BACKLOG_HIGH_WATER = 1024 * 1024;
@@ -16,17 +23,39 @@ const RECOVERY_BUDGET_MS = 300;
 const CONSUMPTION_SAFETY_FACTOR = 2;
 const LARGE_SNAPSHOT_RATIO = 0.5;
 const CONTROL_COMPRESSION_MIN_BYTES = 16 * 1024;
+const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 
-// Output is pumped as soon as it is queued; queueSegment only caps frames at BATCH_MAX_BYTES.
+function shouldUseSnapshot(state, deltaBytes, snapshotBytes, captureMs) {
+  if (state.consumptionBytesPerMs > 0) {
+    // Per-frame ACK samples can overstate sustained drain rate because later
+    // credit-window turns also pay scheduling and network latency. Apply a
+    // conservative safety factor before using the EWMA for a larger gap.
+    const deltaDrainMs = deltaBytes / state.consumptionBytesPerMs
+      * CONSUMPTION_SAFETY_FACTOR;
+    const snapshotDrainMs = captureMs
+      + snapshotBytes / state.consumptionBytesPerMs
+        * CONSUMPTION_SAFETY_FACTOR;
+    return deltaDrainMs > RECOVERY_BUDGET_MS
+      ? snapshotDrainMs <= deltaDrainMs * 0.75
+      : deltaBytes > MAX_DELTA_BYTES
+        && snapshotBytes <= deltaBytes * LARGE_SNAPSHOT_RATIO;
+  }
+  return deltaBytes > MAX_DELTA_BYTES
+    ? snapshotBytes < deltaBytes
+    : snapshotBytes <= deltaBytes * 0.75;
+}
+
+// Output is pumped directly from the replay ring in bounded frames capped at BATCH_MAX_BYTES.
 function createSessionStream({ clients, getSession, snapshot, applyResize }) {
   const resizeOwners = new Map();
   let recoveryTimer = null;
   let heartbeatTimer = null;
   let nextStreamId = 1;
 
-  function stateFor(ws) {
-    if (!ws._clideckStream) {
-      ws._clideckStream = {
+  function newState(slot) {
+    return {
+        slot,
+        credit: slot === MAIN_SLOT ? APPLICATION_CREDIT_BYTES : SIDE_CREDIT_BYTES,
         sessionId: null,
         generation: null,
         sentSeq: null,
@@ -44,8 +73,32 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
         snapshot: null,
         missedPongs: 0,
       };
-    }
-    return ws._clideckStream;
+  }
+
+  // Main lives where it always has (ws._clideckStream); side slots exist only while subscribed.
+  function stateFor(ws, slot = MAIN_SLOT) {
+    if (!ws._clideckStream) ws._clideckStream = newState(MAIN_SLOT);
+    if (slot === MAIN_SLOT) return ws._clideckStream;
+    if (!ws._clideckSlots) ws._clideckSlots = new Map();
+    let state = ws._clideckSlots.get(slot);
+    if (!state) { state = newState(slot); ws._clideckSlots.set(slot, state); }
+    return state;
+  }
+
+  function existingSlot(ws, slot = MAIN_SLOT) {
+    return slot === MAIN_SLOT ? stateFor(ws) : ws._clideckSlots?.get(slot) || null;
+  }
+
+  function slotsOf(ws) {
+    return ws._clideckSlots?.size ? [stateFor(ws), ...ws._clideckSlots.values()] : [stateFor(ws)];
+  }
+
+  function slotTag(state) {
+    return state.slot === MAIN_SLOT ? {} : { slot: state.slot };
+  }
+
+  function slotName(value) {
+    return value === undefined || value === null ? MAIN_SLOT : String(value);
   }
 
   function ready(ws) {
@@ -56,8 +109,8 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     return Number(ws.bufferedAmount || 0) + Buffer.byteLength(raw);
   }
 
-  function terminateOverloaded(ws, state) {
-    state.phase = 'awaiting-resubscribe';
+  function terminateOverloaded(ws) {
+    for (const state of slotsOf(ws)) state.phase = 'awaiting-resubscribe';
     try {
       if (typeof ws.close === 'function') ws.close(1013, 'control backlog');
       else ws.terminate?.();
@@ -66,16 +119,20 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     }
   }
 
-  function sendRaw(ws, raw, kind) {
+  function sendRaw(ws, raw, kind, state = stateFor(ws)) {
     if (!ready(ws)) return false;
-    const state = stateFor(ws);
     const bytes = Buffer.byteLength(raw);
     const projected = projectedBacklog(ws, raw);
     if (projected > BACKLOG_HIGH_WATER) {
       if (kind !== 'control') {
+        // The socket is shared: its backlog stalls every slot, so every subscribed slot resynchronizes.
         state.phase = 'network-backpressured';
+        // A slot already waiting for its client to resubscribe has been told once; it is not told again.
+        for (const other of slotsOf(ws)) {
+          if (other !== state && other.sessionId && other.phase !== 'awaiting-resubscribe') other.phase = 'network-backpressured';
+        }
       } else {
-        terminateOverloaded(ws, state);
+        terminateOverloaded(ws);
       }
       return false;
     }
@@ -87,17 +144,18 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     }
   }
 
-  function sendSerialized(ws, message, kind = 'control') {
-    return sendRaw(ws, JSON.stringify(message), kind);
+  function sendSerialized(ws, message, kind = 'control', state) {
+    return sendRaw(ws, JSON.stringify(message), kind, state);
   }
 
   function sendControl(ws, message) {
     return sendSerialized(ws, message, 'control');
   }
 
-  function releaseResize(ws, id = stateFor(ws).sessionId) {
+  function releaseResize(ws, state) {
+    const id = state.sessionId;
     if (id && resizeOwners.get(id) === ws) resizeOwners.delete(id);
-    stateFor(ws).resizeOwner = false;
+    state.resizeOwner = false;
   }
 
   function resetDelivery(state) {
@@ -111,23 +169,29 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     state.snapshot = null;
   }
 
-  function unsubscribe(ws, requestedId) {
-    const state = stateFor(ws);
+  function unsubscribe(ws, requestedId, slot) {
+    const name = slotName(slot);
+    const state = existingSlot(ws, name);
+    if (!state) return false;
     if (requestedId && state.sessionId !== requestedId) return false;
-    releaseResize(ws, state.sessionId);
+    releaseResize(ws, state);
     state.sessionId = null;
     state.phase = 'idle';
     state.token = null;
     state.streamId = 0;
     resetDelivery(state);
+    if (name !== MAIN_SLOT) ws._clideckSlots.delete(name);   // a side slot holds nothing once released
     return true;
   }
 
+  // Resize ownership is per session; on this socket, the slot holding that session owns it.
   function claimResize(ws, id) {
-    const state = stateFor(ws);
-    if (!id || state.sessionId !== id || !getSession(id)) return false;
+    const state = id ? slotsOf(ws).find(candidate => candidate.sessionId === id) : null;
+    if (!state || !getSession(id)) return false;
     const previous = resizeOwners.get(id);
-    if (previous && previous !== ws) stateFor(previous).resizeOwner = false;
+    if (previous && previous !== ws) {
+      for (const other of slotsOf(previous)) if (other.sessionId === id) other.resizeOwner = false;
+    }
     resizeOwners.set(id, ws);
     state.resizeOwner = true;
     return true;
@@ -135,15 +199,17 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
 
   function resize(ws, message) {
     const id = String(message.id || '');
-    if (resizeOwners.get(id) !== ws) return false;
     const size = normalizeTerminalSize(message.cols, message.rows);
+    // A subscriber that could not measure its pane subscribes without claiming; its first real size claims the
+    // session if no other client owns it. An owned session still takes sizes from its owner only.
+    if (resizeOwners.get(id) !== ws && (resizeOwners.has(id) || !size.ok || !claimResize(ws, id))) return false;
     if (!size.ok) return false;
     applyResize(id, size.cols, size.rows);
     return true;
   }
 
   function isCurrent(state, token, id) {
-    return state.token === token && state.sessionId === id && ready(token.ws);
+    return state.token === token && state.sessionId === id && state.phase === 'planning' && ready(token.ws);
   }
 
   function allocateStreamId() {
@@ -152,9 +218,9 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     return id;
   }
 
-  function commitSubscription(ws, id, { claim, cols, rows }) {
-    const state = stateFor(ws);
-    releaseResize(ws, state.sessionId);
+  function commitSubscription(ws, id, slot, { claim, cols, rows }) {
+    const state = stateFor(ws, slot);
+    releaseResize(ws, state);
     state.sessionId = id;
     state.phase = 'planning';
     state.token = { ws, value: crypto.randomUUID() };
@@ -174,13 +240,13 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
   }
 
   function availableCredit(state) {
-    return Math.max(0, APPLICATION_CREDIT_BYTES - state.inFlightBytes);
+    return Math.max(0, state.credit - state.inFlightBytes);
   }
 
   function requestResubscribe(ws, state, id, reason) {
     if (state.phase === 'awaiting-resubscribe') return false;
     state.phase = 'awaiting-resubscribe';
-    sendControl(ws, { type: 'session.resyncRequired', id, reason });
+    sendControl(ws, { type: 'session.resyncRequired', id, reason, ...slotTag(state) });
     return false;
   }
 
@@ -194,6 +260,7 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
       mode,
       targetSeq,
       ...detail,
+      ...slotTag(state),
     });
     return sendControl(ws, {
       type: 'session.subscribed',
@@ -203,6 +270,7 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
       atSeq: targetSeq,
       mode,
       ...(detail.reason ? { reason: detail.reason } : {}),
+      ...slotTag(state),
     });
   }
 
@@ -218,7 +286,8 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
       generation: state.generation,
       startSeq: segment.startSeq,
       endSeq: segment.endSeq,
-    }, kind);
+      ...slotTag(state),
+    }, kind, state);
     if (!accepted) return false;
     noteInFlight(state, {
       kind: 'range',
@@ -273,7 +342,8 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
         data: chunk.data,
         part,
         parts: pending.parts.length,
-      }, 'snapshot');
+        ...slotTag(state),
+      }, 'snapshot', state);
       if (!accepted) return false;
       noteInFlight(state, {
         kind: 'snapshot',
@@ -303,7 +373,7 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     state.ackedSeq = cursorSeq;
     state.phase = 'streaming';
     announceSync(ws, state, session, id, 'delta', targetSeq, { deltaBytes });
-    return pumpRange(ws, state, session, session.outputSeq, true);
+    return pumpRange(ws, state, session, session.outputSeq, false);
   }
 
   function beginSnapshot(ws, state, session, id, captured, reason, snapshotBytes, deltaBytes = null) {
@@ -338,36 +408,70 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     try {
       captured = await snapshot(id, atSeq);
     } catch (error) {
-      if (isCurrent(state, token, id)) {
+      if (!isCurrent(state, token, id)) return null;
+      const oversize = error?.code === 'snapshot_too_large'
+        || /exceeds\s+1\s*MiB/i.test(String(error?.message || ''));
+      const session = getSession(id);
+      if (oversize && session) {
+        const notice = '\x1b[2m[terminal snapshot exceeded 1 MiB; streaming live output]\x1b[0m\r\n';
+        captured = {
+          data: notice,
+          atSeq: Math.min(atSeq, session.outputSeq),
+          cols: session.cols || 80,
+          rows: session.rows || 24,
+        };
+      } else {
         requestResubscribe(ws, state, id, error.message || 'snapshot-failed');
+        return null;
       }
-      return null;
     }
     const captureMs = Math.max(0, Date.now() - started);
     if (!isCurrent(state, token, id)) return null;
     const session = getSession(id);
-    if (!session || captured.atSeq !== atSeq) {
+    if (!session || captured.atSeq < atSeq || captured.atSeq > session.outputSeq) {
       requestResubscribe(ws, state, id, 'snapshot-sequence-mismatch');
       return null;
     }
-    const snapshotBytes = Buffer.byteLength(captured.data || '');
+    let snapshotBytes = Buffer.byteLength(captured.data || '');
+    if (snapshotBytes > MAX_SNAPSHOT_BYTES) {
+      const notice = '\x1b[2m[terminal snapshot exceeded 1 MiB; streaming live output]\x1b[0m\r\n';
+      captured = { ...captured, data: notice };
+      snapshotBytes = Buffer.byteLength(notice);
+    }
     return { captured, session, reason, snapshotBytes, deltaBytes, captureMs };
   }
 
   async function subscribe(ws, message) {
     const id = String(message.id || '');
+    const slot = slotName(message.slot);
+    const tag = slot === MAIN_SLOT ? {} : { slot };
+    if (!SLOTS.includes(slot)) {
+      sendControl(ws, { type: 'session.resyncRequired', id, reason: 'invalid-slot', slot });
+      return false;
+    }
     const session = getSession(id);
     const size = normalizeTerminalSize(message.cols, message.rows);
     if (!size.ok) {
-      sendControl(ws, { type: 'session.resyncRequired', id, reason: 'invalid-size' });
+      sendControl(ws, { type: 'session.resyncRequired', id, reason: 'invalid-size', ...tag });
       return false;
     }
     if (!session) {
-      sendControl(ws, { type: 'session.resyncRequired', id, reason: 'session-missing' });
+      sendControl(ws, { type: 'session.resyncRequired', id, reason: 'session-missing', ...tag });
       return false;
     }
+    // One session, one slot per socket. A side slot cannot take a session another slot holds; main (the
+    // selected session) always wins and releases a side slot that held it.
+    const holder = slotsOf(ws).find(candidate => candidate.slot !== slot && candidate.sessionId === id);
+    if (holder) {
+      if (slot !== MAIN_SLOT) {
+        sendControl(ws, { type: 'session.resyncRequired', id, reason: 'slot-conflict', slot });
+        return false;
+      }
+      unsubscribe(ws, id, holder.slot);
+      sendControl(ws, { type: 'session.resyncRequired', id, reason: 'slot-conflict', slot: holder.slot });
+    }
 
-    const { state, token } = commitSubscription(ws, id, {
+    const { state, token } = commitSubscription(ws, id, slot, {
       claim: !!message.claimResize,
       cols: size.cols,
       rows: size.rows,
@@ -406,24 +510,7 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
       deltaBytes,
     );
     if (!result) return false;
-    let snapshotWins = deltaBytes > MAX_DELTA_BYTES
-      ? result.snapshotBytes < deltaBytes
-      : result.snapshotBytes <= deltaBytes * 0.75;
-    if (state.consumptionBytesPerMs > 0) {
-      // Per-frame ACK samples can overstate sustained drain rate because later
-      // credit-window turns also pay scheduling and network latency. Apply a
-      // conservative safety factor before using the EWMA for a larger gap.
-      const deltaDrainMs = deltaBytes / state.consumptionBytesPerMs
-        * CONSUMPTION_SAFETY_FACTOR;
-      const snapshotDrainMs = result.captureMs
-        + result.snapshotBytes / state.consumptionBytesPerMs
-          * CONSUMPTION_SAFETY_FACTOR;
-      snapshotWins = deltaDrainMs > RECOVERY_BUDGET_MS
-        ? snapshotDrainMs <= deltaDrainMs * 0.75
-        : deltaBytes > MAX_DELTA_BYTES
-          && result.snapshotBytes <= deltaBytes * LARGE_SNAPSHOT_RATIO;
-    }
-    if (snapshotWins) {
+    if (shouldUseSnapshot(state, deltaBytes, result.snapshotBytes, result.captureMs)) {
       return beginSnapshot(
         ws, state, result.session, id, result.captured,
         result.reason, result.snapshotBytes, deltaBytes,
@@ -438,29 +525,12 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     return beginDelta(ws, state, result.session, id, cursor.seq, targetSeq, deltaBytes);
   }
 
-  function freeRangeCredit(state, seq) {
+  function freeCredit(state, match) {
     let bytes = 0;
     let oldest = null;
     const retained = [];
     for (const frame of state.inFlight) {
-      if (frame.kind === 'range' && frame.endSeq <= seq) {
-        bytes += frame.bytes;
-        oldest = oldest === null ? frame.sentAt : Math.min(oldest, frame.sentAt);
-      } else {
-        retained.push(frame);
-      }
-    }
-    state.inFlight = retained;
-    state.inFlightBytes = Math.max(0, state.inFlightBytes - bytes);
-    return { bytes, oldest };
-  }
-
-  function freeSnapshotCredit(state, part) {
-    let bytes = 0;
-    let oldest = null;
-    const retained = [];
-    for (const frame of state.inFlight) {
-      if (frame.kind === 'snapshot' && frame.part <= part) {
+      if (match(frame)) {
         bytes += frame.bytes;
         oldest = oldest === null ? frame.sentAt : Math.min(oldest, frame.sentAt);
       } else {
@@ -483,7 +553,8 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
   }
 
   function acknowledge(ws, message) {
-    const state = stateFor(ws);
+    const state = existingSlot(ws, slotName(message.slot));
+    if (!state) return false;
     if (Number(message.streamId) !== state.streamId
       || String(message.id || '') !== state.sessionId
       || String(message.generation || '') !== state.generation) {
@@ -500,7 +571,7 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
         return false;
       }
       pending.ackedPart = part;
-      const released = freeSnapshotCredit(state, part);
+      const released = freeCredit(state, frame => frame.kind === 'snapshot' && frame.part <= part);
       noteConsumption(state, released.bytes, released.oldest);
       if (part === pending.parts.length - 1) {
         state.ackedSeq = pending.atSeq;
@@ -523,7 +594,7 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     if (!state.inFlight.some(frame => frame.kind === 'range' && frame.endSeq === seq)) {
       return false;
     }
-    const released = freeRangeCredit(state, seq);
+    const released = freeCredit(state, frame => frame.kind === 'range' && frame.endSeq <= seq);
     state.ackedSeq = seq;
     noteConsumption(state, released.bytes, released.oldest);
     return pumpRange(ws, state, session, session.outputSeq, false);
@@ -533,55 +604,30 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     const session = getSession(id);
     if (!session) return;
     for (const ws of clients) {
-      const state = stateFor(ws);
-      if (state.sessionId !== id || state.phase !== 'streaming') continue;
-      if (state.generation !== session.outputGeneration || !Number.isSafeInteger(state.sentSeq)) {
-        requestResubscribe(ws, state, id, 'generation-changed');
-        continue;
+      for (const state of slotsOf(ws)) {
+        if (state.sessionId !== id || state.phase !== 'streaming') continue;
+        if (state.generation !== session.outputGeneration || !Number.isSafeInteger(state.sentSeq)) {
+          requestResubscribe(ws, state, id, 'generation-changed');
+          continue;
+        }
+        pumpRange(ws, state, session, session.outputSeq, false);
       }
-      pumpRange(ws, state, session, session.outputSeq, false);
     }
-  }
-
-  function flush(session, id) {
-    const batch = session._networkBatch;
-    if (!batch) return;
-    session._networkBatch = null;
-    deliverOutput(id);
-  }
-
-  function queueSegment(session, id, segment, startSeq, endSeq) {
-    let batch = session._networkBatch;
-    if (!batch || batch.endSeq !== startSeq || batch.bytes + segment.bytes > BATCH_MAX_BYTES) {
-      if (batch) flush(session, id);
-      batch = session._networkBatch = {
-        bytes: 0, startSeq, endSeq: startSeq,
-      };
-    }
-    batch.bytes += segment.bytes;
-    batch.endSeq = endSeq;
-    if (batch.bytes >= BATCH_MAX_BYTES) flush(session, id);
   }
 
   function queueOutput(id, data, startSeq, endSeq) {
     const session = getSession(id);
     if (!session) return;
-    let segmentStart = startSeq;
-    for (const segment of splitUtf8Chunks(data, BATCH_MAX_BYTES)) {
-      const segmentEnd = segmentStart + segment.data.length;
-      queueSegment(session, id, segment, segmentStart, segmentEnd);
-      segmentStart = segmentEnd;
+    if (startSeq + String(data || '').length !== endSeq) {
+      throw new RangeError('output sequence does not match data');
     }
-    if (segmentStart !== endSeq) throw new RangeError('output sequence does not match data');
-    flush(session, id);
+    deliverOutput(id);
   }
 
   function clearSession(id) {
-    const session = getSession(id);
-    if (session?._networkBatch) flush(session, id);
     resizeOwners.delete(id);
     for (const ws of clients) {
-      if (stateFor(ws).sessionId === id) unsubscribe(ws, id);
+      for (const state of slotsOf(ws)) if (state.sessionId === id) unsubscribe(ws, id, state.slot);
     }
   }
 
@@ -593,9 +639,10 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
   }
 
   function unregister(ws) {
-    unsubscribe(ws);
+    for (const state of slotsOf(ws)) unsubscribe(ws, undefined, state.slot);
     clients.delete(ws);
     delete ws._clideckStream;
+    delete ws._clideckSlots;
   }
 
   function start() {
@@ -603,17 +650,18 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
       recoveryTimer = setInterval(() => {
         const now = Date.now();
         for (const ws of clients) {
-          const state = stateFor(ws);
-          if (state.phase === 'network-backpressured'
-            && ready(ws)
-            && Number(ws.bufferedAmount || 0) <= BACKLOG_RECOVERY) {
-            requestResubscribe(ws, state, state.sessionId, 'backpressure');
-            continue;
-          }
-          if ((state.phase === 'streaming' || state.phase === 'snapshotting')
-            && state.inFlightBytes > 0
-            && now - state.lastAckAt >= ACK_STALL_MS) {
-            requestResubscribe(ws, state, state.sessionId, 'ack-stall');
+          for (const state of slotsOf(ws)) {
+            if (state.phase === 'network-backpressured'
+              && ready(ws)
+              && Number(ws.bufferedAmount || 0) <= BACKLOG_RECOVERY) {
+              requestResubscribe(ws, state, state.sessionId, 'backpressure');
+              continue;
+            }
+            if ((state.phase === 'streaming' || state.phase === 'snapshotting')
+              && state.inFlight.length > 0
+              && now - Math.max(state.lastAckAt, state.inFlight[0].sentAt) >= ACK_STALL_MS) {
+              requestResubscribe(ws, state, state.sessionId, 'ack-stall');
+            }
           }
         }
       }, 100);
@@ -657,8 +705,9 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     unsubscribe,
     unregister,
     _stateFor: stateFor,
+    _slotState: existingSlot,
+    _slotsOf: slotsOf,
     _resizeOwner: id => resizeOwners.get(id),
-    _flush: id => { const session = getSession(id); if (session) flush(session, id); },
   };
 }
 
@@ -679,6 +728,8 @@ module.exports = {
   HEARTBEAT_MS,
   MAX_DELTA_BYTES,
   RECOVERY_BUDGET_MS,
+  SIDE_CREDIT_BYTES,
+  SLOTS,
   createSessionStream,
   shouldCompressFrame,
 };

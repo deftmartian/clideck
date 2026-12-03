@@ -10,6 +10,7 @@ const { createCodexTurnReader } = require('./codex-turns');
 
 const CODEX_BASELINE_TOKENS = 12_000;
 const CODEX_TAIL_BYTES = 256 * 1024;
+const CODEX_INITIAL_MODEL_BYTES = 4 * 1024 * 1024;
 const CODEX_WATCH_DEBOUNCE_MS = 250;
 
 function finiteNumber(value) {
@@ -86,47 +87,73 @@ function parseCodexLine(line) {
   }
 }
 
-function readLatestCodexUsage(path) {
+function parseCodexModelLine(line) {
+  if (!line.includes('"model"')) return null;
+  try {
+    const record = JSON.parse(line);
+    if (['turn_context', 'session_meta'].includes(record?.type) && typeof record.payload?.model === 'string') {
+      return record.payload.model;
+    }
+  } catch {}
+  return null;
+}
+
+function readCodexTail(path, { wantUsage = true, wantModel = false, modelLimit = CODEX_TAIL_BYTES } = {}) {
   let descriptor;
   try {
     descriptor = openSync(path, 'r');
     const size = fstatSync(descriptor).size;
-    if (!size) return null;
-    const length = Math.min(size, CODEX_TAIL_BYTES);
+    if (!size) return { size: 0, usage: null, model: null };
+    const readLimit = wantModel ? Math.max(wantUsage ? CODEX_TAIL_BYTES : 0, modelLimit) : CODEX_TAIL_BYTES;
+    const length = Math.min(size, readLimit);
     const buffer = Buffer.allocUnsafe(length);
     const bytes = readSync(descriptor, buffer, 0, length, size - length);
-    const lines = buffer.subarray(0, bytes).toString('utf8').split('\n');
-    for (let index = lines.length - 1; index >= 0; index -= 1) {
-      const usage = parseCodexLine(lines[index]);
-      if (usage) return usage;
+    let usage = null;
+    let model = null;
+    if (wantUsage && bytes > CODEX_TAIL_BYTES) {
+      const usageLines = buffer.subarray(bytes - CODEX_TAIL_BYTES, bytes).toString('utf8').split('\n');
+      for (let index = usageLines.length - 1; index >= 0; index -= 1) {
+        usage = parseCodexLine(usageLines[index]);
+        if (usage) break;
+      }
+      if (wantModel) {
+        const modelLines = buffer.subarray(0, bytes).toString('utf8').split('\n');
+        for (let index = modelLines.length - 1; index >= 0; index -= 1) {
+          model = parseCodexModelLine(modelLines[index]);
+          if (model) break;
+        }
+      }
+    } else {
+      const lines = buffer.subarray(0, bytes).toString('utf8').split('\n');
+      for (let index = lines.length - 1; index >= 0; index -= 1) {
+        if (wantUsage && !usage) usage = parseCodexLine(lines[index]);
+        if (wantModel && !model) model = parseCodexModelLine(lines[index]);
+        if ((!wantUsage || usage) && (!wantModel || model)) break;
+      }
     }
-  } catch {}
-  finally {
+    return { size, usage, model };
+  } catch {
+    return { size: -1, usage: null, model: null };
+  } finally {
     if (descriptor !== undefined) closeSync(descriptor);
   }
-  return null;
+}
+
+function readLatestCodexUsage(path) {
+  return readCodexTail(path, { wantUsage: true, wantModel: false }).usage;
 }
 
 // Resume can omit the startup model banner. Recover actual transcript metadata,
 // without guessing the current CLI default or reading an unbounded conversation.
-function readLatestCodexModel(path,limit=4*1024*1024) {
-  let fd;
-  try {
-    fd=openSync(path,'r');const size=fstatSync(fd).size;
-    const length=Math.min(size,limit),buffer=Buffer.allocUnsafe(length);
-    const count=readSync(fd,buffer,0,length,size-length);
-    const lines=buffer.subarray(0,count).toString('utf8').split('\n');
-    for(let index=lines.length-1;index>=0;index--){
-      if(!lines[index].includes('"model"'))continue;
-      try {const record=JSON.parse(lines[index]);if(['turn_context','session_meta'].includes(record.type)&&typeof record.payload?.model==='string')return record.payload.model;}catch{}
-    }
-  } catch {} finally {if(fd!==undefined)closeSync(fd);}
-  return null;
+function readLatestCodexModel(path, limit = CODEX_INITIAL_MODEL_BYTES) {
+  return readCodexTail(path, { wantUsage: false, wantModel: true, modelLimit: limit }).model;
 }
 
 function watchCodexContext(path, onUsage, options = {}) {
   if (!path || typeof onUsage !== 'function') return () => {};
+  const customReaders = Boolean(options.readUsage || options.readModel);
   const readUsage = options.readUsage || readLatestCodexUsage;
+  const readModel = options.readModel || readLatestCodexModel;
   const watchFile = options.watch || watch;
   const debounceMs = Number(options.debounceMs ?? CODEX_WATCH_DEBOUNCE_MS);
   const readTurns = typeof options.onTurn === 'function'
@@ -134,21 +161,52 @@ function watchCodexContext(path, onUsage, options = {}) {
   let timer = null;
   let watcher = null;
   let signature = '';
-  let stopped = false, modelFound = false, modelSize = -1;
-  const sample = () => {
-    if (stopped) return;
-    if (readTurns()) schedule(0); // Drain bursts in bounded chunks, yielding between reads.
-    if(options.onModel){
-      // Upstream polls once a second; only rescan for the model when the transcript has grown.
-      let size=-1;try{size=statSync(path).size;}catch{}
-      if(size!==modelSize){modelSize=size;const model=(options.readModel || readLatestCodexModel)(path,modelFound?CODEX_TAIL_BYTES:4*1024*1024);if(model){modelFound=true;options.onModel(model);}}
-    }
-    const usage = readUsage(path);
+  let modelSignature = '';
+  let stopped = false;
+  let initialModelScanned = false;
+  let lastSize = -1;
+  let lastMtimeMs = -1;
+  const emitUsage = (usage) => {
     if (!usage) return;
     const next = `${usage.usedTokens}:${usage.windowTokens}:${usage.percent}`;
     if (next === signature) return;
     signature = next;
     onUsage(usage);
+  };
+  const emitModel = (model) => {
+    if (!model || !options.onModel || model === modelSignature) return;
+    modelSignature = model;
+    options.onModel(model);
+  };
+  const sample = () => {
+    if (stopped) return;
+    if (readTurns()) schedule(0); // Drain bursts in bounded chunks, yielding between reads.
+    if (customReaders) {
+      if (options.onModel) {
+        let size = -1;
+        try { size = statSync(path).size; } catch {}
+        if (size !== lastSize || !initialModelScanned) {
+          lastSize = size;
+          const limit = initialModelScanned ? CODEX_TAIL_BYTES : CODEX_INITIAL_MODEL_BYTES;
+          initialModelScanned = true;
+          emitModel(readModel(path, limit));
+        }
+      }
+      emitUsage(readUsage(path));
+      return;
+    }
+    let stat = null;
+    try { stat = statSync(path); } catch {}
+    if (!stat) return;
+    if (stat.size === lastSize && stat.mtimeMs === lastMtimeMs) return;
+    lastSize = stat.size;
+    lastMtimeMs = stat.mtimeMs;
+    const wantModel = Boolean(options.onModel);
+    const modelLimit = initialModelScanned ? CODEX_TAIL_BYTES : CODEX_INITIAL_MODEL_BYTES;
+    if (wantModel) initialModelScanned = true;
+    const { usage, model } = readCodexTail(path, { wantUsage: true, wantModel, modelLimit });
+    emitModel(model);
+    emitUsage(usage);
   };
   const schedule = (delay = debounceMs) => {
     if (stopped || timer) return; // Continuous output must not postpone the sample forever.

@@ -3,6 +3,7 @@ const {
   copyFileSync,
   chmodSync,
   existsSync,
+  lstatSync,
   readFileSync,
   renameSync,
   statSync,
@@ -193,7 +194,7 @@ class ConfigStore {
     const freshInstall = options.freshInstall ?? !existsSync(this.dataDir);
     ensurePrivateDataDir(this.dataDir);
     this.document = this.load();
-    if (freshInstall && !existsSync(this.path)) {
+    if (freshInstall && !this.recovery && !existsSync(this.path)) {
       this.update({ onboarding: { completed: false, seenTips: [] } });
     }
   }
@@ -209,12 +210,19 @@ class ConfigStore {
 
   load() {
     this.recovery = null;
-    if (!existsSync(this.path)) return clone(DEFAULT_CONFIG);
     let stat;
     try {
-      stat = statSync(this.path);
-    } catch {
+      stat = lstatSync(this.path);
+    } catch (error) {
+      if (error.code === 'ENOENT') return clone(DEFAULT_CONFIG);
       return this.holdRecovery('unreadable', 0);
+    }
+    if (stat.isSymbolicLink()) {
+      try {
+        stat = statSync(this.path);
+      } catch {
+        return this.holdRecovery('not_a_file', 0);
+      }
     }
     if (!stat.isFile()) return this.holdRecovery('not_a_file', stat.size);
     if (stat.size > MAX_CONFIG_BYTES) return this.holdRecovery('too_large', stat.size);
@@ -270,21 +278,38 @@ class ConfigStore {
   // Keep the original in place until the replacement succeeds, including on disk errors.
   recover() {
     if (!this.recovery) return { recovered: false, preserved: null, config: this.get() };
-    const stat = statSync(this.path);
-    if (!stat.isFile()) {
-      const error = new Error('config.json is not a regular file, so it was not moved.');
-      error.code = 'config_recovery_required';
-      throw error;
+    let stat = null;
+    try {
+      stat = statSync(this.path);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      let linkStat = null;
+      try { linkStat = lstatSync(this.path); } catch (linkError) {
+        if (linkError.code !== 'ENOENT') throw linkError;
+      }
+      if (linkStat) {
+        const notFile = new Error('config.json is not a regular file, so it was not moved.');
+        notFile.code = 'config_recovery_required';
+        throw notFile;
+      }
     }
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    let preserved = join(this.dataDir, `config.json.rejected-${stamp}`);
-    let suffix = 0;
-    while (existsSync(preserved)) {
-      suffix += 1;
-      preserved = join(this.dataDir, `config.json.rejected-${stamp}-${suffix}`);
+    let preserved = null;
+    if (stat) {
+      if (!stat.isFile()) {
+        const error = new Error('config.json is not a regular file, so it was not moved.');
+        error.code = 'config_recovery_required';
+        throw error;
+      }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      preserved = join(this.dataDir, `config.json.rejected-${stamp}`);
+      let suffix = 0;
+      while (existsSync(preserved)) {
+        suffix += 1;
+        preserved = join(this.dataDir, `config.json.rejected-${stamp}-${suffix}`);
+      }
+      copyFileSync(this.path, preserved, constants.COPYFILE_EXCL);
+      chmodSync(preserved, 0o600);
     }
-    copyFileSync(this.path, preserved, constants.COPYFILE_EXCL);
-    chmodSync(preserved, 0o600);
     const recovery = this.recovery;
     this.recovery = null;
     try {
@@ -304,7 +329,7 @@ class ConfigStore {
       throw error;
     }
     const temporary = `${this.path}.${process.pid}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(document, null, 2)}\n`);
+    writeFileSync(temporary, `${JSON.stringify(document, null, 2)}\n`, { mode: 0o600 });
     renameSync(temporary, this.path);
     this.document = clone(document);
     return this.get();

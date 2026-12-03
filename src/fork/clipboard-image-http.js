@@ -1,10 +1,8 @@
 'use strict';
 
-const CLIENT_PROTOCOL_VERSION = 'fork-v6';
-const {
-  bracketedPaste,
-  createClipboardImageStore,
-} = require('./clipboard-images');
+const { PROTOCOL } = require('./transport');
+const { createClipboardImageStore } = require('./clipboard-images');
+const { isLoopbackAddress } = require('../security');
 
 const ROUTE = /^\/api\/session\/([^/?#]+)\/clipboard-image(?:\?.*)?$/;
 
@@ -30,7 +28,11 @@ function createClipboardImageUploadHandler(options) {
     if (req.method !== 'POST' || !match) return false;
     let id;
     try { id = decodeURIComponent(match[1]); } catch { id = ''; }
-    if (!originPolicy.allows(req.headers.origin, req.headers.host)) {
+    const origin = req.headers.origin;
+    if (!origin
+      || !isLoopbackAddress(req.socket?.remoteAddress)
+      || req.headers['sec-fetch-site'] === 'cross-site'
+      || !originPolicy.allows(origin, req.headers.host, req)) {
       sendJson(res, 403, { error: 'A same-origin browser request is required.' });
       req.resume?.();
       return true;
@@ -40,8 +42,8 @@ function createClipboardImageUploadHandler(options) {
       req.resume?.();
       return true;
     }
-    if (String(req.headers['x-clideck-protocol'] || '') !== String(CLIENT_PROTOCOL_VERSION)) {
-      sendJson(res, 409, { error: `CliDeck protocol ${CLIENT_PROTOCOL_VERSION} is required.` });
+    if (String(req.headers['x-clideck-protocol'] || '') !== String(PROTOCOL)) {
+      sendJson(res, 409, { error: `CliDeck protocol ${PROTOCOL} is required.` });
       req.resume?.();
       return true;
     }

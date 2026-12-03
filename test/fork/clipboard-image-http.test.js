@@ -14,8 +14,10 @@ test('image HTTP upload validates origin, protocol and magic without inserting i
     const session=server.createSession({provider:'shell',cwd:dataDir});
     const pasted=[];session.writeInput=data=>pasted.push(data);
     const url=`${httpUrl}/api/session/${session.id}/clipboard-image`;
-    const send=(body,headers={})=>fetch(url,{method:'POST',headers:{'Content-Type':'image/png','X-Clideck-Protocol':'fork-v6',...headers},body});
+    const send=(body,headers={})=>fetch(url,{method:'POST',headers:{'Content-Type':'image/png','X-Clideck-Protocol':'fork-v6',Origin:httpUrl,...headers},body});
+    assert.equal((await fetch(url,{method:'POST',headers:{'Content-Type':'image/png','X-Clideck-Protocol':'fork-v6'},body:PNG})).status,403,'missing Origin is rejected');
     assert.equal((await send(PNG,{Origin:'https://hostile.example'})).status,403);
+    assert.equal((await send(PNG,{'Sec-Fetch-Site':'cross-site'})).status,403);
     assert.equal((await send(PNG,{'X-Clideck-Protocol':'old'})).status,409);
     assert.equal((await send(Buffer.from('not an image'))).status,415);
     assert.deepEqual(pasted,[]);
@@ -23,5 +25,11 @@ test('image HTTP upload validates origin, protocol and magic without inserting i
     const result=await response.json();assert.equal(statSync(result.path).mode&0o777,0o600);
     assert.deepEqual(pasted,[]);
     assert.equal(readdirSync(join(dataDir,'uploads','images')).length,1);
+    // Non-loopback socket is rejected directly by clipboard-image-http.
+    let status=0;
+    const fakeReq={method:'POST',url:`/api/session/${session.id}/clipboard-image`,headers:{origin:httpUrl,host:new URL(httpUrl).host,'x-clideck-protocol':'fork-v6','content-type':'image/png'},socket:{remoteAddress:'192.168.1.50'},resume(){}};
+    const fakeRes={writeHead(code){status=code;},end(){}};
+    await server.clipboardImages.handle(fakeReq,fakeRes);
+    assert.equal(status,403);
   } finally {await server.close();rmSync(dataDir,{recursive:true,force:true});}
 });

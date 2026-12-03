@@ -251,7 +251,13 @@ class SessionPersistence {
   scheduleRegistry() {
     if (this.closed) return;
     clearTimeout(this.registryTimer);
-    this.registryTimer = setTimeout(() => this.saveRegistry(), this.debounceMs);
+    this.registryTimer = setTimeout(() => {
+      try {
+        this.saveRegistry();
+      } catch (error) {
+        console.warn(`CliDeck persistence: deferred registry save failed (${error.code || error.message || 'write error'}).`);
+      }
+    }, this.debounceMs);
     this.registryTimer.unref?.();
   }
 
@@ -415,7 +421,13 @@ class SessionPersistence {
     const discarded = this.readHistory(key).append(data);
     this.touch(key, discarded ? { historyTruncated: true } : {});
     clearTimeout(this.historyTimers.get(key));
-    const timer = setTimeout(() => this.flushHistory(key), this.debounceMs);
+    const timer = setTimeout(() => {
+      try {
+        this.flushHistory(key);
+      } catch (error) {
+        console.warn(`CliDeck persistence: deferred history flush failed for ${key} (${error.code || error.message || 'write error'}).`);
+      }
+    }, this.debounceMs);
     timer.unref?.();
     this.historyTimers.set(key, timer);
     return Boolean(discarded && !already);

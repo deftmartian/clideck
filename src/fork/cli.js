@@ -2,10 +2,10 @@
 // Fork CLI commands (spawn, worker, config). src/cli.js dispatches here and passes its own helpers,
 // so upstream's cli.js carries one fork line instead of these commands.
 
-function create({ callerSessionId, DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseOptions,
+function create({ DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseOptions,
   readStdin, requestJson, requireCaller, usage }) {
   async function runSpawn(args, env, io) {
-    const request = { callerSessionId: requireCaller(env) };
+    const request = {};
     let url = defaultUrl(env);
     for (let i = 0; i < args.length; i++) {
       const arg = args[i];
@@ -25,6 +25,7 @@ function create({ callerSessionId, DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, pars
         request[key] = args[++i];
       }
     }
+    request.callerSessionId = requireCaller(env);
     if (!request.prompt) request.prompt = await readStdin(io.stdin);
     const body = await requestJson(url, '/api/session/spawn', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -52,11 +53,20 @@ function create({ callerSessionId, DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, pars
   }
 
   async function runConfig(args, env, io) {
+    const configUsage = 'Usage: clideck config <status|recover> [--json] [--url <url>]';
+    if (args.includes('--help') || args.includes('-h')) {
+      io.stdout.write(`${configUsage}\n`);
+      return;
+    }
     const [action, ...rest] = args;
     if (!['status', 'recover'].includes(action)) {
-      throw new Error('Usage: clideck config <status|recover> [--json] [--url <url>]');
+      throw new Error(configUsage);
     }
     const options = parseOptions(rest, env);
+    if (options.help) {
+      io.stdout.write(`${configUsage}\n`);
+      return;
+    }
     if (options.positional.length) throw new Error('Unexpected config arguments');
     const body = await requestJson(options.url, action === 'status' ? '/api/config/status' : '/api/config/recover', action === 'recover' ? {
       method: 'POST',
@@ -71,13 +81,24 @@ function create({ callerSessionId, DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, pars
       return;
     }
     io.stdout.write(body.recovered
-      ? `Archived the original config and wrote a new default config.\nPreserved: ${body.preserved}\n`
+      ? (body.preserved
+        ? `Archived the original config and wrote a new default config.\nPreserved: ${body.preserved}\n`
+        : 'Wrote a new default config.\n')
       : 'config.json did not need recovery.\n');
   }
 
   async function runWorker(args, env, io) {
+    const workerUsage = 'Usage: clideck worker list [--json] [--url <url>] | clideck worker <status|wait|cancel> <session-id> [--timeout 10m] [--url <url>]';
+    if (args.includes('--help') || args.includes('-h')) {
+      io.stdout.write(`${workerUsage}\n`);
+      return;
+    }
     if (args[0] === 'list') {
       const options = parseOptions(args.slice(1), env);
+      if (options.help) {
+        io.stdout.write(`${workerUsage}\n`);
+        return;
+      }
       if (options.positional.length) throw new Error('Unexpected worker arguments');
       const body = await requestJson(options.url, '/api/session/worker', {
         method: 'POST',
@@ -89,9 +110,13 @@ function create({ callerSessionId, DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, pars
     }
     const [action, sessionId, ...rest] = args;
     if (!['status', 'wait', 'cancel'].includes(action) || !sessionId) {
-      throw new Error('Usage: clideck worker list [--json] [--url <url>] | clideck worker <status|wait|cancel> <session-id> [--timeout 10m] [--url <url>]');
+      throw new Error(workerUsage);
     }
     const options = parseOptions(rest, env, { allowTimeout: true });
+    if (options.help) {
+      io.stdout.write(`${workerUsage}\n`);
+      return;
+    }
     if (options.positional.length) throw new Error('Unexpected worker arguments');
     const body = await requestJson(options.url, '/api/session/worker', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },

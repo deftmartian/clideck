@@ -24,7 +24,9 @@ globalThis.Notification = FakeNotification;
 
 const { store } = await import("../public/js/store.js");
 const { connectWs } = await import("../public/js/ws.js");
-const { initNotify, previewSound } = await import("../public/js/notify.js");
+const { initNotify, previewSound, canAlertSession } = await import("../public/js/notify.js");
+const { openSessionMenu } = await import("../public/js/ui/session-menu.js");
+const { closeMenu } = await import("../public/js/ui/menu.js");
 const { initNotificationToggle } = await import("../public/js/ui/notification-toggle.js");
 const { openSettings } = await import("../public/js/ui/settings.js");
 const checks = [];
@@ -48,8 +50,8 @@ store.applyEvent({ type: "config", config: { notify: { ...configured, enabled: t
 ok("a config echo from another client repaints the footer ON", button.getAttribute("aria-pressed") === "true" && !button.classList.contains("notify-off"));
 store.applyEvent({ type: "config", config: { notify: { ...configured, enabled: false } } });
 ok("a config echo repaints the footer OFF without opening another surface", button.getAttribute("aria-pressed") === "false" && button.classList.contains("notify-off") && !document.querySelector(".set-overlay"));
-store.applyEvent({ type: "session.created", sessionId: "A", provider: "shell", name: "A", cwd: "/tmp", live: true });
-store.applyEvent({ type: "session.created", sessionId: "B", provider: "shell", name: "B", cwd: "/tmp", live: true });
+store.applyEvent({ type: "session.created", sessionId: "A", provider: "claude-code", name: "A", cwd: "/tmp", live: true });
+store.applyEvent({ type: "session.created", sessionId: "B", provider: "claude-code", name: "B", cwd: "/tmp", live: true });
 store.applyEvent({ type: "session.dispatch", fromId: "A", toId: "B" });
 store.applyEvent({ type: "status", sessionId: "B", state: "working" });
 store.applyEvent({ type: "status", sessionId: "B", state: "idle" });
@@ -74,6 +76,47 @@ store.applyEvent({ type: "session.dispatch", fromId: "A", toId: "B" });
 store.applyEvent({ type: "status", sessionId: "B", state: "working" });
 store.applyEvent({ type: "status", sessionId: "B", state: "idle" });
 ok("master ON restores the saved dispatch, idle sound and browser behavior", audioPlays === 3 && delivered === 1);
+
+// ── shell and non-agent custom-command sessions never alert, while agents still do ──
+store.applyEvent({ type: "config", config: {
+  notify: { ...configured, enabled: true },
+  commands: [
+    { id: "cmd-tool", label: "Tool", isAgent: false },
+    { id: "cmd-agent", label: "Custom Agent", isAgent: true },
+  ],
+} });
+store.applyEvent({ type: "session.created", sessionId: "SH", provider: "shell", name: "Shell", cwd: "/tmp", live: true });
+store.applyEvent({ type: "session.created", sessionId: "CC_PLAIN", provider: "custom-command", commandId: "cmd-tool", name: "Plain Cmd", cwd: "/tmp", live: true });
+store.applyEvent({ type: "session.created", sessionId: "CC_AGENT", provider: "custom-command", commandId: "cmd-agent", name: "Agent Cmd", cwd: "/tmp", live: true });
+store.applyEvent({ type: "session.created", sessionId: "AG", provider: "antigravity", name: "Antigravity", cwd: "/tmp", live: true });
+
+audioPlays = 0; delivered = 0;
+store.applyEvent({ type: "session.dispatch", fromId: "A", toId: "SH" });
+store.applyEvent({ type: "status", sessionId: "SH", state: "working" });
+store.applyEvent({ type: "status", sessionId: "SH", state: "idle" });
+ok("shell sessions produce 0 audio plays and 0 browser notifications on dispatch and working->idle", audioPlays === 0 && delivered === 0);
+
+store.applyEvent({ type: "session.dispatch", fromId: "A", toId: "CC_PLAIN" });
+store.applyEvent({ type: "status", sessionId: "CC_PLAIN", state: "working" });
+store.applyEvent({ type: "status", sessionId: "CC_PLAIN", state: "idle" });
+ok("non-agent custom-command sessions produce 0 audio plays and 0 browser notifications", audioPlays === 0 && delivered === 0);
+ok("canAlertSession rejects side shells", canAlertSession({ provider: "claude-code", sideOf: "A" }) === false);
+
+for (const [id, label] of [["B", "claude-code"], ["AG", "antigravity"], ["CC_AGENT", "custom-command (isAgent: true)"]]) {
+  const beforeAudio = audioPlays, beforeNotif = delivered;
+  store.applyEvent({ type: "status", sessionId: id, state: "working" });
+  store.applyEvent({ type: "status", sessionId: id, state: "idle" });
+  ok(`${label} sessions still alert on working->idle`, audioPlays === beforeAudio + 1 && delivered === beforeNotif + 1);
+}
+
+const menuLabels = (id) => {
+  openSessionMenu({ x: 10, y: 10 }, id, { live: true, muted: false });
+  const list = [...document.querySelectorAll(".menu .menu-item")].map((el) => el.textContent.trim());
+  closeMenu();
+  return list;
+};
+ok("session menu hides Mute for shell and non-agent custom-command sessions", !menuLabels("SH").includes("Mute") && !menuLabels("CC_PLAIN").includes("Mute"));
+ok("session menu keeps Mute for agent and agent custom-command sessions", menuLabels("B").includes("Mute") && menuLabels("AG").includes("Mute") && menuLabels("CC_AGENT").includes("Mute"));
 
 if (checks.some(([, pass]) => !pass)) process.exitCode = 1;
 else console.log(`\n${checks.length}/${checks.length} notification master-toggle checks passed`);

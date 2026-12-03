@@ -1,15 +1,39 @@
-let client;
-let cursor = null;
-let streamId = null;
-let pending = false;
-let probe;
-let epoch = 0;
-let snapshotPart = 0;
-let receivedSeq = 0;
-let historyRequest;
-let pendingWrites = 0;
+import { createTerminalChannel } from './terminal-channel.js';
+import { configureSlots, handleSlotFrame, noteInventory, resumeSlots, resetSlots, disconnectSlots, slotsSupported } from './terminal-slots.js';
 
-export function configureTerminalStream(config) { client = config; }
+const SLOT_FRAMES = new Set(['session.sync', 'session.subscribed', 'session.snapshot', 'output', 'session.resyncRequired']);
+let client;
+let historyRequest;
+let subscribeSeq = 0;
+let pendingSnapshot = false;
+
+const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+const mainChannel = createTerminalChannel({
+  slot: null,
+  getSessionId: () => client?.store.activeId || null,
+  isActive: () => !!(client && client.store.connected && !hidden()),
+  send: (frame) => client?.send(frame),
+  fit: () => (client?.fit ? client.fit() !== false : true),
+  size: () => ({ cols: client?.term.cols, rows: client?.term.rows }),
+  claimResize: (measured) => measured || !slotsSupported(),
+  resetOutput: () => {
+    resetTerminalOutput();
+    const session = client?.store.active();
+    if (session) session.outputBuf = '';
+  },
+  write: (event, isReplay, parsed) => {
+    if (typeof client?.write === 'function') {
+      client.write(event.id, event.data, isReplay, parsed);
+    } else {
+      client.store.applyEvent({ type: 'output', sessionId: event.id, data: event.data, replay: isReplay, parsed });
+    }
+  },
+  requestResubscribe: (opts) => subscribeTerminal(opts),
+  onProbeExhausted: () => client?.reconnect?.(),
+});
+
+export function configureTerminalStream(config) { client = config; configureSlots(config); }
 
 export function resetTerminalOutput() {
   // RIS must follow queued writes; synchronous reset lets older bytes paint over a new snapshot.
@@ -18,11 +42,18 @@ export function resetTerminalOutput() {
 
 export function subscribeTerminal(options = {}) {
   if (!client) return;
-  client.term.write('', () => beginSubscription(options));
+  if (options.snapshot) pendingSnapshot = true;
+  const seq = ++subscribeSeq;
+  client.term.write('', () => {
+    if (seq !== subscribeSeq) return;
+    const snapshot = pendingSnapshot;
+    pendingSnapshot = false;
+    beginSubscription({ snapshot });
+  });
 }
 
 function beginSubscription({ snapshot = false } = {}) {
-  if (!client || !client.store.connected || document.visibilityState === 'hidden') return;
+  if (!client || !client.store.connected || hidden()) return;
   const session = client.store.active();
   if (!session) return;
   if (session.live === false) {
@@ -31,31 +62,26 @@ function beginSubscription({ snapshot = false } = {}) {
     client.send({ type: 'session.history.get', sessionId: session.id, requestId: historyRequest });
     return;
   }
-  const validCursor = !snapshot && cursor?.id === session.id && cursor.complete ? cursor : null;
-  pending = true;
-  epoch++;
-  client.send({ type: 'session.subscribe', id: session.id, claimResize: true, strategy: snapshot ? 'snapshot' : 'auto',
-    cols: Math.min(500, Math.max(20, client.term.cols)),
-    rows: Math.min(300, Math.max(5, client.term.rows)),
-    ...(validCursor && { cursor: { generation: validCursor.generation, seq: validCursor.seq } }),
-  });
-  clearTimeout(probe);
-  probe = setTimeout(() => { if (pending) client.reconnect?.(); }, 2000);
+  mainChannel.subscribe({ snapshot });
 }
 
 export function suspendTerminal() {
-  clearTimeout(probe);
-  pending = false;
-  const id = client?.store.activeId || cursor?.id;
-  if (id) client.send({ type: 'session.unsubscribe', id });
+  subscribeSeq++;
+  pendingSnapshot = false;
+  mainChannel.suspend({ sendUnsubscribe: !!client });
 }
 
 export function resetTerminalStream() {
-  clearTimeout(probe); cursor = null; streamId = null; pending = false; epoch++;
+  subscribeSeq++;
+  pendingSnapshot = false;
+  mainChannel.reset();
+  resetSlots();
 }
 
 export function handleTerminalFrame(event) {
   if (!client) return false;
+  // Side slots route by slot before anything else (their sessions are never the selected one).
+  if (event.slot !== undefined && event.slot !== 'main' && SLOT_FRAMES.has(event.type)) return handleSlotFrame(event);
   if (event.type === 'session.history') {
     if (event.id === client.store.activeId && event.requestId === historyRequest && client.store.active()?.live === false) {
       resetTerminalOutput(); client.store.active().outputBuf = '';
@@ -63,59 +89,24 @@ export function handleTerminalFrame(event) {
     }
     return true;
   }
-  if (event.type === 'session.resyncRequired') {
-    if (event.id === client.store.activeId) subscribeTerminal({ snapshot: true });
-    return true;
-  }
-  if (!['session.sync', 'session.subscribed', 'session.snapshot', 'output'].includes(event.type)) return false;
+  if (!SLOT_FRAMES.has(event.type)) return false;
   // Unsequenced dormant history still follows upstream's read-only replay path.
   if (event.type === 'output' && event.streamId === undefined) return false;
-  if (event.id !== client.store.activeId || document.visibilityState === 'hidden') return true;
-  const session = client.store.active();
-  if (event.type === 'session.sync') {
-    pending = false; clearTimeout(probe); epoch++;
-    streamId = event.streamId;
-    if (event.mode === 'snapshot') {
-      resetTerminalOutput(); session.outputBuf = ''; snapshotPart = 0;
-      cursor = { id: event.id, generation: event.generation, seq: event.targetSeq, complete: false };
-    } else if (event.mode === 'current') cursor = { id: event.id, generation: event.generation, seq: event.targetSeq, complete: true };
-    else if (!cursor || cursor.id !== event.id || cursor.generation !== event.generation) {
-      subscribeTerminal({ snapshot: true });
-    }
-    receivedSeq = cursor?.seq || 0;
-    return true;
-  }
-  if (event.type === 'session.subscribed') return true;
-  if (pending || event.streamId !== streamId || event.generation !== cursor?.generation) return true;
-  const snapshot = event.type === 'session.snapshot';
-  if ((snapshot && event.part !== snapshotPart) || (!snapshot && event.startSeq !== receivedSeq)) {
-    subscribeTerminal({ snapshot: true }); return true;
-  }
-  if (snapshot) snapshotPart++;
-  // Track received sequence separately while xterm drains queued writes. ACKs
-  // advance only in the parser callback, never when the WebSocket delivers bytes.
-  const parsedSeq = snapshot ? event.atSeq : event.endSeq;
-  receivedSeq = parsedSeq;
-  const activeEpoch = epoch;
-  pendingWrites++;
-  client.store.applyEvent({ type: 'output', sessionId: event.id, data: event.data,
-    replay: snapshot || event.replay, parsed: () => {
-      pendingWrites = Math.max(0, pendingWrites - 1);
-      if (epoch !== activeEpoch || client.store.activeId !== event.id) return;
-      cursor.seq = parsedSeq;
-      if (!snapshot || event.part === event.parts - 1) cursor.complete = true;
-      client.send({ type: 'session.ack', id: event.id, streamId: event.streamId,
-        generation: event.generation, ...(snapshot ? { part: event.part } : { seq: event.endSeq }) });
-    } });
-  return true;
+  if (event.id !== client.store.activeId || hidden()) return true;
+  return mainChannel.handle(event);
 }
 
-export function resumeTerminal() {
+// `inventory` is the engine's sessions.inventory when the resume comes from (re)connecting; it carries the
+// engine's capabilities, which decide whether side slots may be used at all.
+export function resumeTerminal(inventory) {
+  if (inventory) noteInventory(inventory);   // first: whether the engine has slots decides how the subscribe claims
   subscribeTerminal();
+  if (inventory) resumeSlots();              // side slots follow page visibility themselves
 }
 
 export function disconnectTerminalStream() {
-  clearTimeout(probe); pending = false; epoch++; streamId = null;
-  // Bytes still in xterm's parser queue are not a usable reconnect cursor.
-  if (pendingWrites && cursor) cursor.complete = false;
+  subscribeSeq++;
+  pendingSnapshot = false;
+  mainChannel.disconnect();
+  disconnectSlots();
 }

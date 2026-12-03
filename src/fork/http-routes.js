@@ -2,8 +2,9 @@
 // Fork HTTP routes. server.js calls handle() once from handleHttp and passes its own sendJson/readJson,
 // so upstream's server.js carries one fork line instead of these routes.
 const { pipeline } = require('stream/promises');
+const { ENGINE_BUILD_VERSION } = require('../build-version');
 const { MAX_TEXT_BYTES, openDownload, pathValue } = require('../files');
-const { isAllowedWebSocketOrigin, isLoopbackAddress } = require('../security');
+const { PROTOCOL: FORK_PROTOCOL } = require('./transport');
 
 // ASCII fallback plus RFC 5987 name; header values must never carry control characters or quotes.
 function attachmentDisposition(name) {
@@ -53,14 +54,26 @@ async function handleFileDownload(server, req, res, sendJson) {
 }
 
 async function handle(server, req, res, pathname, { sendJson, readJson }) {
+  if (req.method === 'GET' && pathname === '/api/health') {
+    res.setHeader('Cache-Control', 'no-store');
+    sendJson(res, 200, { ok: true, version: ENGINE_BUILD_VERSION, protocol: FORK_PROTOCOL });
+    return true;
+  }
+  if (req.method === 'POST' && /\/clipboard-image$/.test(pathname)) {
+    if (await server.clipboardImages.handle(req, res)) return true;
+  }
+  if (req.method === 'POST' && /^\/hook\/grok\/(start|stop|idle|stop-failure|stop-cancelled|session-start|session-end|menu)$/.test(pathname)) {
+    await require('./grok-provider').handleLegacyHook(server, req, res, pathname.split('/').at(-1), readJson);
+    return true;
+  }
   if (req.method === 'GET' && pathname === '/api/config/status') {
-    if (!server.allowLocalApi(req)) { sendJson(res, 403, { ok: false, error: 'local_only' }); return true; }
+    if (!server.allowLocalApi(req) || !server.allowLocalHost(req)) { sendJson(res, 403, { ok: false, error: 'local_only' }); return true; }
     const recovery = server.configStore.recoveryStatus();
     sendJson(res, 200, { ok: true, recovery, writable: !recovery });
     return true;
   }
   if (req.method === 'POST' && pathname === '/api/config/recover') {
-    if (!server.allowLocalApi(req)) { sendJson(res, 403, { ok: false, error: 'local_only' }); return true; }
+    if (!server.allowLocalApi(req) || !server.allowLocalHost(req)) { sendJson(res, 403, { ok: false, error: 'local_only' }); return true; }
     try {
       await readJson(req, 1024);
       const result = server.configStore.recover();
@@ -90,7 +103,7 @@ async function handle(server, req, res, pathname, { sendJson, readJson }) {
     });
     res.end(JSON.stringify({
       format: 'clideck-session-backup', version: 1, createdAt,
-      sessions: server.persistence.list(),
+      sessions: server.persistence.list().filter((entry) => !entry.sideOf),   // side shells are scratch terminals
       projects: server.configStore.get().projects || [],
     }, null, 2));
     return true;
@@ -100,9 +113,7 @@ async function handle(server, req, res, pathname, { sendJson, readJson }) {
     return true;
   }
   if (req.method === 'POST' && pathname === '/api/files') {
-    if (!isLoopbackAddress(req.socket?.remoteAddress)
-      || !isAllowedWebSocketOrigin(req.headers.origin, req.headers.host, server.host)
-      || req.headers['sec-fetch-site'] === 'cross-site') {
+    if (!server.allowLocalApi(req) || !server.allowLocalHost(req)) {
       sendJson(res, 403, { ok: false, error: 'local_only' }); return true;
     }
     try {
@@ -118,12 +129,11 @@ async function handle(server, req, res, pathname, { sendJson, readJson }) {
     return true;
   }
   if (req.method === 'POST' && (pathname === '/api/session/spawn' || pathname === '/api/session/worker')) {
-    if (!isLoopbackAddress(req.socket?.remoteAddress)
-      || !isAllowedWebSocketOrigin(req.headers.origin, req.headers.host, server.host)) {
+    if (!server.allowLocalApi(req) || !server.allowLocalHost(req)) {
       sendJson(res, 403, { ok: false, error: 'local_only' }); return true;
     }
     let body;
-    try { body = await readJson(req, 260 * 1024); } catch {
+    try { body = await readJson(req, 1024 * 1024); } catch {
       sendJson(res, 400, { ok: false, error: 'invalid_request' }); return true;
     }
     const result = await (pathname === '/api/session/spawn' ? server.workers.spawn(body) : server.workers.control(body));

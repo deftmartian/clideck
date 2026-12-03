@@ -1,9 +1,3 @@
-export const IMAGE_UPLOAD_LIMITS = Object.freeze({
-  maxActive: 2,
-  maxWaiting: 8,
-  maxBytes: 25 * 1024 * 1024,
-});
-
 export function createImageUploadQueue(limits, start) {
   const waiting = [];
   let active = 0;

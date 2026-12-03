@@ -109,7 +109,7 @@ function hasInputPrompt(lines, promptLines = lines) {
 // `promptLines` is the screen with faint text blanked (Claude draws its input placeholder faint);
 // busy markers are read from the full screen, since hints such as "esc to interrupt" may be faint too.
 function hasSettledPrompt(lines, promptLines = lines) {
-  return hasInputPrompt(lines, promptLines.slice(-12))
+  return hasInputPrompt(lines, promptLines)
     && !lines.slice(-12).some((line) => /esc to interrupt|running stop hooks/i.test(line));
 }
 

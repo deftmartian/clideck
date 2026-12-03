@@ -6,6 +6,7 @@ import { registerPwa } from "./pwa.js";
 import { initClipboard } from "./fork-clipboard.js";
 import { initHistoryRetention } from "./ui/history-retention.js";
 import { initConfigRecovery } from "./ui/config-recovery.js";
+import { initSideShells } from "./fork-side-terminal.js";
 
 export function initFork() {
   initMobile();
@@ -13,5 +14,6 @@ export function initFork() {
   initClipboard();
   initHistoryRetention();
   initConfigRecovery();
+  initSideShells();
   registerPwa();
 }

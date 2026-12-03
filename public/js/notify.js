@@ -35,6 +35,15 @@ const docHidden = () => typeof document !== "undefined" && document.hidden === t
 const canNotify = () => typeof Notification !== "undefined";
 function syncPrefs() { prefs = { ...DEFAULTS, ...(store.notify || {}) }; }
 
+export function canAlertSession(s) {
+  if (!s || s.sideOf || s.provider === "shell") return false;
+  if (s.provider === "custom-command") {
+    const cmd = s.commandId && store.commands?.find((c) => c.id === s.commandId);
+    return !!(cmd && cmd.isAgent);
+  }
+  return true;
+}
+
 export function initNotify() {
   syncPrefs();
   store.on("config", () => { syncPrefs(); emitPrefs(); });
@@ -47,7 +56,7 @@ export function initNotify() {
 function onIdle(id, workMs) {
   if (!prefs.enabled) return;
   const s = store.sessions.get(id);
-  if (!s || s.muted) return;
+  if (!s || s.muted || !canAlertSession(s)) return;
   const backgrounded = docHidden() || store.activeId !== id;
   if (prefs.sound && backgrounded && workMs >= (prefs.minWorkSec || 0) * 1000) play(prefs.pick);
   // The desktop app counts as "away" as soon as its window loses focus; a browser tab only once it is hidden.
@@ -59,7 +68,7 @@ function onIdle(id, workMs) {
 function onDispatch(ev) {
   if (!prefs.enabled) return;
   const to = ev && store.sessions.get(ev.toId);
-  if (to && to.muted) return;
+  if (to && (to.muted || !canAlertSession(to))) return;
   if (prefs.dispatch) play(prefs.dispatchPick);
 }
 

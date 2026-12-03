@@ -21,7 +21,8 @@ async function cacheOfflinePage() {
     credentials: 'same-origin',
     redirect: 'error',
   }));
-  if (!response.ok || !String(response.headers.get('content-type') || '').includes('text/html')) {
+  if (!response.ok || !String(response.headers.get('content-type') || '').includes('text/html')
+    || !(await response.clone().text()).includes('data-clideck-offline="1"')) {
     throw new Error('CliDeck offline fallback was not available.');
   }
   const cache = await caches.open(OFFLINE_CACHE);

@@ -4,6 +4,8 @@ const net = require('net');
 const WebSocket = require('ws');
 const { setTimeout: delay } = require('timers/promises');
 const { ensureAssets } = require('./native-assets');
+let NETWORK_EXEMPT;
+try { ({ NETWORK_EXEMPT } = require('../../src/network-guard')); } catch {}
 
 const MAX_AUDIO_BYTES = 16_000 * 2 * 60 * 5;
 const MAX_TEXT = 16_000;
@@ -153,7 +155,7 @@ class SpeechRuntime {
       stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, NEMO_SPEECH_HTTP_API_KEY: this.token },
       // CliDeck offline mode: this binary serves the engine on 127.0.0.1, so it cannot run in an empty network namespace.
-      [Symbol.for('clideck.networkExempt')]: 'loopback speech server',
+      ...(NETWORK_EXEMPT && { [NETWORK_EXEMPT]: 'loopback speech server' }),
     });
     this.worker = child;
     let failure = null;

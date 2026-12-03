@@ -37,6 +37,8 @@ function onLeave(e) { if (!hasFiles(e)) return; depth = Math.max(0, depth - 1); 
 function onDrop(e) {
   if (!hasFiles(e)) return;
   e.preventDefault(); depth = 0;
+  // Fork: a side shell is not a drop target; its files must not land in the agent's draft.
+  if (e.target?.closest?.('.side-term')) { hide(); toast.info({ id: 'side-shell-drop', title: 'Not attached', body: 'Drop files on the agent terminal or the tab strip.' }); return; }
   const toTab = overTabDrop(e.clientX || 0, e.clientY || 0);   // read the target BEFORE hide() tears the rail down
   hide();
   const s = activeLive(); if (!s) return;

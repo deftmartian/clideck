@@ -5,6 +5,7 @@
 import { actionIcon } from "./action-icon.js";
 import { openMenu } from "./menu.js";
 import { store } from "../store.js";
+import { canAlertSession } from "../notify.js";
 import { closeSession, setMute, send, setSessionProject } from "../ws.js";
 import { copyText, askAddress } from "../util.js";
 import { openThemePicker } from "./theme-picker.js";
@@ -91,7 +92,7 @@ function baseItems(id, opts) {
         c.replace(items, true);                                           // keepFocus: no jump during the flash
         setTimeout(() => c.close(), 850);
       } },
-    { label: opts.muted ? "Unmute" : "Mute", onSelect: (c) => { c.close(); setMute(id, !opts.muted); } },
+    ...(canAlertSession(s) ? [{ label: opts.muted ? "Unmute" : "Mute", onSelect: (c) => { c.close(); setMute(id, !opts.muted); } }] : []),
     { label: "Theme…", onSelect: (c) => { c.close(); openThemePicker(id); } },
     { label: "Restart session", disabled: !live, onSelect: (c) => { c.close(); restartWithTheme(id); } },
     { separator: true },

@@ -1,7 +1,10 @@
-import { connectionStatus, diagnoseConnection } from './connection-status.js';
+import { connectionStatus, diagnoseConnection, FORK_PROTOCOL } from './connection-status.js';
 // WebSocket transport. Connects back to whatever host:port served the page
 // (4100, or a side port like 4123), so it works wherever the engine runs.
 import { handleTerminalFrame, resumeTerminal, suspendTerminal, resetTerminalStream, disconnectTerminalStream } from "./terminal-stream.js";
+// Fork: one hook sees each engine event before the store (side shells take theirs).
+let eventInterceptor = null;
+export function setEventInterceptor(fn) { eventInterceptor = typeof fn === "function" ? fn : null; }
 import { store } from "./store.js";
 import { resolvedTheme } from "./theme.js";
 import { toast } from "./ui/toast.js";
@@ -263,7 +266,7 @@ export function connectWs() {
   if (ws && ws.readyState <= WebSocket.OPEN) return;
   diagnostic?.abort();
   connectionStatus(navigator.onLine === false ? "offline" : "connecting", reconnectWs);
-  try { ws = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/?protocol=fork-v6`); }
+  try { ws = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/?protocol=${FORK_PROTOCOL}`); }
   catch { scheduleReconnect(); return; }
 
   const socket = ws;
@@ -279,18 +282,23 @@ export function connectWs() {
   ws.onmessage = (m) => {
     if (ws !== socket) return;
     let ev; try { ev = JSON.parse(m.data); } catch { return; }
+    if (eventInterceptor && eventInterceptor(ev)) return;   // fork: side shells never reach the store
     if (ev.type === 'input.rejected') { toast.warn({title:'Input not inserted',body:ev.error}); return; }
     if (ev.type === 'input.accepted') { attachmentReceipts.get(ev.requestId)?.(ev.ok,ev.error); return; }
     if (ev.type === 'sessions.inventory') {
       const present = new Set(ev.ids);
       for (const id of store.sessions.keys()) if (!present.has(id)) store.applyEvent({ type: 'session.closed', sessionId: id });
-      resumeTerminal(); return;
+      store.applyEvent(ev);
+      resumeTerminal(ev); return;   // fork: the inventory carries the engine's transport features
     }
     if (!handleTerminalFrame(ev)) store.applyEvent(ev);
   };
   ws.onclose = () => {
     if (ws !== socket) return;
     disconnectTerminalStream();
+    for (const finish of [...attachmentReceipts.values()]) {
+      finish(false, 'Connection closed. Delivery is uncertain. Check the terminal before sending again.');
+    }
     diagnostic?.abort(); diagnostic = new AbortController();
     const controller = diagnostic;
     diagnoseConnection(controller.signal).then(status => {

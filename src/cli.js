@@ -27,9 +27,9 @@ function usage(pluginCommands = []) {
     '  clideck monitor --help',
     '  clideck errors [list | acknowledge <id>] [--json] [--url <url>]',
     '  cat message.txt | clideck ask <target> [--timeout 10m]',
-    '  clideck show <path> [--kind <kind>] [--url <url>]',
+    '  clideck show <path> [--kind <kind>] [--split] [--url <url>]',
     '  clideck show --template > report.html',
-    '  cat output | clideck show --stdin --kind <kind> --name <name>',
+    '  cat output | clideck show --stdin --kind <kind> --name <name> [--split]',
     '  clideck prompt "<question>" [--options "a,b,c"] [--timeout 10m]',
     '  clideck annotate <image-file> [--timeout 10m]',
     '  clideck plugins [--all] [--json] [--url <url>]',
@@ -48,7 +48,7 @@ function usage(pluginCommands = []) {
     'Normal asks require an idle target and wait for its answer.',
     'If the target is working, --steer injects guidance immediately and returns without waiting.',
     'Example: clideck ask "@project/agent" "Use the new constraint" --steer',
-    'Show supports text, JSON, CSV, markdown, HTML, PDF, Mermaid, diff, image, and video files.',
+    'Show supports text, JSON, CSV, markdown, HTML, PDF, Mermaid, diff, image, and video files. --split asks to show it beside the terminal.',
   ];
   if (pluginCommands.length) {
     lines.push('', 'Installed plugin commands:');
@@ -93,6 +93,7 @@ function parseOptions(
     promptOptions: null,
     steer: false,
     all: false,
+    split: false,
   };
   const positional = [];
   for (let index = 0; index < args.length; index += 1) {
@@ -107,6 +108,8 @@ function parseOptions(
       if (!options.timeoutMs) throw new Error('Invalid timeout. Use values such as 30s, 10m, or 1h.');
     } else if (allowContent && argument === '--stdin') {
       options.stdin = true;
+    } else if (allowContent && argument === '--split') {
+      options.split = true;
     } else if (allowContent && argument === '--template') {
       options.template = true;
     } else if (allowContent && argument === '--kind') {
@@ -195,6 +198,7 @@ function friendlyError(body, status, pathname) {
     unknown_caller: 'Run this command from the current CliDeck terminal, not a saved session id.',
     unavailable: 'Refresh with clideck agents before retrying; the session may be closing.',
     invalid_target: 'Use an address from clideck agents --all: @project/session.',
+    existing_session_protected: 'Spawn a worker with clideck spawn, or re-run with --interrupt-existing only when the user explicitly names this session.',
   };
   const message = body.message || messages[body.error] || body.error || `CliDeck request failed (${status}).`;
   return `${message}\nHint: ${hints[body.error] || 'Run clideck --help to check the command and its options.'}`;
@@ -555,9 +559,12 @@ async function runAsk(args, env, io) {
 async function runShow(args, env, io) {
   const options = parseOptions(args, env, { allowContent: true });
   if (options.help) return io.stdout.write([
-    'clideck show <path> [--kind <kind>]',
-    'cat output | clideck show --stdin --kind <kind> --name <name>',
+    'clideck show <path> [--kind <kind>] [--split]',
+    'cat output | clideck show --stdin --kind <kind> --name <name> [--split]',
     'clideck show --template > report.html',
+    '',
+    '--split asks to open the preview beside the terminal instead of covering it. On a narrow',
+    'screen it opens as a tab. The pane layout belongs to the user.',
     '',
     'The HTML starter follows the viewing browser\'s CliDeck theme, including live changes.',
     'Edit its body and keep data-clideck-theme="auto" on <html> and the embedded CSS.',
@@ -566,8 +573,8 @@ async function runShow(args, env, io) {
     '',
   ].join('\n'));
   if (options.template) {
-    if (options.stdin || options.kind || options.name || options.positional.length) {
-      throw new Error('--template writes an HTML starter to stdout; use it without a path, --stdin, --kind or --name.');
+    if (options.stdin || options.kind || options.name || options.split || options.positional.length) {
+      throw new Error('--template writes an HTML starter to stdout; use it without a path, --stdin, --kind, --name or --split.');
     }
     const css = await readFile(require('./static').publicFile('/css/preview.css'), 'utf8');
     return io.stdout.write(`<!doctype html>
@@ -612,6 +619,7 @@ ${css.trim()}
     body: JSON.stringify({
       sessionId: requireCaller(env),
       ...content,
+      ...(options.split && { split: true }),   // fork: older engines ignore it
     }),
   });
   if (shown.kind === 'html') {
@@ -693,7 +701,7 @@ async function run(args, env = process.env, io = process) {
   if (command === 'agents') return runAgents(rest, commandEnv, io);
   if (command === 'ask') return runAsk(rest, commandEnv, io);
   // Fork: spawn, worker and config live in src/fork/cli.js and borrow this module's helpers.
-  if (['spawn', 'worker', 'config'].includes(command)) return require('./fork/cli').run(command, rest, commandEnv, io, { callerSessionId, DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseOptions, readStdin, requestJson, requireCaller, usage });
+  if (['spawn', 'worker', 'config'].includes(command)) return require('./fork/cli').run(command, rest, commandEnv, io, { DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseOptions, readStdin, requestJson, requireCaller, usage });
   if (command === 'monitor') return require('./monitor-cli').runMonitorCli(rest, commandEnv, io, requestJson);
   if (command === 'errors') return runErrors(rest, commandEnv, io);
   if (command === 'notify') return runNotify(rest, commandEnv, io);

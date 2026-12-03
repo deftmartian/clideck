@@ -71,3 +71,53 @@ test('the resume seed leaves the alternate screen only when the old output ended
   assert.equal(tail(seeds[0]).includes('\x1b[?1049l'), false);
   assert.match(seeds[1], /\x1b\[\?1049h~\r\n~\x1b\[\?1049l/);
 });
+
+test('seedShellHistory suppresses terminal query replies, skips empty history, and failed spawn does not mutate persistence', async (context) => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'clideck-next-shell-suppress-'));
+  const server = new HeadlessServer({ port: 0, dataDir });
+  context.after(async () => { await server.close(); rmSync(dataDir, { recursive: true, force: true }); });
+  await server.listen();
+
+  // Empty history skips appendHistory and forkTransport.output.
+  server.persistence.register(shellEntry('empty', dataDir));
+  let outputCalls = 0;
+  const origOutput = server.forkTransport.output.bind(server.forkTransport);
+  server.forkTransport.output = (...args) => { outputCalls += 1; return origOutput(...args); };
+  server.seedShellHistory({ id: 'empty', cwd: dataDir });
+  assert.equal(outputCalls, 0);
+  assert.equal(server.persistence.historyTail('empty'), '');
+  server.forkTransport.output = origOutput;
+
+  // Resumed shell history containing DSR/DA queries does not inject replies into PTY stdin.
+  server.persistence.register(shellEntry('with-query', dataDir));
+  server.persistence.appendHistory('with-query', 'prompt\x1b[6n\x1b[c\r\n');
+  const ptyWrites = [];
+  const fakeSession = {
+    id: 'with-query',
+    cwd: dataDir,
+    cols: 80,
+    rows: 24,
+    closed: false,
+    terminal: { write: data => ptyWrites.push(data) },
+  };
+  server.forkTransport.attach(fakeSession);
+  server.seedShellHistory(fakeSession);
+  await fakeSession.capture.barrier();
+  assert.deepEqual(ptyWrites, [], 'replayed queries must never write into PTY stdin');
+  fakeSession.capture.dispose();
+
+  // Failed shell spawn leaves persistence unmutated (no restart marker, no resumeOnStart flip).
+  const pty = require('../src/pty');
+  const origSpawn = pty.spawn;
+  server.persistence.register(shellEntry('broken-shell', dataDir));
+  server.persistence.appendHistory('broken-shell', 'prior output\r\n');
+  pty.spawn = () => { throw new Error('spawn EACCES'); };
+  try {
+    const resumed = server.resumeSession('broken-shell');
+    assert.equal(resumed === null, true);
+  } finally {
+    pty.spawn = origSpawn;
+  }
+  assert.equal(server.persistence.get('broken-shell').resumeOnStart, undefined);
+  assert.equal(server.persistence.historyTail('broken-shell'), 'prior output\r\n');
+});

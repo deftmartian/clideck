@@ -75,12 +75,16 @@ function nativeImage(a) { return /^image\/(png|jpeg|webp|gif)$/.test(a.type) && 
 function draftPayload(draft, text = draft.text, includeImages = true) {
   return joined(text, draft.attachments.filter(a => a.status === 'ready' && (includeImages || !nativeImage(a))).map(a => JSON.stringify(a.path)).join('\n'));
 }
-function imagePaths(draft) { return draft.attachments.filter(nativeImage).map(a => a.path); }
+function imagePaths(draft) { return draft.attachments.filter(a => a.status === 'ready' && nativeImage(a)).map(a => a.path); }
 function clear(draft) {
   for (const a of draft.attachments) { a.cancel?.(); if (a.preview) URL.revokeObjectURL(a.preview); }
   draft.attachments = []; draft.pending.clear(); draft.text = '';
 }
-export function discardDraft(id) { clear(record(id)); persist(id); paint(id); }
+export function discardDraft(id) {
+  const d = record(id);
+  if (d.sending) return;
+  clear(d); persist(id); paint(id);
+}
 export function closeTerminalDraft() { closePluginComposition(OWNER); }
 export function openTerminalDraft({ focus = true } = {}) {
   const session = store.active();
@@ -107,12 +111,20 @@ export function commitCompositionDraft(text, options = {}) {
   const draft = record(id);
   if (draft.sending || draft.pending.size || draft.attachments.some(a => a.status !== 'ready') || !fits(draftPayload(draft, joined(draft.text, text)))) return false;
   const previous = draft.text;
-  draft.text = joined(draft.text, text); restore = id;
+  draft.text = joined(draft.text, text);
   if (options.submit) {
     const accepted = submitDraft(id, options);
-    if (!accepted) { draft.text = previous; persist(id); paint(id); }
-    return accepted;
+    if (!accepted) {
+      draft.text = previous;
+      restore = id;
+      persist(id); paint(id);
+      return false;
+    }
+    if (draft.text || draft.attachments.length || draft.sending) restore = id;
+    else if (restore === id) restore = null;
+    return true;
   }
+  restore = id;
   persist(id); paint(id); return true;
 }
 export function beginDraftAttachment(id, file) {
@@ -163,10 +175,15 @@ onPluginCompositionChange(state => {
   queueMicrotask(() => { if (restore === id && store.activeId === id && !pluginCompositionState()) { restore = null; openTerminalDraft({focus:false}); } });
 });
 store.on('active', () => { restore = null; });
-store.on('session:remove', id => { if (restore === id) restore = null; });
+store.on('session:remove', id => {
+  if (restore === id) restore = null;
+  const draft = drafts.get(id);
+  if (draft) { clear(draft); drafts.delete(id); }
+  try { localStorage.removeItem(STORAGE_PREFIX + id); } catch {}
+});
 store.on('reset', () => { restore = null; });
 
-export function getDraft(id) { const d = record(id); return {...options(id), pending:d.pending.size, alternates:[...d.alternates], attachments:d.attachments.map(({cancel,...a})=>({...a}))}; }
+export function getDraft(id) { const d = record(id); return {...options(id), pending:d.pending.size, sending:!!d.sending, alternates:[...d.alternates], attachments:d.attachments.map(({cancel,...a})=>({...a}))}; }
 export function setDraft(id, text) { const d = record(id); d.text = String(text).slice(0,64000); persist(id); paint(id); }
 export function recoverDraft(id, index) {
   const d = record(id), chosen = d.alternates[index];

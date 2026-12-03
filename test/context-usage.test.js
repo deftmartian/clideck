@@ -114,3 +114,24 @@ test('Codex resume model comes from newest turn metadata without token usage',t=
  assert.equal(readLatestCodexModel(path),'current-model');
  const models=[];const stop=watchCodexContext(path,()=>assert.fail('no usage expected'),{onModel:model=>models.push(model)});stop();assert.deepEqual(models,['current-model']);
 });
+
+test('Codex watcher scans the 4 MiB model window at most once even when no model is found',async t=>{
+ const dir=mkdtempSync(join(tmpdir(),'codex-model-limit-'));t.after(()=>rmSync(dir,{recursive:true,force:true}));
+ const path=join(dir,'rollout.jsonl');
+ writeFileSync(path,JSON.stringify({type:'response_item',payload:{text:'no model here'}})+'\n');
+ const limits=[];
+ let notifyChange;
+ const stop=watchCodexContext(path,()=>{},{
+  debounceMs:0,
+  onModel:()=>{},
+  readModel:(_p,limit)=>{limits.push(limit);return null;},
+  readUsage:()=>null,
+  watch:(_p,_o,listener)=>{notifyChange=listener;return {close(){},on(){}};},
+ });
+ t.after(stop);
+ assert.deepEqual(limits,[4*1024*1024]);
+ writeFileSync(path,JSON.stringify({type:'response_item',payload:{text:'still no model, grown file'}})+'\n');
+ notifyChange();
+ await new Promise(r=>setTimeout(r,10));
+ assert.deepEqual(limits,[4*1024*1024,256*1024]);
+});

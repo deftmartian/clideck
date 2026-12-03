@@ -87,6 +87,7 @@ class ReplayRing {
       first.startSeq += trimmed.removedUnits;
       this.byteLength -= trimmed.removedBytes;
       this.startSeq = first.startSeq;
+      if (!first.bytes) this.head += 1;
     }
     if (this.head >= this.chunks.length) {
       this.chunks = [];
@@ -175,7 +176,7 @@ class ReplayRing {
         pending += segment.data;
         pendingBytes += segment.bytes;
         pendingEnd = segmentEnd;
-        if (pendingBytes === maxBytes) {
+        if (pendingBytes >= maxBytes) {
           yield {
             data: pending,
             bytes: pendingBytes,

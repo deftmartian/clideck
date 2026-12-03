@@ -1,6 +1,6 @@
 {
   "name": "clideck",
-  "version": "2.7.0-fork.10",
+  "version": "2.7.0-fork.11",
   "description": "Run AI agents from different providers, let them work with you and each other, and view their work in one place",
   "main": "src/server.js",
   "bin": {
@@ -35,10 +35,10 @@
     "smoke:resume": "node smoke-resume.js",
     "smoke:shell": "node smoke-shell.js",
     "test": "node --test",
-    "test:backend": "node --test test/*.test.js",
+    "test:backend": "node --test test/*.test.js test/fork/*.test.js",
     "build:client": "node tools/build-client.js",
     "prepack": "npm run build:client",
-    "test:browser:fork": "node test-ui/xterm-replies-browser.mjs && node test-ui/xterm-scroll-browser.mjs && node test-ui/fork-integration-browser.mjs && node test-ui/draft-integration-browser.mjs && node test-ui/terminal-cursor-browser.mjs",
+    "test:browser:fork": "node test-ui/xterm-replies-browser.mjs && node test-ui/xterm-scroll-browser.mjs && node test-ui/fork-integration-browser.mjs && node test-ui/draft-integration-browser.mjs && node test-ui/terminal-cursor-browser.mjs && node test-ui/groups-browser.mjs && node test-ui/side-shells-browser.mjs",
     "check:client": "node tools/check-client.js",
     "test:browser:mobile": "node test-ui/mobile-restoration-browser.mjs",
     "test:ui": "node tools/run-ui-tests.js"
@@ -51,7 +51,7 @@
     "@xterm/xterm": "6.1.0-beta.304",
     "mermaid": "^11.16.0",
     "node-pty": "1.2.0-beta.15",
-    "ws": "8.21.1"
+    "ws": "8.23.0"
   },
   "engines": {
     "node": ">=22.12.0"

@@ -27,11 +27,7 @@ import { onTerminalTabShown, appWorkspaceOpen, syncAppWorkspace } from "./conten
 import { candidatesIn, linkFor, probeDebounced } from "./paths.js";
 import { resolveActions, runAction } from "./action-registry.js";
 import { registerReadAlongSurface, matchable } from "./read-along.js";
-const FOCUS_REPORTS = /^(?:\x1b\[[IO])+$/;
-
-const FONT_FAMILY = "'SF Mono','JetBrains Mono','Fira Code',ui-monospace,Menlo,Consolas,monospace";
-const FONT_SIZE = 13;
-const LINE_HEIGHT = 1.3;
+import { FONT_FAMILY, FONT_SIZE, LINE_HEIGHT, FOCUS_REPORTS, cellSize, clampCols, clampRows } from "../terminal-shared.js";
 const URL_RE = /https?:\/\/[^\s]+/g;
 const URL_TRAIL = "),.;:!?]}'\"";       // trailing punctuation to peel off a matched URL (v1 terminals.js:199-210)
 // The browser's own URL parser decides what is a link: any http(s) URL with a host — localhost, IPv4, IPv6,
@@ -217,9 +213,22 @@ export function initTerminal() {
   const ro = new ResizeObserver(debounce(() => { fit(true); updateScrollBtn(); }, 90));
   ro.observe(mount);
 
-  configureTerminalStream({ term, store, send, reconnect: reconnectWs });
+  configureTerminalStream({
+    term, store, send, reconnect: reconnectWs,
+    fit: () => { fit(false); if (mount && mount.clientWidth > 0) return true; sentDims.delete(store.activeId); return false; },
+    write: (id, data, replay, parsed) => {
+      store.applyEvent({ type: "output", sessionId: id, data, replay, streamed: true });
+      if (id === store.activeId) writeTerminal(data, replay, () => { updateScrollBtn(); probeVisiblePaths(); parsed?.(); });
+      else parsed?.();
+    },
+  });   // fork: unmeasured → the first real fit always sends
   store.on("active", (id) => focusSession(id));
-  store.on("session:output", (id, data, replay, parsed) => { if (id === store.activeId) writeTerminal(data, replay, () => { updateScrollBtn(); probeVisiblePaths(); parsed?.(); }); });   // callback fires post-parse, so baseY is current
+  store.on("session:respawn", (id) => {
+    if (id !== store.activeId) return;
+    sentDims.delete(id);
+    subscribeTerminal({ snapshot: true });
+  });
+  store.on("session:output", (id, data, replay, parsed, streamed) => { if (!streamed && id === store.activeId) writeTerminal(data, replay, () => { updateScrollBtn(); probeVisiblePaths(); parsed?.(); }); });   // callback fires post-parse, so baseY is current
   store.on("session:update", (id) => { if (id === store.activeId) updateHeader(); });
   store.on("connection", () => { updateHeader(); updateEmpty(); });   // connect lands AFTER reset paints "offline"; with no sessions nothing else ever repaints it
   store.on("chrome", updateEmpty);
@@ -251,7 +260,7 @@ function focusSession(id) {
   // re-assert; the engine dedupes against the pty's real size, so a re-assertion that changes nothing costs
   // nothing. Observer ticks after that still dedupe, which is the whole point of the cache.
   sentDims.delete(id);
-  if (s.outputBuf) writeTerminal(s.outputBuf, true);   // a focus rewrite is replay even when its buffer contains once-live output
+  if (!store.connected && s.outputBuf) writeTerminal(s.outputBuf, true);   // offline replay only; connected sessions fetch a fresh snapshot
   requestAnimationFrame(() => { fit(true); subscribeTerminal({ snapshot: true }); if (!renaming && !window.matchMedia?.("(pointer: coarse)").matches) term.focus(); updateScrollBtn(); probeVisiblePaths(); });   // don't steal focus from an inline rename
 
 }
@@ -660,28 +669,16 @@ function probeVisiblePaths() {
 }
 
 // manual fit (FitAddon-style, no dep): size the grid to the padded pane.
-function cellSize() {
-  try {
-    const cell = term._core && term._core._renderService && term._core._renderService.dimensions
-      && term._core._renderService.dimensions.css && term._core._renderService.dimensions.css.cell;
-    if (cell && cell.width > 0 && cell.height > 0) return { w: cell.width, h: cell.height };
-  } catch {}
-  // fallback: measure the font on a canvas
-  const ctx = document.createElement("canvas").getContext("2d");
-  ctx.font = FONT_SIZE + "px " + FONT_FAMILY;
-  return { w: ctx.measureText("M").width || FONT_SIZE * 0.6, h: Math.ceil(FONT_SIZE * LINE_HEIGHT) };
-}
-
 function fit(sendResize) {
   if (!term || !mount || mount.clientWidth === 0) return;
   const cs = getComputedStyle(mount);
   const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
   const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
-  const cell = cellSize();
+  const cell = cellSize(term);
   let scrollW = 0;
   try { scrollW = (term._core && term._core.viewport && term._core.viewport.scrollBarWidth) || 0; } catch {}
-  const cols = Math.min(500, Math.max(20, Math.floor((mount.clientWidth - padX - scrollW) / cell.w)));
-  const rows = Math.min(300, Math.max(6, Math.floor((mount.clientHeight - padY) / cell.h)));
+  const cols = clampCols(Math.floor((mount.clientWidth - padX - scrollW) / cell.w), 80);
+  const rows = clampRows(Math.floor((mount.clientHeight - padY) / cell.h), 24);
   if (!isFinite(cols) || !isFinite(rows)) return;
   store.setTermSize(cols, rows);                    // remembered for the session.restart dims
   if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows);

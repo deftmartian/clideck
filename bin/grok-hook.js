@@ -7,14 +7,18 @@ const https = require('https');
 const port = parseInt(process.argv[2], 10);
 const route = String(process.argv[3] || '').replace(/[^a-z-]/g, '');
 const clideckId = process.env.CLIDECK_SESSION_ID || '';
-if (!port || !route) process.exit(0);
+const launchToken = process.env.CLIDECK_GROK_LAUNCH || '';
+if (!port || !route || !clideckId || !launchToken) process.exit(0);
 
 let endpoint;
 try {
-  endpoint = new URL(process.env.CLIDECK_URL || `http://localhost:${port}`);
+  const parsed = new URL(process.env.CLIDECK_URL || `http://localhost:${port}`);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('unsupported protocol');
+  endpoint = parsed;
 } catch {
   endpoint = new URL(`http://localhost:${port}`);
 }
+const targetUrl = new URL(`/hook/grok/${route}`, endpoint);
 
 let body = '';
 process.stdin.setEncoding('utf8');
@@ -36,7 +40,7 @@ process.stdin.on('end', () => {
   const hookEventName = hook.hookEventName || hook.hook_event_name || '';
 
   const payload = JSON.stringify({
-    clideck_id: clideckId || undefined,
+    clideck_id: clideckId,
     session_id: sessionId || undefined,
     source,
     reason,
@@ -44,14 +48,11 @@ process.stdin.on('end', () => {
     payload: body.trim() || undefined,
   });
 
-  const req = (endpoint.protocol === 'https:' ? https : http).request({
-    hostname: endpoint.hostname,
-    port: endpoint.port || port,
-    path: `/hook/grok/${route}`,
+  const req = (targetUrl.protocol === 'https:' ? https : http).request(targetUrl, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      ...(process.env.CLIDECK_GROK_LAUNCH && { 'X-Clideck-Launch': process.env.CLIDECK_GROK_LAUNCH }),
+      'X-Clideck-Launch': launchToken,
       'Content-Length': Buffer.byteLength(payload),
     },
     timeout: 2000,

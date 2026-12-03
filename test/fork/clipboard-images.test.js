@@ -6,6 +6,7 @@ const {
   rmSync,
   statSync,
   utimesSync,
+  writeFileSync,
 } = require('fs');
 const { tmpdir } = require('os');
 const { join } = require('path');
@@ -109,4 +110,43 @@ test('prunes expired and oldest images, and reports an impossible store quota', 
     assert.equal(full.status, 507);
     assert.deepEqual(readdirSync(directory), []);
   });
+});
+
+test('prune sweeps stale .upload-*.tmp files older than 1 hour and leaves fresh ones', async () => {
+  await withStore({}, async ({ directory, store }) => {
+    const stale = join(directory, '.upload-11111111-1111-1111-1111-111111111111.tmp');
+    const fresh = join(directory, '.upload-22222222-2222-2222-2222-222222222222.tmp');
+    writeFileSync(stale, 'old');
+    writeFileSync(fresh, 'new');
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000);
+    utimesSync(stale, twoHoursAgo, twoHoursAgo);
+    store.prune(0);
+    assert.deepEqual(readdirSync(directory), ['.upload-22222222-2222-2222-2222-222222222222.tmp']);
+  });
+});
+
+test('early abort before open leaves no temp residue and ensureDirectory failures resolve status 500', async () => {
+  await withStore({}, async ({ directory, store }) => {
+    const req = new PassThrough();
+    const pending = store.saveRequest(req, { id: 'session-a', mime: 'image/png', contentLength: null });
+    req.emit('aborted');
+    const result = await pending;
+    assert.equal(result.aborted, true);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.deepEqual(readdirSync(directory), []);
+  });
+
+  const parent = mkdtempSync(join(tmpdir(), 'clideck-images-file-'));
+  try {
+    const blockingFile = join(parent, 'not-a-dir');
+    writeFileSync(blockingFile, 'x');
+    const store = createClipboardImageStore({ directory: join(blockingFile, 'child') });
+    const result = await store.saveRequest(request(IMAGES['image/png']), {
+      id: 'session-a', mime: 'image/png', contentLength: IMAGES['image/png'].length,
+    });
+    assert.equal(result.success, false);
+    assert.equal(result.status, 500);
+  } finally {
+    rmSync(parent, { recursive: true, force: true });
+  }
 });

@@ -1,4 +1,5 @@
 const { execFile } = require('child_process');
+const { NETWORK_EXEMPT } = require('./network-guard');
 
 function openProjectPath(cwd, options = {}) {
   const platform = options.platform || process.platform;
@@ -17,7 +18,7 @@ function openProjectPath(cwd, options = {}) {
     : platform === 'win32' ? 'explorer' : 'xdg-open';
   return new Promise((resolve) => {
     // Fork: opening a folder hands off to the desktop; it is not CliDeck network activity.
-    run(command, [cwd], { shell: false, [Symbol.for('clideck.networkExempt')]: 'desktop hand-off' }, (error) => {
+    run(command, [cwd], { shell: false, [NETWORK_EXEMPT]: 'desktop hand-off' }, (error) => {
       resolve(error
         ? { success: false, code: 'open_failed', error: error.message }
         : { success: true });

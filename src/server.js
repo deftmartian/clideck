@@ -1,13 +1,17 @@
 // Fork: CLIDECK_OFFLINE must be in force before any other module can open a socket (desktop runs this file directly).
-try { require('./network-guard').install(); }
+const networkGuard = require('./network-guard');
+try { networkGuard.install(); }
 catch (error) { console.error(error.message); process.exit(1); }
+const { timingSafeEqual } = require('crypto');
 const http = require('http');
 const { resolve, isAbsolute } = require('path');
 const { ForkTransport, PROTOCOL: FORK_PROTOCOL } = require('./fork/transport');
 const { WorkerManager, canAskSession, workerMetadata } = require('./fork-workers');
+const { createSideShell, closeSideShells, showOwner, sideShellsOf, sideShellLabel } = require('./fork/side-shells');
+const { recordShellCwd, resumeShellsOnStart, seedShellHistory, shellResumeCwd } = require('./fork/shells');
 const { Files } = require('./files');
 const { serverUrl } = require('./hook-url');
-const { existsSync, accessSync, statSync, readlinkSync, constants:fsConstants } = require('fs');
+const { existsSync, accessSync, statSync, constants: fsConstants } = require('fs');
 const { WebSocketServer, WebSocket } = require('ws');
 const { AgentSession } = require('./session');
 const {
@@ -43,7 +47,7 @@ const {
   parsePromptRequest,
 } = require('./prompt-coordinator');
 const { getProvider, listProviders } = require('./providers');
-const { isAllowedWebSocketOrigin, isLoopbackAddress, isLoopbackHost } = require('./security');
+const { isAllowedLocalHost, isAllowedWebSocketOrigin, isLoopbackAddress, isLoopbackHost } = require('./security');
 const { listSessionAgents, resolveLiveCaller } = require('./session-agents');
 const { servePluginStatic, serveStatic } = require('./static');
 const { ServerLock } = require('./server-lock');
@@ -71,6 +75,13 @@ const { MAX_BACKUP_BYTES, createBackup, previewBackup, restoreBackup } = require
 
 const HOOK_ROUTE_RE = /^\/hooks\/([^/]+)\/(start|stop|idle|stop-failure|stop-cancelled|session-start|session-end|menu|context)$/;
 const MAX_SHOW_REQUEST_BYTES = MAX_CONTENT_BYTES * 6 + 16 * 1024;
+
+function tokensMatch(actual, expected) {
+  if (typeof actual !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const left = Buffer.from(actual);
+  const right = Buffer.from(expected);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
 
 function readJson(req, limit = 100 * 1024) {
   return new Promise((resolve, reject) => {
@@ -169,7 +180,8 @@ class HeadlessServer {
     this.clients = new Set();
     this.taskManager = options.taskManager || new TaskManager({ sessions: () => {
       const projects = this.configStore.get().projects || [];
-      return this.persistence.list().map(entry => ({ id: entry.id, name: entry.name,
+      // Fork: a side shell's processes are listed under its agent session.
+      return this.persistence.list().map(entry => ({ id: entry.id, name: sideShellLabel(this, entry),
         project: projects.find(p => p.id === entry.projectId)?.name
           || String(entry.cwd || '').replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'No project',
         pid: this.sessions.get(entry.id)?.closed ? null : this.sessions.get(entry.id)?.terminal?.pid }));
@@ -182,8 +194,8 @@ class HeadlessServer {
     this.uiVersion = options.uiVersion || createUiVersion();
     this.forkTransport = new ForkTransport(this);
     this.clipboardImages = require('./fork/clipboard-image-http').createClipboardImageUploadHandler({
-      sessions: { getSessions: () => this.sessions, input: ({ id, data }) => this.sessions.get(id)?.writeInput(data) },
-      originPolicy: { allows: (origin, host) => isAllowedWebSocketOrigin(origin, host, this.host) },
+      sessions: { getSessions: () => this.sessions },
+      originPolicy: { allows: (origin, host, req) => this.allowLocalApi(req) && this.allowLocalHost(req) },
       store: require('./fork/clipboard-images').createClipboardImageStore({ directory: resolve(this.persistence.dataDir, 'uploads', 'images') }),
     });
     this.requireProtocol = options.requireProtocol === true;
@@ -331,13 +343,14 @@ class HeadlessServer {
     }
   }
 
-  publishContent(sessionId, content, agentInitiated = false) {
+  publishContent(sessionId, content, agentInitiated = false, live = {}) {
     try {
       const asset = this.contentStore.get(content.contentId);
       if (asset && agentInitiated) asset.agentInitiated = true;
       if (asset?.agentInitiated) content.reportErrors = true;
       this.persistAssets(sessionId);
-      this.broadcast({ type: 'content.show', ...content });
+      // Fork: `split` is a placement request for this live event only; it is never stored, so replay cannot repeat it.
+      this.broadcast({ type: 'content.show', ...content, ...(live.split === true && { split: true }) });
       if (asset) this.archive.asset(this.sessions.get(sessionId), { ...asset, origin: 'content.show' });
       if (content.replaces) this.agentErrors.clear(`content:${content.replaces}`);
       return content;
@@ -558,7 +571,7 @@ class HeadlessServer {
     }
     if (method === 'getSession') return this.sessionSnapshot(String(args[0] || ''));
     if (method === 'getSessions') {
-      return this.persistence.list().map((entry) => this.sessionSnapshot(entry.id)).filter(Boolean);
+      return this.persistence.list().filter((entry) => !entry.sideOf).map((entry) => this.sessionSnapshot(entry.id)).filter(Boolean);   // fork: not side shells
     }
     if (method === 'getProjects') return this.configStore.get().projects;
     if (method === 'getTurns') {
@@ -606,6 +619,7 @@ class HeadlessServer {
         return true;
       }
       if (!this.removeSessionState(id)) return false;
+      closeSideShells(this, id);   // fork
       this.transcriptStore.delete(id);
       this.broadcast({ type: 'session.closed', sessionId: id, exitCode: null, signal: null });
       return true;
@@ -713,9 +727,7 @@ class HeadlessServer {
     this.sessions.set(session.id, session);
     this.forkTransport.attach(session);
     if (register) this.persistence.register(session);
-    if (options.seedHistory) this.seedShellHistory(session);
     const shell = session.provider.id === 'shell' && !session.commandId;
-    if (shell) this.persistence.update(session.id, { resumeOnStart: true });
     const onEvent = (event) => {
       if (event.type === 'session.created' || (event.type === 'status' && event.state === 'idle')) {
         this.monitors.sessionReady?.(session.id);
@@ -725,8 +737,8 @@ class HeadlessServer {
       if (shell && event.type === 'session.closed' && !this.closing && !event.restarting) {
         this.persistence.update(session.id, { resumeOnStart: false });
       }
-      if (event.type === 'session.created') this.archive.start(session, this.archiveInfo(session));
-      this.archive.event(session, event);
+      if (event.type === 'session.created' && !session.sideOf) this.archive.start(session, this.archiveInfo(session));
+      if (!session.sideOf) this.archive.event(session, event);   // fork: side shells are scratch terminals, not archived sessions
       if (event.type === 'session.closed') this.forkTransport.detach(session);
       if (event.type === 'session.closed' && event.restarting) return;
       let outbound = event;
@@ -746,6 +758,10 @@ class HeadlessServer {
         this.storeTranscriptEntry(session.id, 'agent', event.text, event.at);
       } else if (event.type === 'session.closed') {
         this.promptCoordinator.cancelSession(session.id);
+        // Fork: an agent session takes its side shells with it; a side shell that closes for any reason but an engine
+        // stop leaves nothing behind (no tab could reach a dormant one).
+        if (!this.closing && !session.sideOf) closeSideShells(this, session.id);
+        if (!this.closing && session.sideOf) { session.removePersistenceOnClose = true; session.deleteTranscriptOnClose = true; }
         if (session.removePersistenceOnClose) this.removeSessionState(session.id);
         else this.persistence.markClosed(session);
         if (session.deleteTranscriptOnClose) this.transcriptStore.delete(session.id);
@@ -777,45 +793,14 @@ class HeadlessServer {
       if (!register && !throwOnError) return null;
       throw error;
     }
+    if (options.seedHistory) this.seedShellHistory(session);
+    if (shell) this.persistence.update(session.id, { resumeOnStart: true });
     return session;
   }
 
-  // A resumed shell is a new process, so show what the old one printed above a marker instead of a
-  // blank screen. The bytes are already in the persisted history; only the marker is appended there.
-  seedShellHistory(session) {
-    const history = this.persistence.historyTail(session.id);
-    const at = new Date().toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
-    const home = require('os').homedir();
-    const where = session.cwd === home || session.cwd.startsWith(`${home}/`) ? `~${session.cwd.slice(home.length)}` : session.cwd;
-    const marker = `\r\n\x1b[2m── shell restarted ${at} in ${where} ──\x1b[0m\r\n`;
-    // Leave any full-screen app, mouse mode or hidden cursor the old process left behind. Only leave the
-    // alternate screen if the history ended inside it: ?1049l also restores a saved cursor position.
-    const screens = [...history.matchAll(/\x1b\[\?(?:1049|1047|47)([hl])/g)];
-    const inAlternate = screens.at(-1)?.[1] === 'h';
-    const reset = `${inAlternate ? '\x1b[?1049l' : ''}\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m`;
-    if (history) this.forkTransport.output(session, history + reset + marker);
-    this.persistence.appendHistory(session.id, reset + marker);
-  }
-
-  recordShellCwd(session) {
-    const pid = session.terminal?.pid;
-    if (!pid || process.platform !== 'linux') return;
-    let cwd;
-    try { cwd = readlinkSync(`/proc/${pid}/cwd`); } catch { return; }
-    if (cwd && this.persistence.get(session.id)?.shellCwd !== cwd) this.persistence.update(session.id, { shellCwd: cwd });
-  }
-
-  // Plain shells cannot be resumed like agent conversations; start the ones that were still running
-  // when the engine stopped (reboot, service restart) so they are back where they were.
-  resumeShellsOnStart() {
-    if (this.configStore.get().resumeShellsOnStart === false) return [];
-    const started = [];
-    for (const entry of this.persistence.list()) {
-      if (entry.provider !== 'shell' || entry.commandId || !entry.resumeOnStart || this.sessions.has(entry.id)) continue;
-      if (this.resumeSession(entry.id)) started.push(entry.id);
-    }
-    return started;
-  }
+  seedShellHistory(session) { return seedShellHistory(this, session); }
+  recordShellCwd(session) { return recordShellCwd(this, session); }
+  resumeShellsOnStart() { return resumeShellsOnStart(this); }
 
   archiveInfo(session) {
     const entry = this.persistence.get(session.id);
@@ -839,7 +824,7 @@ class HeadlessServer {
   findNameConflict(name, scope, exceptId = '') {
     const wanted = String(name || '').trim().toLowerCase();
     if (!wanted) return null;
-    return this.persistence.list().find((entry) => entry.id !== exceptId
+    return this.persistence.list().find((entry) => entry.id !== exceptId && !entry.sideOf
       && sameSessionScope(entry, scope)
       && entry.name.trim().toLowerCase() === wanted) || null;
   }
@@ -899,6 +884,7 @@ class HeadlessServer {
         label: entry.commandLabel || '',
       }),
       ...this.historyRetentionField(entry.id),
+      ...(entry.sideOf && { sideOf: entry.sideOf, ...(entry.resumeOnStart && { resumable: true }) }),   // fork: an engine stop, not an exit
     };
   }
 
@@ -948,6 +934,14 @@ class HeadlessServer {
     this.broadcast(session && !session.closed
       ? session.snapshot()
       : this.dormantSnapshot({ ...entry, projectId: nextProjectId }));
+    for (const side of sideShellsOf(this, id)) {
+      const sideSession = this.sessions.get(side.id);
+      if (sideSession && !sideSession.closed) sideSession.projectId = nextProjectId;
+      this.persistence.update(side.id, { projectId: nextProjectId }, true);
+      this.broadcast(sideSession && !sideSession.closed
+        ? sideSession.snapshot()
+        : this.dormantSnapshot({ ...side, projectId: nextProjectId }));
+    }
     return true;
   }
 
@@ -961,6 +955,7 @@ class HeadlessServer {
       if (!session || session.closed) {
         if (session?.closed) this.sessions.delete(entry.id);
         if (this.removeSessionState(entry.id)) {
+          closeSideShells(this, entry.id);
           this.transcriptStore.delete(entry.id);
           this.broadcast({
             type: 'session.closed', sessionId: entry.id, exitCode: null, signal: null,
@@ -1131,13 +1126,7 @@ class HeadlessServer {
   // GETs that return session data: a rebound DNS name reaches loopback with no Origin, so check Host too.
   allowLocalHost(req) {
     if (!isLoopbackHost(this.host)) return true;
-    const host = String(req.headers.host || '').trim();
-    try {
-      const hostname = new URL(`http://${host}`).hostname;
-      if (isLoopbackHost(hostname)) return true;
-    } catch { return false; }
-    const allowed = String(process.env.CLIDECK_ALLOWED_ORIGINS || '').split(',').map(value => value.trim());
-    return allowed.includes(`http://${host}`) || allowed.includes(`https://${host}`);
+    return isAllowedLocalHost(req.headers.host);
   }
 
   allowLocalApi(req) {
@@ -1274,7 +1263,6 @@ class HeadlessServer {
     socket.send(JSON.stringify(this.archive.snapshot()));
     socket.send(JSON.stringify({ type: 'monitors.updated', ...this.monitors.snapshot() }));
     socket.send(JSON.stringify({ type: 'user.notices', ...this.notifications.snapshot() }));
-    socket.send(JSON.stringify({ type: 'transcript.cache', cache: this.transcriptStore.getCache() }));
     this.forkTransport.inventory(socket);
     if (this.updates) socket.send(JSON.stringify(this.updates.snapshot()));
 
@@ -1331,6 +1319,7 @@ class HeadlessServer {
       return;
     }
     if (this.forkTransport.control(socket, message)) return;
+    if (message.type === 'session.create' && message.sideOf !== undefined) { createSideShell(this, socket, message); return; }   // fork
     if (message.type === 'session.create') {
       const cwd = message.cwd || this.cwd;
       if (!existsSync(cwd)) {
@@ -1543,8 +1532,11 @@ class HeadlessServer {
 
     const session = this.targetSession(message);
     if (!session) {
-      if (message.type === 'input' && message.requestId) socket.send(JSON.stringify({type:'input.accepted',requestId:message.requestId,ok:false,error:'The session is no longer running.'}));
+      if (message.type === 'input' && message.requestId) {
+        this.sendControlResult(socket, { type: 'input.accepted', requestId: message.requestId, ok: false, error: 'The session is no longer running.' });
+      }
       if (message.type === 'session.close' && this.removeSessionState(message.sessionId)) {
+        closeSideShells(this, message.sessionId);   // fork
         this.transcriptStore.delete(message.sessionId);
         this.broadcast({
           type: 'session.closed',
@@ -1556,7 +1548,9 @@ class HeadlessServer {
       return;
     }
     if (message.type === 'prompt') {
-      if (!session.sendPrompt(message.text, { fromUser: true })) socket.send(JSON.stringify({type:'input.rejected',error:'Prompt was not inserted. Wait for the attachment draft to finish, then send again.'}));
+      if (!session.sendPrompt(message.text, { fromUser: true })) {
+        this.sendControlResult(socket, { type: 'input.rejected', error: 'Prompt was not inserted. Wait for the attachment draft to finish, then send again.' });
+      }
     }
     else if (message.type === 'input') {
       if (socket.forkTransport) this.forkTransport.stream.claimResize(socket, session.id);
@@ -1565,14 +1559,22 @@ class HeadlessServer {
       let ok = true, error;
       try {
         for (const path of message.paths || []) {
-          if (!isAbsolute(path) || !statSync(path).isFile()) throw new Error('Attachment unavailable. Remove and attach the file again.');
-          accessSync(path, fsConstants.R_OK);
+          try {
+            if (!isAbsolute(path) || !statSync(path).isFile()) throw new Error('Attachment unavailable. Remove and attach the file again.');
+            accessSync(path, fsConstants.R_OK);
+          } catch {
+            throw new Error('Attachment unavailable. Remove and attach the file again.');
+          }
         }
         if (session.inputSubmitTimer && message.requestId) throw new Error('The previous draft is still being inserted. Wait, then Send again.');
         ok = message.frames ? session.writeAttachmentDraft(message.frames, message.submit === true, { fromUser: true }) : session.writeInput(message.data, { fromUser: true }) !== false;
-      } catch { ok = false; error = session.inputSubmitTimer ? 'The previous draft is still being inserted. Wait, then Send again.' : 'Attachment unavailable. Remove and attach the file again.'; }
-      if (message.requestId) socket.send(JSON.stringify({type:'input.accepted',requestId:message.requestId,ok,error}));
-      else if (!ok) socket.send(JSON.stringify({type:'input.rejected',error:'Input was not inserted. Wait for the attachment draft to finish, then paste again.'}));
+        if (!ok) error = 'Input was not inserted. Wait for the attachment draft to finish, then try again.';
+      } catch (err) {
+        ok = false;
+        error = err?.message || 'Input could not be inserted.';
+      }
+      if (message.requestId) this.sendControlResult(socket, { type: 'input.accepted', requestId: message.requestId, ok, ...(error && { error }) });
+      else if (!ok) this.sendControlResult(socket, { type: 'input.rejected', error: error || 'Input was not inserted. Wait for the attachment draft to finish, then paste again.' });
     }
     else if (message.type === 'resize') {
       session.resize(message.cols, message.rows);
@@ -1582,7 +1584,7 @@ class HeadlessServer {
       session.removePersistenceOnClose = true;
       session.close();
     }
-    if (message.type === 'prompt' || (message.type === 'input' && message.data)) this.persistence.touch(session.id);
+    if (message.type === 'prompt' || (message.type === 'input' && (message.data || message.frames))) this.persistence.touch(session.id);
   }
 
   replayLiveSession(socket, session) {
@@ -1703,12 +1705,8 @@ class HeadlessServer {
       }
       return;
     }
-    // Fork routes (config status/recover, session backup, Files, spawn/worker): src/fork/http-routes.js.
+    // Fork routes (health, config status/recover, session backup, Files, spawn/worker, clipboard images, legacy Grok hooks): src/fork/http-routes.js.
     if (await require('./fork/http-routes').handle(this, req, res, pathname, { sendJson, readJson })) return;
-    if (req.method === 'GET' && pathname === '/api/health') {
-      res.setHeader('Cache-Control', 'no-store');
-      sendJson(res, 200, {ok:true,version:ENGINE_BUILD_VERSION,protocol:FORK_PROTOCOL}); return;
-    }
     if (await this.pluginHttp.handle(req, res, pathname)) return;
     if (req.method === 'POST' && (pathname === '/ask' || pathname === '/api/session/ask')) {
       await this.handleAsk(req, res);
@@ -1725,9 +1723,6 @@ class HeadlessServer {
     if (req.method === 'POST' && pathname === '/show') {
       await this.handleShow(req, res);
       return;
-    }
-    if (req.method === 'POST' && /\/clipboard-image$/.test(pathname)) {
-      if (await this.clipboardImages.handle(req, res)) return;
     }
     if (req.method === 'PUT' && pathname === '/upload') {
       await this.handleUpload(req, res);
@@ -1750,21 +1745,20 @@ class HeadlessServer {
       return;
     }
 
-    if (req.method === 'POST' && /^\/hook\/grok\/(start|stop|idle|stop-failure|stop-cancelled|session-start|session-end|menu)$/.test(pathname)) {
-      await require('./fork/grok-provider').handleLegacyHook(this, req, res, pathname.split('/').at(-1), readJson);
-      return;
-    }
-
     const match = req.method === 'POST' ? req.url.match(HOOK_ROUTE_RE) : null;
     const session = match ? this.sessions.get(match[1]) : null;
     if (!match || !session) {
       res.writeHead(404).end();
       return;
     }
+    if (req.socket?.remoteAddress && !isLoopbackAddress(req.socket.remoteAddress)) {
+      res.writeHead(403).end();
+      return;
+    }
 
     // A restarted terminal reuses its CliDeck ID; hooks from the old process do not.
-    if ((session.provider.id === 'codex' || session.provider.id === 'claude-code')
-      && req.headers['x-clideck-launch'] !== session.hookToken) {
+    if (['codex', 'claude-code', 'grok'].includes(session.provider.id)
+      && !tokensMatch(req.headers['x-clideck-launch'], session.hookToken)) {
       res.writeHead(204).end();
       return;
     }
@@ -1817,9 +1811,7 @@ class HeadlessServer {
       });
       return;
     }
-    const candidates = caller
-      ? entries.filter((entry) => entry.id !== caller.entry.id)
-      : entries;
+    const candidates = entries.filter((entry) => !entry.sideOf && (!caller || entry.id !== caller.entry.id));
     const projects = this.configStore.get().projects;
     const resolved = resolveAskTarget(candidates, request.target, {
       caller: caller?.entry,
@@ -2078,6 +2070,7 @@ class HeadlessServer {
     const hasPayload = typeof request?.payload === 'string';
     const validPath = hasPath && request.path.trim()
       && request.path.length <= 4096 && !request.path.includes('\0');
+    const validSplit = request?.split === undefined || typeof request.split === 'boolean';   // fork
     const validKind = request?.kind === undefined
       || (typeof request.kind === 'string' && request.kind.trim()
         && request.kind.length <= 32 && !request.kind.includes('\0'));
@@ -2085,7 +2078,7 @@ class HeadlessServer {
       && typeof request.kind === 'string' && request.kind.trim()
       && typeof request.name === 'string' && request.name.trim()
       && request.name.length <= 255 && !request.name.includes('\0');
-    if (!validBase || hasPath === hasPayload || !validKind
+    if (!validBase || hasPath === hasPayload || !validKind || !validSplit
       || (hasPath ? !validPath : !validPayload)) {
       sendJson(res, 400, {
         ok: false,
@@ -2108,22 +2101,24 @@ class HeadlessServer {
       });
       return;
     }
+    const owner = showOwner(this, caller).entry.id;   // fork: a side shell shows in its agent session's tabs
+    const agentShow = !caller.entry.sideOf;           // fork: typed by the user, so failures are not the agent's
 
     try {
       const content = hasPayload
         ? this.contentStore.addPayload(
-          caller.entry.id,
+          owner,
           request.payload,
           request.kind,
           request.name,
         )
         : await this.contentStore.addFile(
-          caller.entry.id,
+          owner,
           caller.entry.cwd,
           request.path,
           request.kind,
         );
-      this.publishContent(caller.entry.id, content, true);
+      this.publishContent(owner, content, agentShow, { split: request.split === true });
       sendJson(res, 200, { ok: true, ...content });
     } catch (error) {
       const known = error instanceof ContentError;
@@ -2231,17 +2226,6 @@ class HeadlessServer {
   }
 }
 
-function isDirectory(path) {
-  try { return Boolean(path) && statSync(path).isDirectory(); } catch { return false; }
-}
-
-// Where the shell last was, then where it was created, then home if both folders are gone.
-function shellResumeCwd(entry) {
-  if (isDirectory(entry.shellCwd)) return entry.shellCwd;
-  if (isDirectory(entry.cwd)) return entry.cwd;
-  return require('os').homedir();
-}
-
 function parseArgs(argv, env = process.env) {
   const options = {};
   const flags = { '--port': 'port', '--host': 'host', '--cwd': 'cwd', '--command': 'command', '--data-dir': 'dataDir' };
@@ -2315,8 +2299,8 @@ async function main(argv = process.argv.slice(2), env = process.env) {
   console.log(startupBanner({
     version: ENGINE_BUILD_VERSION, url: address.httpUrl, isTTY: process.stdout.isTTY,
   }));
-  if (require('./network-guard').offline()) {
-    const monitors = require('./network-guard').monitorsAllowed() ? 'Monitors keep network access (CLIDECK_OFFLINE_ALLOW_MONITORS).' : 'Monitor checks run without network.';
+  if (networkGuard.offline()) {
+    const monitors = networkGuard.monitorsAllowed() ? 'Monitors keep network access (CLIDECK_OFFLINE_ALLOW_MONITORS).' : 'Monitor checks run without network.';
     console.log(`Offline mode (CLIDECK_OFFLINE): the engine, plugins and helper processes have no network access. Agent sessions are unaffected. ${monitors}`);
   }
   installShutdownHandlers(server);

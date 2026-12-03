@@ -1,6 +1,7 @@
 import { store } from '../store.js';
 import { openContentPath, uploadFile } from '../ws.js';
 import { openWorkspaceTab, showTerminalTab } from './content-dock.js';
+import { registerRestorer } from '../fork-groups.js';
 import { openFolderPicker } from './folder-picker.js';
 import { beginDraftAttachment, finishDraftAttachment, openTerminalDraft } from './terminal-draft.js';
 import { toast } from './toast.js';
@@ -75,7 +76,8 @@ function recoverEditor(path, value, eol) {
   const actions = el('div', undefined, 'files-toolbar');
   actions.append(button('Download unsaved text', () => {
     const url = URL.createObjectURL(new Blob([value.replace(/\n/g, eol)], {type:'text/plain;charset=utf-8'}));
-    const link = el('a'); link.href = url; link.download = path.split(/[\\/]/).pop() + '.unsaved.txt'; link.click();
+    const link = el('a'); link.href = url; link.download = path.split(/[\\/]/).pop() + '.unsaved.txt';
+    document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }), button('Close recovery', () => {
     if (!confirm('Close this recovery window? Copy or download your edits first.')) return;
@@ -91,6 +93,11 @@ export function initFiles() {
   };
   const refresh = () => { trigger.disabled = !store.active(); };
   store.on('active', refresh); refresh();
+  // Tab groups: a saved layout that had Files open reopens it, in the background, in its saved group.
+  registerRestorer('workspace:$core/files', (sessionId) => {
+    const session = store.sessions.get(sessionId);
+    if (session) openWorkspaceTab('$core', { id: 'files', title: 'Files', build: () => buildFiles(session) }, { sessionId, background: true });
+  });
 }
 function buildFiles(session) {
   const root = el('section', undefined, 'files-workspace'); root.setAttribute('aria-label', 'Files');
@@ -116,8 +123,9 @@ function buildFiles(session) {
   const title = el('strong');
   const text = el('textarea'); text.setAttribute('aria-label', 'File text'); text.spellcheck = false;
   const save = button('Save', () => saveText());
+  const closeEdit = button('Close editor', () => closeEditor());
   const editorBar = el('div', undefined, 'files-toolbar');
-  editorBar.append(title, save, button('Close editor', () => closeEditor())); editor.append(editorBar, text);
+  editorBar.append(title, save, closeEdit); editor.append(editorBar, text);
   root.append(pathForm, crumbs, toolbar, actions, slot, status, listing, editor);
   let path = session.cwd, parent = path, entries = [], selected = null, generation = 0, busy = false, disposed = false;
   let edit = null, discardApproved = false;
@@ -125,7 +133,14 @@ function buildFiles(session) {
   const dirty = () => !!edit && text.value !== edit.text;
   const beforeUnload = event => { if (dirty()) { event.preventDefault(); event.returnValue = ''; } };
   window.addEventListener('beforeunload', beforeUnload);
-  root._beforeClose = () => { discardApproved = !busy && (!dirty() || confirm('Discard unsaved file edits?')); return discardApproved; };
+  root._beforeClose = () => {
+    if (busy) {
+      toast.info({ title: 'Files is busy', body: 'Wait for the current operation to finish before closing.' });
+      return false;
+    }
+    discardApproved = !dirty() || confirm('Discard unsaved file edits?');
+    return discardApproved;
+  };
   root._dispose = () => { if (dirty() && !discardApproved) recoverEditor(edit.path, text.value, edit.eol); disposed = true; generation++; window.removeEventListener('beforeunload', beforeUnload); if (views.get(session.id) === view) views.delete(session.id); };
   async function run(action) {
     if (disposed) return;
@@ -135,8 +150,8 @@ function buildFiles(session) {
     catch (error) { if (!disposed) status.textContent = error.message; }
     finally { busy = false; root.classList.remove('files-busy'); paintActions(); }
   }
-  async function navigate(next) {
-    if (disposed || busy) return;
+  async function navigate(next, { allowWhileBusy = false } = {}) {
+    if (disposed || (busy && !allowWhileBusy)) return;
     const ticket = ++generation; status.textContent = 'Loading…';
     try {
       const result = await request(session.id, 'list', { path: next, showHidden: hidden.checked });
@@ -221,6 +236,8 @@ function buildFiles(session) {
     else openContentPath(session.id, selectedPath(entry));
   }
   function paintActions() {
+    save.disabled = busy;
+    closeEdit.disabled = busy;
     actions.replaceChildren();
     if (!selected) { actions.append(el('span', 'Select a file or folder', 'files-hint')); return; }
     const isDirectory = selected.kind === 'directory';
@@ -278,7 +295,7 @@ function buildFiles(session) {
     nameForm(slot, 'New name', entry.name, (name, form) => run(async () => {
       if (affectsEditor(source) && dirty()) throw new Error('Save or close the editor before renaming this file.');
       await request(session.id, 'move', { path: source, destination: directory, name });
-      if (affectsEditor(source)) closeEditor(); form.remove(); await reloadAfterMutation();
+      if (affectsEditor(source)) closeEditor({ allowWhileBusy: true }); form.remove(); await reloadAfterMutation();
     }));
   }
   function move() {
@@ -286,7 +303,7 @@ function buildFiles(session) {
     openFolderPicker(path, destination => run(async () => {
       if (affectsEditor(source) && dirty()) throw new Error('Save or close the editor before moving this file.');
       await request(session.id, 'move', { path: source, destination });
-      if (affectsEditor(source)) closeEditor(); await reloadAfterMutation();
+      if (affectsEditor(source)) closeEditor({ allowWhileBusy: true }); await reloadAfterMutation();
     }));
   }
   function remove() {
@@ -301,13 +318,14 @@ function buildFiles(session) {
         if (!confirm(`Delete ${entry.name} and everything inside it? This cannot be undone.`)) { status.textContent = 'Deletion cancelled.'; return; }
         await request(session.id, 'delete', { path: source, confirmName: confirmation, recursive: true });
       }
-      if (affectsEditor(source)) closeEditor(); await reloadAfterMutation();
+      if (affectsEditor(source)) closeEditor({ allowWhileBusy: true }); await reloadAfterMutation();
     });
   }
   async function reloadAfterMutation() {
-    busy = false; await navigate(path); busy = true;
+    await navigate(path, { allowWhileBusy: true });
   }
-  function closeEditor() {
+  function closeEditor({ allowWhileBusy = false } = {}) {
+    if (busy && !allowWhileBusy) return false;
     if (dirty() && !confirm('Discard unsaved file edits?')) return false;
     edit = null; editor.hidden = true; return true;
   }
@@ -335,13 +353,15 @@ function buildFiles(session) {
     });
   }
   async function uploadFiles(files) {
+    if (!files.length) return;
     const destination = path;
     await run(async () => {
       for (const file of files) {
+        if (disposed) break;
         status.textContent = `Uploading ${file.name}…`;
-        await uploadFile(session.id, file.name, file, progress => { status.textContent = `Uploading ${file.name}: ${Math.round(progress * 100)}%`; }, destination);
+        await uploadFile(session.id, file.name, file, progress => { if (!disposed) status.textContent = `Uploading ${file.name}: ${Math.round(progress * 100)}%`; }, destination);
       }
-      await reloadAfterMutation();
+      if (!disposed) await reloadAfterMutation();
     });
   }
   upload.onchange = () => { const files = [...upload.files]; upload.value = ''; void uploadFiles(files); };
@@ -349,7 +369,24 @@ function buildFiles(session) {
   for (const type of ['dragenter', 'dragover', 'dragleave', 'drop']) root.addEventListener(type, event => {
     if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
     event.preventDefault(); event.stopPropagation();
-    if (type === 'drop') void uploadFiles([...event.dataTransfer.files]);
+    if (type === 'drop') {
+      const dropped = [];
+      const items = Array.from(event.dataTransfer.items || []);
+      if (items.some(item => typeof item.webkitGetAsEntry === 'function')) {
+        for (const item of items) {
+          if (item.kind !== 'file') continue;
+          if (item.webkitGetAsEntry?.()?.isDirectory) {
+            toast.info({ title: 'Folder not uploaded', body: 'Choose files inside the folder to upload.' });
+          } else {
+            const file = item.getAsFile();
+            if (file) dropped.push(file);
+          }
+        }
+      } else {
+        dropped.push(...(event.dataTransfer.files || []));
+      }
+      void uploadFiles(dropped);
+    }
   });
   void navigate(path);
   return root;

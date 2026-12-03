@@ -625,3 +625,59 @@ test('CLI show broadcasts scoped content and serves ranged media', async () => {
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('config recover --help and worker cancel --help print usage without making HTTP requests', async () => {
+  const http = require('http');
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    requests += 1;
+    res.writeHead(500).end('{}');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const cases = [
+      ['config', 'recover', '--help', '--url', baseUrl],
+      ['config', 'status', '--help', '--url', baseUrl],
+      ['config', '-h'],
+      ['worker', 'cancel', 'abc-123', '--help', '--url', baseUrl],
+      ['worker', 'list', '--help', '--url', baseUrl],
+      ['worker', '-h'],
+      ['spawn', '--help'],
+    ];
+    for (const args of cases) {
+      const result = await runCli(args, { CLIDECK_URL: baseUrl });
+      assert.equal(result.code, 0, args.join(' '));
+      assert.match(result.stdout, /Usage:/i, args.join(' '));
+    }
+    assert.equal(requests, 0, 'help flags must never trigger HTTP requests or mutations');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('existing_session_protected ask error includes a helpful hint', async () => {
+  const http = require('http');
+  const server = http.createServer((req, res) => {
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      ok: false,
+      error: 'existing_session_protected',
+      message: 'This is an existing user conversation.',
+    }));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const result = await runCli(['ask', 'peer', 'hello'], {
+      CLIDECK_URL: `http://127.0.0.1:${port}`,
+      CLIDECK_SESSION_ID: 'caller-1',
+    });
+    assert.equal(result.code, 1);
+    assert.match(result.stderr, /clideck spawn/i);
+    assert.match(result.stderr, /--interrupt-existing/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

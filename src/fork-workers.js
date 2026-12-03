@@ -15,8 +15,11 @@ const FINISHED_WORKER_TTL_MS = 30 * 60 * 1000;
 const MAX_PROMPT = 256 * 1024;
 
 function workerMetadata(value = {}) {
-  if (typeof value.spawnedBySessionId !== 'string' || !value.spawnedBySessionId) return {};
+  // Fork, side shells: the owning agent session rides the same metadata path as worker ownership.
+  const side = typeof value.sideOf === 'string' && value.sideOf ? { sideOf: value.sideOf } : {};
+  if (typeof value.spawnedBySessionId !== 'string' || !value.spawnedBySessionId) return side;
   return {
+    ...side,
     spawnedBySessionId: value.spawnedBySessionId,
     ...(value.workerWorktree && { workerWorktree: String(value.workerWorktree) }),
   };
@@ -51,6 +54,8 @@ function waitUntilReady(session, timeoutMs) {
     const check = () => { if (session.closed) finish(false); else if (ready()) finish(true); };
     const timer = setTimeout(() => finish(false), timeoutMs);
     const poll = setInterval(check, 100);
+    timer.unref?.();
+    poll.unref?.();
     session.on('event', check);
     check();
   });
@@ -62,14 +67,33 @@ class WorkerManager {
   }
 
   track(session, identity) {
-    const task = { session, identity, result: null };
+    const task = {
+      session,
+      identity,
+      callerSessionId: session.spawnedBySessionId,
+      createdAt: session.createdAt || new Date().toISOString(),
+      result: null,
+      cancelled: false,
+      closing: Promise.resolve(),
+    };
+    const onClose = event => {
+      if (event.type !== 'session.closed') return;
+      session.off('event', onClose);
+      if (!task.result) task.finish({ ok: false, error: 'target_closed' });
+    };
     task.completion = new Promise(resolve => {
       task.finish = result => {
         if (task.result) return;
         task.result = result;
         session.off('event', onEvent);
-        task.expiry = setTimeout(() => { if (!session.closed) this.closeWorker(session).catch(() => {}); }, this.finishedTtlMs);
-        task.expiry.unref?.();
+        session.off('event', onClose);
+        // Close the worker PTY right away so finished uncollected workers do not hold agent
+        // processes in RAM; keep only the in-memory result payload for the collection window.
+        if (!session.closed) task.closing = this.closeWorker(session).catch(() => {});
+        if (!task.cancelled) {
+          task.expiry = setTimeout(() => { this.tasks.delete(session.id); }, this.finishedTtlMs);
+          task.expiry.unref?.();
+        }
         resolve(result);
       };
       const onEvent = event => {
@@ -79,12 +103,6 @@ class WorkerManager {
       };
       session.on('event', onEvent);
     });
-    const onClose = event => {
-      if (event.type !== 'session.closed') return;
-      clearTimeout(task.expiry);
-      this.tasks.delete(session.id);
-      session.off('event', onClose);
-    };
     session.on('event', onClose);
     this.tasks.set(session.id, task);
     return task;
@@ -92,6 +110,7 @@ class WorkerManager {
 
   async closeWorker(session) {
     session.removePersistenceOnClose = true;
+    session.deleteTranscriptOnClose = true;
     session.close();
     await session.waitForClose();
   }
@@ -100,19 +119,24 @@ class WorkerManager {
     let timer;
     const result = await Promise.race([
       task.completion,
-      new Promise(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); }),
+      new Promise(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); timer.unref?.(); }),
     ]).finally(() => clearTimeout(timer));
     if (!result) return { ok: false, error: 'timeout', ...task.identity,
       message: `Worker is still running. Collect its answer with clideck worker wait ${task.session.id}; stop it with clideck worker cancel ${task.session.id}.` };
-    await this.closeWorker(task.session);
+    clearTimeout(task.expiry);
+    this.tasks.delete(task.session.id);
+    if (!task.session.closed) await this.closeWorker(task.session);
+    else await task.closing;
     return { ...result, ...task.identity };
   }
 
   list(caller) {
     const now = Date.now();
     const workers = [];
+    const seen = new Set();
     for (const entry of this.server.persistence.list()) {
       if (!entry.spawnedBySessionId || entry.spawnedBySessionId !== caller.entry.id) continue;
+      seen.add(entry.id);
       const liveSession = this.server.sessions.get(entry.id);
       const running = Boolean(liveSession && !liveSession.closed);
       const task = this.tasks.get(entry.id);
@@ -120,15 +144,34 @@ class WorkerManager {
       let collection = 'unavailable';
       if (task && !task.result) collection = 'pending';
       else if (task?.result) collection = 'ready';
+      const state = task?.result
+        ? 'finished'
+        : running
+          ? (task ? 'working' : (liveSession.status === 'idle' && !liveSession.turnOpen ? 'idle' : 'working'))
+          : 'dormant';
       workers.push({
         sessionId: entry.id,
         name: entry.name || '',
         parentSessionId: entry.spawnedBySessionId,
         createdAt: entry.createdAt || null,
         ageMs: Number.isFinite(created) ? Math.max(0, now - created) : null,
-        state: running ? (task?.result ? 'finished' : 'working') : 'dormant',
+        state,
         collection,
         live: running,
+      });
+    }
+    for (const [sessionId, task] of this.tasks) {
+      if (seen.has(sessionId) || !task.result || task.callerSessionId !== caller.entry.id) continue;
+      const created = Date.parse(task.createdAt || '');
+      workers.push({
+        sessionId,
+        name: task.identity.name || '',
+        parentSessionId: task.callerSessionId,
+        createdAt: task.createdAt || null,
+        ageMs: Number.isFinite(created) ? Math.max(0, now - created) : null,
+        state: 'finished',
+        collection: 'ready',
+        live: false,
       });
     }
     return {
@@ -162,14 +205,21 @@ class WorkerManager {
       return this.list(caller);
     }
     const session = this.server.sessions.get(request.sessionId);
-    if (!session || session.closed || session.spawnedBySessionId !== caller.entry.id) {
+    const task = this.tasks.get(request.sessionId);
+    const liveOwned = Boolean(session && !session.closed && session.spawnedBySessionId === caller.entry.id);
+    const retainedOwned = Boolean(task?.result && task.callerSessionId === caller.entry.id);
+    if (!liveOwned && !retainedOwned) {
       return { ok: false, error: 'unknown_worker' };
     }
     if (request.action === 'cancel') {
-      await this.closeWorker(session);
-      return { ok: true, sessionId: session.id, state: 'cancelled' };
+      if (task) task.cancelled = true;
+      if (liveOwned) await this.closeWorker(session);
+      if (task) {
+        clearTimeout(task.expiry);
+        this.tasks.delete(request.sessionId);
+      }
+      return { ok: true, sessionId: request.sessionId, state: 'cancelled' };
     }
-    const task = this.tasks.get(session.id);
     if (!task) return { ok: false, error: 'result_unavailable',
       message: 'No pending worker result in this engine. Open the session to inspect its saved conversation.' };
     if (request.action === 'status') return { ok: true, ...task.identity,
@@ -205,15 +255,33 @@ class WorkerManager {
     this.reservations++;
     let session;
     let workerWorktree;
+    let workerBranch;
+    const repoCwd = cwd;
+    const cleanupWorktree = async () => {
+      if (!workerWorktree) return;
+      try {
+        await exec('git', ['worktree', 'remove', '--force', workerWorktree],
+          { cwd: repoCwd, timeout: 15_000, maxBuffer: 256 * 1024 });
+      } catch {}
+      if (workerBranch) {
+        try {
+          await exec('git', ['branch', '-D', workerBranch],
+            { cwd: repoCwd, timeout: 15_000, maxBuffer: 256 * 1024 });
+        } catch {}
+      }
+    };
     const deadline = Date.now() + request.timeoutMs;
     try {
       if (request.worktree) {
         const id = randomUUID();
         const parent = join(server.persistence.dataDir, 'worktrees');
         await mkdir(parent, { recursive: true });
-        workerWorktree = join(parent, id);
-        await exec('git', ['worktree', 'add', '-b', `clideck/worker-${id}`, workerWorktree, 'HEAD'],
-          { cwd, timeout: Math.min(30_000, request.timeoutMs), maxBuffer: 256 * 1024 });
+        const targetWorktree = join(parent, id);
+        const branch = `clideck/worker-${id}`;
+        await exec('git', ['worktree', 'add', '-b', branch, targetWorktree, 'HEAD'],
+          { cwd: repoCwd, timeout: Math.min(30_000, request.timeoutMs), maxBuffer: 256 * 1024 });
+        workerWorktree = targetWorktree;
+        workerBranch = branch;
         cwd = workerWorktree;
       }
       if (caller.session.closed || caller.session.closeRequested) throw new Error('Caller closed before worker launch.');
@@ -229,13 +297,15 @@ class WorkerManager {
         spawnedBySessionId: caller.entry.id, workerWorktree,
       }, true, {}, true);
     } catch (error) {
-      return { ok: false, error: 'spawn_failed', message: error.message, ...(workerWorktree && { worktree: workerWorktree }) };
+      await cleanupWorktree();
+      return { ok: false, error: 'spawn_failed', message: error.message };
     } finally {
       this.reservations--;
     }
     const identity = { sessionId: session.id, name, ...(workerWorktree && { worktree: workerWorktree }) };
     if (!await waitUntilReady(session, Math.max(1, Math.min(60_000, deadline - Date.now())))) {
       await this.closeWorker(session);
+      await cleanupWorktree();
       return { ok: false, error: 'worker_not_ready', ...identity };
     }
     const task = this.track(session, identity);
@@ -245,10 +315,16 @@ class WorkerManager {
     // Ask keeps its reservation until the actual final event, even after its caller times out.
     result.then(value => {
       if (value.error !== 'timeout') task.finish(value);
-      if (!request.wait && !value.ok && value.error !== 'timeout') server.broadcastSessionError(session.id, {
-        code: value.error, operation: 'session.spawn', message: `Worker ended without a result: ${value.error}`,
-      });
+    }).catch(error => {
+      task.finish({ ok: false, error: error?.code || 'worker_failed' });
     });
+    if (!request.wait) {
+      task.completion.then(value => {
+        if (!value.ok && !task.cancelled) server.broadcastSessionError(session.id, {
+          code: value.error, operation: 'session.spawn', message: `Worker ended without a result: ${value.error}`,
+        });
+      }).catch(() => {});
+    }
     if (request.wait) return this.collect(task, Math.max(1, deadline - Date.now()));
     return { ok: true, ...identity };
   }

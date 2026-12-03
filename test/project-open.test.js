@@ -4,6 +4,7 @@ const { mkdtempSync, rmSync } = require('fs');
 const { tmpdir } = require('os');
 const { join } = require('path');
 const { openProjectPath } = require('../src/project-open');
+const { NETWORK_EXEMPT } = require('../src/network-guard');
 const { HeadlessServer } = require('../src/server');
 
 function fakeSession(id, cwd) {
@@ -34,8 +35,8 @@ test('project folder opener uses platform commands and detects headless Linux', 
     execFile,
   }), { success: true });
   assert.deepEqual(calls, [
-    { command: 'open', args: ['/tmp/project'], options: { shell: false, [Symbol.for('clideck.networkExempt')]: 'desktop hand-off' } },
-    { command: 'explorer', args: ['C:\\work & calc'], options: { shell: false, [Symbol.for('clideck.networkExempt')]: 'desktop hand-off' } },
+    { command: 'open', args: ['/tmp/project'], options: { shell: false, [NETWORK_EXEMPT]: 'desktop hand-off' } },
+    { command: 'explorer', args: ['C:\\work & calc'], options: { shell: false, [NETWORK_EXEMPT]: 'desktop hand-off' } },
   ]);
 
   let invoked = false;

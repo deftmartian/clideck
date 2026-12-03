@@ -49,4 +49,19 @@ test('server exposes the app and xterm runtime assets', async (context) => {
   assert.equal(voicePreview.status, 200);
   assert.equal(voicePreview.headers.get('content-type'), 'audio/mpeg');
   assert.ok((await voicePreview.arrayBuffer()).byteLength > 10_000);
+
+  // Accept-Encoding with whitespace before ';' still negotiates compression cleanly.
+  const { existsSync } = require('fs');
+  const { publicFile } = require('../src/static');
+  const cssPath = publicFile('/css/app.css');
+  if (cssPath && existsSync(`${cssPath}.gz`)) {
+    const http = require('http');
+    const encoding = await new Promise((resolve, reject) => {
+      http.get(`${httpUrl}/css/app.css`, { headers: { 'Accept-Encoding': ' gzip ; q=0.8 , br ; q=0 ' } }, (res) => {
+        res.resume();
+        resolve(res.headers['content-encoding']);
+      }).on('error', reject);
+    });
+    assert.equal(encoding, 'gzip');
+  }
 });

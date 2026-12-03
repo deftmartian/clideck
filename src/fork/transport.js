@@ -4,6 +4,7 @@ const { ReplayRing } = require('./replay-ring');
 const { createSessionStream } = require('./session-stream');
 
 const PROTOCOL = 'fork-v6';
+const FEATURES = Object.freeze(['slots']);
 
 class ForkTransport {
   constructor(server) {
@@ -37,14 +38,14 @@ class ForkTransport {
     });
   }
 
-  output(session, data) {
+  output(session, data, { replay = false } = {}) {
     const start = session.outputSeq;
     session.outputSeq += data.length;
     session.replayRing.append(data, start);
-    session.capture.write(data, session.outputSeq).catch(() => {
+    session.capture.write(data, session.outputSeq, { suppressReplies: replay }).catch(() => {
       // A corrupt capture cannot be used as a recovery snapshot.
       for (const socket of this.clients) {
-        if (socket._clideckStream?.sessionId === session.id) socket.close(1011, 'terminal capture failed');
+        if (this.stream._slotsOf(socket).some(state => state.sessionId === session.id)) socket.close(1011, 'terminal capture failed');
       }
     });
     this.stream.queueOutput(session.id, data, start, session.outputSeq);
@@ -66,7 +67,8 @@ class ForkTransport {
     if (data) this.send(socket, {type:'output',sessionId:id,data,replay:true});
   }
   inventory(socket) {
-    if (socket.forkTransport) this.send(socket, {type:'sessions.inventory',ids:this.server.persistence.list().map(entry=>entry.id)});
+    // `features` advertises capabilities; a client uses side slots only after seeing "slots" here.
+    if (socket.forkTransport) this.send(socket, {type:'sessions.inventory',ids:this.server.persistence.list().map(entry=>entry.id),features:FEATURES});
     else this.send(socket, {type:'transcript.cache',cache:this.server.transcriptStore.getCache()});
   }
   async selectedHistory(socket, {sessionId,requestId}) {
@@ -82,10 +84,17 @@ class ForkTransport {
     });
     try {
       const history = this.server.persistence.historyTail(sessionId);
-      await capture.write(history,history.length);
+      await capture.write(history, history.length, { suppressReplies: true });
       const snapshot = await capture.snapshot(300);
-      if (socket.historyRequest === requestId) this.send(socket,{
-        type:'session.history',id:sessionId,requestId,data:snapshot.data,
+      if (socket.historyRequest === requestId) this.send(socket, {
+        type: 'session.history', id: sessionId, requestId, data: snapshot.data,
+        ...(snapshot.truncated && { truncated: true }),
+        ...this.server.historyRetentionField(sessionId),
+      });
+    } catch (error) {
+      if (socket.historyRequest === requestId) this.send(socket, {
+        type: 'session.history', id: sessionId, requestId, data: '',
+        error: error?.message || 'history failed',
         ...this.server.historyRetentionField(sessionId),
       });
     } finally {
@@ -98,10 +107,14 @@ class ForkTransport {
     if (!socket.forkTransport) return false;
     const id = String(message.id || message.sessionId || '');
     if (message.type === 'transcript.cache.get') this.send(socket,{type:'transcript.cache',cache:this.server.transcriptStore.getCache()});
-    else if (message.type === 'session.history.get') this.selectedHistory(socket,message).catch(()=>socket.close(1011,'history failed'));
+    else if (message.type === 'session.history.get') this.selectedHistory(socket, message).catch(() => {});
     else if (message.type === 'session.subscribe') {
       this.stream.subscribe(socket, { ...message, id }).catch(() => socket.close(1011, 'subscribe failed'));
-    } else if (message.type === 'session.unsubscribe') this.stream.unsubscribe(socket);
+    } else if (message.type === 'session.unsubscribe') {
+      // Slot-less (every older client): main, whatever id it names, as before. A named slot must match its id.
+      if (message.slot === undefined) this.stream.unsubscribe(socket);
+      else this.stream.unsubscribe(socket, id, String(message.slot));
+    }
     else if (message.type === 'session.ack') this.stream.acknowledge(socket, { ...message, id });
     else if (message.type === 'resize') this.stream.resize(socket, { ...message, id });
     else if (message.type === 'session.claimResize') this.stream.claimResize(socket, id);
@@ -110,4 +123,4 @@ class ForkTransport {
   }
 }
 
-module.exports = { ForkTransport, PROTOCOL };
+module.exports = { ForkTransport, PROTOCOL, FEATURES };

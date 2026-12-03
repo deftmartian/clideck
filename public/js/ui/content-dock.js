@@ -21,6 +21,7 @@ import { actionIcon } from "./action-icon.js";
 import { initTabDrag } from "./tab-drag.js";
 import { registerReadAlongSurface, matchable } from "./read-along.js";
 import { MAX_VIEWER_TEXT, docTextIndex, normalizeWithMap, partAt, textParts, textFingerprint } from "./doc-text.js";
+import * as groups from "../fork-groups.js";
 
 const KIND_ICON = {
   "$core/files": icon('<path d="M3 7h7l2 2h9v11H3z"/><path d="M3 7V4h7l2 3"/>'),
@@ -71,7 +72,7 @@ function clearTombstone(sid, id) {
   if (!s.size) pendingCloses.delete(sid);
 }
 let tabsEl = null, bodyEl = null, termPanel = null, railEl = null, dropArmed = false;
-let viewerActionEpoch = 0, viewerHeaderSeq = 0;
+let viewerActionEpoch = 0, stripActives = [];
 const TERMINAL_TAB = "__terminal__";      // the terminal is simply the first tab, always present, never closable
 let onTerminalShown = () => {};
 
@@ -90,28 +91,31 @@ export function initContentDock() {
   // Fork: a reset keeps workspace tabs that can rebuild themselves (Files), and releases the rest.
   store.on("reset", () => {
     for (const [sid, entry] of docks) {
+      groups.snapshotLayout(entry);   // fork: groups come back as their tabs are replayed
       const keep = entry.items.filter(item => item.workspaceDef?.build);
       for (const item of entry.items) if (!keep.includes(item)) releaseItemNode(item);
-      if (keep.length) { entry.items = keep; if (!keep.some(item => item.id === entry.activeId)) entry.activeId = TERMINAL_TAB; }
+      if (keep.length) { entry.items = keep; groups.pruneEntry(entry); }
       else docks.delete(sid);
     }
     renderDock();
   });   // NB: pendingCloses deliberately survives — see its comment
-  store.on("session:remove", (id) => { pendingCloses.delete(id); for (const [cid, f] of pendingFailures) if (f.sid === id) pendingFailures.delete(cid); const entry = docks.get(id); if (entry) releaseEntry(entry); if (docks.delete(id)) renderDock(); });
+  store.on("session:remove", (id) => { groups.forgetLayout(id); pendingCloses.delete(id); for (const [cid, f] of pendingFailures) if (f.sid === id) pendingFailures.delete(cid); const entry = docks.get(id); if (entry) releaseEntry(entry); if (docks.delete(id)) renderDock(); });
   store.on("content:closed", onContentClosed);
   onViewersChange(() => { resetPluginViewerNodes(); renderDock(); });
   onActionsChange(() => {
     viewerActionEpoch++;
     const item = activeDocument();
     if (item && item.node && item.node._primePluginContext) item.node._primePluginContext();
-    paintViewerActions(item);
+    // Fork: with several groups, every visible document is primed and repainted, not only the focused one.
+    if (stripActives.length > 1) for (const [strip, shown] of stripActives) {
+      if (shown && shown !== item && shown.node && shown.node._primePluginContext) shown.node._primePluginContext();
+      paintViewerActions(shown, strip);
+    }
+    else paintViewerActions(item);
   });
   // Documents can be dragged into a new order, like browser tabs. The order is this browser's, per session.
-  initTabDrag(tabsEl, { commit: (from, to) => {
-    const entry = docks.get(store.activeId); if (!entry || !entry.items[from]) return;
-    const [moved] = entry.items.splice(from, 1); entry.items.splice(to, 0, moved);
-    entry.activeId = moved.id; renderDock();
-  } });
+  initTabDrag(tabsEl, { escape: groups.escapeTabDrag, commit: (from, to) => groups.reorder(tabsEl, from, to) });
+  groups.initGroups({ docks, render: renderDock, tabsEl, bodyEl, termPanel });   // fork: tab groups
   renderDock();                      // establish the bare-terminal state before any content arrives
 }
 
@@ -127,7 +131,7 @@ export function presentInDock(ev) {
   // socket opens, before it has read the close we flush on the same event. Dropping the frame is the whole
   // reconciliation — we never answer it, so there is no close to echo and nothing to loop.
   if (isTombstoned(ev.sessionId, ev.contentId)) return;
-  const entry = docks.get(ev.sessionId) || { items: [], activeId: null };
+  const entry = docks.get(ev.sessionId) || groups.newEntry(ev.sessionId);
   docks.set(ev.sessionId, entry);
   // Replayed immutable assets must not duplicate tabs or steal focus from an editor.
   if (entry.items.some(item => item.id === ev.contentId)) return;
@@ -140,7 +144,7 @@ export function presentInDock(ev) {
   if (ev.replaces && ev.replaces !== ev.contentId) pendingFailures.delete(ev.replaces);
   if (item.reportErrors) flushPendingFailure(ev.sessionId, ev.contentId);
   else pendingFailures.delete(ev.contentId);
-  entry.activeId = item.id;
+  if (groups.placeTab(entry, item, ev)) entry.activeId = item.id;   // fork: a replayed tab returns to its group quietly
   if (ev.sessionId === store.activeId) renderDock();
 }
 
@@ -154,6 +158,11 @@ function currentItems() { const e = docks.get(store.activeId); return (e && e.it
 function activeDocument() {
   const entry = docks.get(store.activeId);
   return entry && entry.activeId !== TERMINAL_TAB ? entry.items.find((item) => item.id === entry.activeId) || null : null;
+}
+// Fork: with several groups on screen, a document can be VISIBLE without being the focused group's tab.
+function visibleItem(id) {
+  const entry = docks.get(store.activeId);
+  return entry && id != null && groups.shownIds(entry).has(id) ? entry.items.find((item) => item.id === id) || null : null;
 }
 
 function normalizeViewerText(value) {
@@ -172,7 +181,7 @@ function documentIndex(item) {
 function visibleDomText(root) { return root ? normalizeWithMap(textParts(root).raw).text : ""; }
 
 function stillActive(sessionId, contentId) {
-  const item = activeDocument();
+  const item = visibleItem(contentId);
   return store.activeId === sessionId && !!item && item.id === contentId;
 }
 
@@ -255,7 +264,7 @@ function onPreviewMessage(event) {
   const entry = previewEntry(event.source);
   const data = entry && event.data;
   if (!data || typeof data.ck !== "string") return;
-  if (data.ck === "pointer") { closeMenu(); return; }         // an outside click that never reaches this document
+  if (data.ck === "pointer") { closeMenu(); groups.focusItemGroup(entry.item); return; }   // an outside click that never reaches this document; fork: it focuses the preview's group
   if (data.ck === "ready") {
     const frame = frameOf(entry);
     if (frame) sendPreviewTheme(frame); // Catch a theme change while the document was loading.
@@ -346,7 +355,7 @@ function previewReadAlong(item, meta) {
   const post = (message) => { try { frame.contentWindow.postMessage(message, "*"); } catch {} };
   return {
     show(cue) {
-      const current = activeDocument();
+      const current = visibleItem(meta.contentId);
       if (!current || current.id !== meta.contentId || store.activeId !== meta.sessionId) return post({ ck: "clear" });
       const span = spans[cue];
       post(span ? { ck: "mark", ranges: [span] } : { ck: "clear" });
@@ -357,7 +366,7 @@ function previewReadAlong(item, meta) {
 }
 function viewerReadAlong(meta) {
   if (typeof Highlight !== "function" || typeof CSS === "undefined" || !CSS.highlights) return null;
-  const item = activeDocument();
+  const item = visibleItem(meta.contentId);
   if (!item || item.id !== meta.contentId || store.activeId !== meta.sessionId) return null;
   if (item.kind === "html") return previewReadAlong(item, meta);          // marked through its own frame
   if (item.kind !== "markdown" && item.kind !== "text") return null;
@@ -409,7 +418,7 @@ function viewerReadAlong(meta) {
   return {
     show(cue) {
       clear();
-      const current = activeDocument();
+      const current = visibleItem(meta.contentId);
       if (!current || current.id !== meta.contentId || store.activeId !== meta.sessionId) return;
       const range = ranges[cue];
       if (range) { try { highlight.add(range); } catch {} }
@@ -423,7 +432,7 @@ registerReadAlongSurface("viewer", viewerReadAlong);
 // Requester API for plugins such as speech: only the active core document is readable. HTML stays in its
 // opaque sandbox; the host fetches the same asset and extracts human-visible DOM text without script/style data.
 export async function getActiveViewerText(expectedContentId) {
-  const item = activeDocument();
+  const item = visibleItem(expectedContentId);
   if (!expectedContentId || !item || item.id !== expectedContentId || !TEXT_VIEWERS.has(item.kind) || !item.node) return "";
   const sessionId = store.activeId, contentId = item.id;
   // Markdown and text come from the SAME walk that builds the highlight's map, so the string a plugin reads
@@ -476,20 +485,12 @@ export function armTabDrop(on) {
   dropArmed = on;
   const bare = currentItems().length === 0;
   showRail(on && bare);
-  // An armed strip must sit ABOVE the drop veil. Left in normal flow it is behind the veil's blur, so the one
-  // element that has to say "let go here" is the one element you cannot read.
-  tabsEl.classList.toggle("drop-armed", on && !bare);
-  if (!on) tabsEl.classList.remove("drop-over");
+  groups.armDropStrips(on && !bare);
 }
 // True when (x,y) is over whichever element is currently the target. Paints the hover state itself, so callers
 // need no handle on the element — and returns false on a zero rect, so an unlaid-out probe reads as a miss.
 export function overTabDrop(x, y) {
-  const el = railEl || (tabsEl && !tabsEl.hidden ? tabsEl : null);
-  if (!el) return false;
-  const r = el.getBoundingClientRect();
-  const on = r.width > 0 && r.height > 0 && x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
-  el.classList.toggle("drop-over", on);
-  return on;
+  return groups.hitDropStrip(x, y, railEl);
 }
 
 // Like a browser's tab strip: a clicked tab glides fully into view, with a little of its neighbour showing, so
@@ -497,7 +498,7 @@ export function overTabDrop(x, y) {
 const TAB_EDGE = 28;
 let glideNext = false;
 function revealTab(tab, smooth) {
-  const strip = tabsEl;
+  const strip = (tab && tab.closest && tab.closest(".cd-tabs")) || tabsEl;   // fork: the tab's own group strip
   if (!strip || !tab || !(strip.scrollWidth > strip.clientWidth)) return;
   // The visible window ends where the pinned document toolbar begins: it floats over the strip's right end,
   // so a tab "in view" behind it still has its close button covered.
@@ -509,7 +510,8 @@ function revealTab(tab, smooth) {
   strip.scrollTo({ left: strip.scrollLeft + delta, behavior: smooth && !still ? "smooth" : "auto" });
 }
 function selectTab(entry, id, tab) {
-  if (entry.activeId === id) { revealTab(tab, true); return; }
+  const refocused = groups.focusTabGroup(entry, id);   // fork: clicking a tab focuses its group
+  if (!refocused && entry.activeId === id) { revealTab(tab, true); return; }
   entry.activeId = id; glideNext = true; renderDock();
 }
 
@@ -519,21 +521,23 @@ function renderDock() {
   const items = (entry && entry.items) || [];
   // With no documents open the strip disappears entirely and the terminal fills the pane exactly as before.
   const bare = items.length === 0;
-  tabsEl.hidden = bare;
-  if (entry && items.length && !items.some((it) => it.id === entry.activeId) && entry.activeId !== TERMINAL_TAB) {
-    entry.activeId = items[items.length - 1].id;
-  }
-  const activeId = bare ? TERMINAL_TAB : (entry.activeId || TERMINAL_TAB);
+  // Fork: tab groups. `view` lists the groups on screen, each with its strip, tabs and active tab; narrow and
+  // mobile panes merge groups for display. With one group the strip is #pane-tabs and the DOM is unchanged.
+  const view = groups.groupView(entry);
+  const strips = groups.layoutGroups(entry);
+  tabsEl.hidden = bare || view.length > 1;
 
   // Rebuilding the strip empties it, which would snap its scroll to the start; carry the position across.
-  const scrolled = tabsEl.scrollLeft, glide = glideNext; glideNext = false;
-  tabsEl.replaceChildren();
-  if (!bare) {
-    tabsEl.appendChild(terminalTab(activeId === TERMINAL_TAB));
-    for (const it of items) tabsEl.appendChild(docTab(it, it.id === activeId, entry));
+  const glide = glideNext; glideNext = false;
+  view.forEach((group, d) => {
+    const strip = strips[d], scrolled = strip.scrollLeft;
+    strip.replaceChildren();
+    if (bare) return;
+    if (group.term) strip.appendChild(terminalTab(group.activeId === TERMINAL_TAB));
+    for (const it of group.items) strip.appendChild(docTab(it, it.id === group.activeId, entry));
     // With more tabs than fit, keep the selected one in view (not while a drag is moving the strip itself).
-    tabsEl.scrollLeft = scrolled;
-  }
+    strip.scrollLeft = scrolled;
+  });
 
   // The terminal is HIDDEN, never unmounted — remounting xterm would lose scrollback. So is every OPEN
   // document, for the same kind of reason: unmounting a node throws away everything the host is holding
@@ -542,32 +546,38 @@ function renderDock() {
   // reader was talking took the highlight down with it, and rebuilt the preview's bridge underneath it.
   // That was a large part of "the highlighting is intermittent". Only a node whose tab is gone is removed;
   // `releaseItemNode` unmounts a document only when it is closed, replaced or explicitly reloaded.
-  const showTerm = activeId === TERMINAL_TAB;
+  const showTerm = view.some((group) => group.activeId === TERMINAL_TAB);
   const mounted = new Set(items.map((it) => it.node).filter(Boolean));
   // ⚠️ WORK OUT WHAT WILL BE VISIBLE BEFORE HIDING ANYTHING. The sweep below used to hide every frame and then
   // unhide the active one, so on EVERY render — a rename, a new tab, a status change — the frame on screen was
   // told false and then true. A plugin that pauses work while hidden would restart it on unrelated renders.
-  const activeItem = showTerm ? null : items.find((it) => it.id === activeId);
-  const visibleNode = activeItem ? bodyFor(activeItem) : null;
+  const shown = view.map((group) => (group.activeId === TERMINAL_TAB ? null : items.find((it) => it.id === group.activeId) || null));
+  const visibleNodes = shown.map((item) => (item ? bodyFor(item) : null));
   for (const n of [...bodyEl.children]) {
-    if (n === termPanel || n === railEl) continue;
-    if (mounted.has(n) || isPluginFrame(n)) { n.hidden = n !== visibleNode; if (isPluginFrame(n)) setPluginFrameVisible(n, n === visibleNode); }
+    if (n === termPanel || n === railEl || groups.isGroupChrome(n)) continue;
+    if (mounted.has(n) || isPluginFrame(n)) { const on = visibleNodes.includes(n); n.hidden = !on; if (isPluginFrame(n)) setPluginFrameVisible(n, on); }
     else n.remove();
   }
   if (termPanel) termPanel.hidden = !showTerm;
-  let active = activeItem || null;
-  if (!showTerm) {
-    if (active && visibleNode) {
-      visibleNode.hidden = false; if (isPluginFrame(visibleNode)) setPluginFrameVisible(visibleNode, true);
-      if (visibleNode.parentNode !== bodyEl) bodyEl.appendChild(visibleNode);
-    }
-  } else onTerminalShown();          // a hidden terminal measures 0, so it must be refit + refocused on return
-  paintViewerActions(active);
+  visibleNodes.forEach((visibleNode, d) => {
+    if (!visibleNode) { if (view[d].activeId === TERMINAL_TAB) groups.placeBody(termPanel, d); return; }
+    visibleNode.hidden = false; if (isPluginFrame(visibleNode)) setPluginFrameVisible(visibleNode, true);
+    if (visibleNode.parentNode !== bodyEl) bodyEl.appendChild(visibleNode);
+    groups.placeBody(visibleNode, d);
+  });
+  // A hidden terminal measures 0, so it must be refit + refocused on return — but only when its group has the
+  // focus, or an unrelated render would pull the keyboard out of the document beside it.
+  if (showTerm && groups.terminalFocused(entry)) onTerminalShown();
+  stripActives = view.map((group, d) => [strips[d], shown[d]]);
+  for (const [strip, item] of stripActives) paintViewerActions(item, strip);
   // After the toolbar exists, so the reveal measures the space it leaves.
-  const on = bare ? null : tabsEl.querySelector(".cd-tab.on");
-  if (on && !tabsEl.classList.contains("tab-dragging")) revealTab(on, glide);
+  for (const strip of strips) {
+    const on = bare ? null : strip.querySelector(".cd-tab.on");
+    if (on && !strip.classList.contains("tab-dragging")) revealTab(on, glide);
+  }
   // Last, so it survives the sweep above: a document landing mid-drag hands the target back to the real strip.
   showRail(dropArmed && bare);
+  groups.afterRender(entry);   // fork: save the layout; side shells follow their tab's visibility
 }
 
 registerShowTerminal(showTerminalTab);   // plugin-composition must not import this module (import cycle)
@@ -583,6 +593,13 @@ function terminalTab(on) {
   const label = h("span", "cd-tab-name"); label.textContent = "Terminal";
   tab.appendChild(label);
   tab.addEventListener("click", () => { const e = docks.get(store.activeId); if (e) selectTab(e, TERMINAL_TAB, tab); });
+  // Fork: the Terminal tab is movable between groups, so it has a menu where groups are possible.
+  tab.addEventListener("contextmenu", (event) => {
+    const rows = groups.groupMenuItems(docks.get(store.activeId), TERMINAL_TAB);
+    if (!rows.length) return;
+    event.preventDefault();
+    openMenu({ x: event.clientX, y: event.clientY }, rows, { align: "start", returnFocus: tab });
+  });
   return tab;
 }
 function docTab(it, on, entry) {
@@ -608,13 +625,17 @@ function docTab(it, on, entry) {
     }, ...(path ? [] : [{ caption: true, label: "This preview was sent inline — it has no file on disk." }]),
     { separator: true },
     { label: "Close this tab", onSelect: (ctl) => { ctl.close(); closeItem(it.sessionId, it.id); } },
-    { label: "Close tabs to the right", disabled: entry.items.indexOf(it) === entry.items.length - 1,
-      onSelect: (ctl) => { ctl.close(); const right = entry.items.slice(entry.items.indexOf(it) + 1); for (const item of right) closeItem(it.sessionId, item.id); } },
-    { label: "Close all tabs", onSelect: (ctl) => { ctl.close(); for (const item of [...entry.items]) closeItem(it.sessionId, item.id); } }],
+    // Fork: closing "to the right" and "all" stays within this tab's group strip.
+    { label: "Close tabs to the right", disabled: groups.groupPeers(entry, it).indexOf(it) === groups.groupPeers(entry, it).length - 1,
+      onSelect: (ctl) => { ctl.close(); const peers = groups.groupPeers(entry, it), right = peers.slice(peers.indexOf(it) + 1); for (const item of right) closeItem(it.sessionId, item.id); } },
+    { label: "Close all tabs", onSelect: (ctl) => { ctl.close(); for (const item of groups.groupPeers(entry, it)) closeItem(it.sessionId, item.id); } },
+    ...withSeparator(groups.groupMenuItems(entry, it.id))],
     { align: "start", returnFocus: tab });
   });
   return tab;
 }
+
+const withSeparator = (rows) => (rows.length ? [{ separator: true }, ...rows] : []);
 
 // terminal.js registers what to do when its tab comes back (refit + focus).
 export function onTerminalTabShown(fn) { onTerminalShown = typeof fn === "function" ? fn : () => {}; }
@@ -738,9 +759,9 @@ function bindViewerContext(node, item) {
 // The tab strip's trailing cluster. It is HOST-owned and built synchronously with the tabs, because it now
 // carries a host control (Reload) as well as plugin actions — an async plugin resolve must not decide whether
 // the reload button exists. Plugin actions fill the slot inside it; Reload always sits last, at the far right.
-function paintDockTools(item) {
-  if (!tabsEl) return null;
-  tabsEl.querySelector(".cd-viewer-actions")?.remove();
+function paintDockTools(item, strip = tabsEl) {   // fork: each group strip carries its own document's tools
+  if (!strip) return null;
+  strip.querySelector(".cd-viewer-actions")?.remove();
   const previewable = !!(item && !item.workspace && item.url && viewerFor(item.kind));
   if (!item || (!previewable && !hasActions("viewer.header"))) return null;
   const toolbar = h("div", "cd-viewer-actions"); toolbar.setAttribute("role", "toolbar"); toolbar.setAttribute("aria-label", "Document actions");
@@ -750,25 +771,25 @@ function paintDockTools(item) {
     reload.title = "Reload preview"; reload.setAttribute("aria-label", "Reload preview");
     reload.addEventListener("click", () => {
       if (!reloadPreview(item)) return;
-      const button = tabsEl.querySelector(".cd-dock-refresh");
+      const button = strip.querySelector(".cd-dock-refresh");
       button?.classList.add("spun");
       button?.focus({ preventScroll: true });
       setTimeout(() => button?.classList.remove("spun"), 620);
     });
     toolbar.appendChild(reload);
   }
-  tabsEl.appendChild(toolbar);
+  strip.appendChild(toolbar);
   return toolbar;
 }
 
-function paintViewerActions(item) {
-  const seq = ++viewerHeaderSeq;
-  if (!tabsEl) return;
-  const toolbar = paintDockTools(item);
+function paintViewerActions(item, strip = tabsEl) {
+  if (!strip) return;
+  const seq = strip.viewerHeaderSeq = (strip.viewerHeaderSeq || 0) + 1;
+  const toolbar = paintDockTools(item, strip);
   if (!toolbar || !item || !hasActions("viewer.header")) return;
   resolveActions("viewer.header", viewerContext(item, "")).then((actions) => {
-    if (seq !== viewerHeaderSeq || activeDocument()?.id !== item.id || !actions.length) return;
-    const slot = tabsEl.querySelector(".cd-viewer-plugin-slot");
+    if (!strip.isConnected || seq !== strip.viewerHeaderSeq || visibleItem(item.id)?.id !== item.id || !actions.length) return;
+    const slot = strip.querySelector(".cd-viewer-plugin-slot");
     if (!slot) return;                                   // the strip was rebuilt under this resolve
     slot.replaceChildren();
     for (const action of actions) {
@@ -782,7 +803,7 @@ function paintViewerActions(item) {
       slot.appendChild(button);
     }
     // Plugin buttons widen the toolbar after the first reveal; keep the selected tab clear of it.
-    revealTab(tabsEl.querySelector(".cd-tab.on"), true);
+    revealTab(strip.querySelector(".cd-tab.on"), true);
   });
 }
 
@@ -861,7 +882,7 @@ function wrapMedia(el, fail, what) {
   if (fail && el.addEventListener) el.addEventListener("error", () => fail("The " + what + " couldn't be loaded or decoded."), { once: true });
   const w = h("div", "cd-media"); w.appendChild(el); return w;
 }
-function spanIcon(kind) { const s = h("span", "cd-tab-ic"); s.innerHTML = iconForKind(kind) || KIND_ICON[kind] || KIND_ICON.html; return s; }
+function spanIcon(kind) { const s = h("span", "cd-tab-ic"); s.innerHTML = iconForKind(kind) || KIND_ICON[kind] || (String(kind).startsWith("$core/shell:") && KIND_ICON.terminal) || KIND_ICON.html; return s; }   // fork: side shells wear the terminal icon
 // A plugin workspace tab wears its plugin's own mark (named mark or glyph) rather than the HTML document icon.
 function workspaceIcon(item) {
   const plugin = (store.plugins || []).find((p) => p.id === item.pluginId);
@@ -874,10 +895,15 @@ function workspaceIcon(item) {
 function closeItem(sid, id) {
   const entry = docks.get(sid); if (!entry) return;
   const item = entry.items.find((it) => it.id === id); if (!item) return;
-  if (item.workspace) { if (item.node?._beforeClose && !item.node._beforeClose()) return; dropLocally(sid, id); return; }
+  if (item.workspace) {
+    const beforeClose = item.workspaceDef?.beforeClose || item.node?._beforeClose;
+    if (beforeClose && !beforeClose()) return;
+    dropLocally(sid, id, true);
+    return;
+  }
   tombstone(sid, id);
   closeContent(sid, id);   // durable: the engine drops the asset, so replay cannot bring this tab back
-  dropLocally(sid, id);
+  dropLocally(sid, id, true);
 }
 
 // Workspace applications use the same tab shell as documents, but are client-owned rather than persisted
@@ -888,15 +914,21 @@ export function openWorkspaceTab(pluginId, definition, options = {}) {
   const requested = options && options.sessionId, sid = requested || store.activeId;
   if (requested && !store.sessions.has(requested)) return false;
   if (!sid || !store.sessions.has(sid)) return openAppWorkspace(pluginId, definition, options || {});
-  const entry = docks.get(sid) || { items: [], activeId: null }; docks.set(sid, entry);
+  const entry = docks.get(sid) || groups.newEntry(sid); docks.set(sid, entry);
   const id = "workspace:" + pluginId + "/" + definition.id;
   let item = entry.items.find((candidate) => candidate.id === id);
   if (!item) {
     item = { id, kind: pluginId + "/" + definition.id, name: String(options.title || definition.title || definition.id), sessionId: sid, workspace: true, pluginId, workspaceDef: definition, options, node: null, built: false };
     entry.items.push(item);
+    // Fork: a tab restored in the background (Files, a side shell) is placed now, inside the saved layout's
+    // restore window, not at the session's first render, which may come much later.
+    if (options.background) groups.placeTab(entry, item, { replay: true });
   } else item.options = options;
-  entry.activeId = id; if (sid === store.activeId) renderDock(); return true;
+  if (!options.background) { entry.activeId = id; groups.focusTabGroup(entry, id); }   // fork: foreground workspace focuses its group
+  if (sid === store.activeId) renderDock(); return true;
 }
+// Fork: a client-built tab whose owner went away (a side shell that exited) leaves without a close prompt.
+export function dropWorkspaceTab(sid, id) { dropLocally(sid, id); }
 
 // ── App workspace ── With no session selected there is no pane to hold a tab, so a workspace opened then (e.g.
 // Configure from Settings on a fresh install) takes the main pane's empty state instead: the same tab strip with
@@ -950,11 +982,20 @@ export function closePluginTabs(pluginId) {
   let any = false;
   for (const [sid, entry] of [...docks]) {
     const before = entry.items.length;
-    for (const item of entry.items) if (item.workspace && item.pluginId === pluginId) releaseItemNode(item);
     // Workspaces are client-owned and close on unload. Persisted custom content stays: content.close is the
     // only durable deletion path. The registry change resets its renderer to unavailable/rebuildable.
-    entry.items = entry.items.filter((item) => !(item.workspace && item.pluginId === pluginId));
-    if (entry.items.length !== before) { any = true; if (!entry.items.length) docks.delete(sid); else if (!entry.items.some((item) => item.id === entry.activeId)) entry.activeId = entry.items[0].id; }
+    for (let i = entry.items.length - 1; i >= 0; i--) {
+      const item = entry.items[i];
+      if (!item.workspace || item.pluginId !== pluginId) continue;
+      releaseItemNode(item);
+      const [gone] = entry.items.splice(i, 1);
+      groups.activateNeighbour(entry, gone, i);
+    }
+    if (entry.items.length !== before) {
+      any = true;
+      if (!entry.items.length) { docks.delete(sid); groups.forgetLayout(sid); }
+      else groups.normalize(entry);
+    }
   }
   if (any) renderDock();
 }
@@ -985,14 +1026,15 @@ function onContentClosed(ev) {
   dropLocally(ev.sessionId, ev.contentId);
 }
 
-function dropLocally(sid, id) {
+function dropLocally(sid, id, userInitiated = false) {
   const entry = docks.get(sid); if (!entry) return;
   const i = entry.items.findIndex((it) => it.id === id); if (i < 0) return;   // already gone → no-op
   pendingFailures.delete(id);
   releaseItemNode(entry.items[i]);
-  entry.items.splice(i, 1);
-  if (!entry.items.length) { docks.delete(sid); renderDock(); return; }
-  if (entry.activeId === id) entry.activeId = (entry.items[i] || entry.items[i - 1] || entry.items[0]).id;   // neighbour, VS Code style
+  const [gone] = entry.items.splice(i, 1);
+  if (!entry.items.length) { docks.delete(sid); groups.forgetLayout(sid); renderDock(); return; }
+  groups.activateNeighbour(entry, gone, i);   // neighbour in the closed tab's own group, VS Code style
+  if (userInitiated) groups.markDirty(entry, true);
   renderDock();
 }
 

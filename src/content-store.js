@@ -1,5 +1,6 @@
 const { randomUUID } = require('crypto');
 const { readText } = require('./files');
+const networkGuard = require('./network-guard');
 const {
   createReadStream,
   existsSync,
@@ -222,7 +223,15 @@ class ContentStore {
       if (error.code !== 'unsupported_type') throw error;
       content = await resolveFilePath(filePath, 'text');
       // User-opened source/extensionless files may use the text viewer; reject binary/large fallbacks.
-      await readText(content.path);
+      try {
+        await readText(content.path);
+      } catch (readError) {
+        throw new ContentError(
+          readError.code || 'unsupported_type',
+          readError.message,
+          readError.code === 'too_large' ? 413 : 415,
+        );
+      }
     }
     return this.store(sessionId, { ...content, source: 'file', scope: 'user' });
   }
@@ -574,15 +583,16 @@ async function serveContent(req, res, content) {
     size = info.size;
   }
 
+  const offline = networkGuard.offline();
   const headers = {
     'Accept-Ranges': 'bytes',
     'Content-Type': served.mime,
     'X-Content-Type-Options': 'nosniff',
     // Keep HTML isolated even when its asset URL is opened directly.
     // Fork: under CLIDECK_OFFLINE, previewed content (agent-written HTML, SVG) may only reach the engine.
-    ...((served.mime === 'text/html' || require('./network-guard').offline()) && { 'Content-Security-Policy': [
+    ...((served.mime === 'text/html' || offline) && { 'Content-Security-Policy': [
       ...(served.mime === 'text/html' ? ['sandbox allow-scripts'] : []),
-      ...(require('./network-guard').offline() ? [require('./network-guard').OFFLINE_CSP] : []),
+      ...(offline ? [networkGuard.OFFLINE_CSP] : []),
     ].join('; ') }),
   };
   let range = null;

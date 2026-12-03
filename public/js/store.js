@@ -2,7 +2,7 @@
 // Owns the single source of truth; components subscribe and render.
 //
 // Events emitted:
-//   session:add(id) · session:remove(id) · session:update(id) · session:output(id,data,replay)
+//   session:add(id) · session:remove(id) · session:update(id) · session:respawn(id) · session:output(id,data,replay)
 //   session:renameRejected(id, name) · session:createRejected(message, err) · session:setProjectRejected(id, err)
 //   session:restartFailed(id, message)
 //   session:wentIdle(id, workMs) · session:dispatch(ev) · content:show(ev) · saved(ok, err) · config() · project:openResult(ev)
@@ -217,6 +217,7 @@ function applyEvent(ev) {
     case "plugin.message": emit("plugin:message", ev); return;
     case "plugin.result": emit("plugin:result", ev); return;
     case "sessions.saved": emit("saved", ev.success !== false, ev.error || ""); return;
+    case "sessions.inventory": emit("sessions:inventory", ev); return;
     case "session.create.result":
       if (ev.success === false) {
         pendingLocalCreate = false;
@@ -290,7 +291,8 @@ function applyEvent(ev) {
     const known = sessions.get(ev.sessionId);
     if (!known) { const s = makeSession(ev); sessions.set(s.id, s); emit("session:add", s.id); }
     else {   // same id re-broadcast — resume flip (live/pid), rename (name), mute, or setProject; update IN PLACE, keep history/buffer/unread
-      if (respawned(known, ev)) resetProcessState(known);
+      const didRespawn = respawned(known, ev);
+      if (didRespawn) resetProcessState(known);
       known.live = ev.live !== false; known.pid = ev.pid; known.name = ev.name || ""; known.lastActivity = Date.now();
       applySessionTelemetry(known, ev);
       known.lastActive = engineActive(ev) || known.lastActive;
@@ -301,6 +303,7 @@ function applyEvent(ev) {
       known.projectId = ev.projectId || null;   // setProject re-broadcasts the snapshot with the new projectId
       applyRetention(known, ev);
       emit("session:update", known.id);
+      if (didRespawn && known.live) emit("session:respawn", known.id);
     }
     // Focus on create: a brand-new LIVE session THIS client just asked for (ws.createSession armed the one-shot)
     // becomes active — select() drives the terminal focus via store.on("active"). A replayed/reconnect burst can't
@@ -345,7 +348,7 @@ function applyEvent(ev) {
       if (ev.text) emit("session:final", s.id, ev.text);   // live finals only — reconnect replays none
       break;
     case "menu": s.menu = ev.choices || []; s.menuContext = ev.context || ""; emit("session:update", s.id); break;
-    case "output": appendBuf(s, ev.data); emit("session:output", s.id, ev.data, ev.replay === true, ev.parsed); break;
+    case "output": appendBuf(s, ev.data); emit("session:output", s.id, ev.data, ev.replay === true, ev.parsed, ev.streamed === true); break;
     // turn.user is intentionally ignored — the terminal already echoes what you type.
   }
 }

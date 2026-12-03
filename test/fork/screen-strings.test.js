@@ -85,3 +85,38 @@ test('kitty graphics replies are recognised as terminal reports, not typed input
   assert.equal(isTerminalReply('\x1b_Gi=31;EINVAL:unsupported\x1b\\'), true);
   assert.equal(isTerminalReply('Gi=31'), false);
 });
+
+test('faint attributes do not leak across wide-cell overwrites, emoji wraps, or resize shrinks', () => {
+  // Overwriting the continuation cell of a faint wide character clears faint on its leading cell.
+  const overwrite = new Screen(20, 5);
+  overwrite.write('\x1b[2m界\x1b[22m\x1b[1;2HX');
+  assert.equal(overwrite.screen[0].faint?.has(0), false);
+  assert.deepEqual(overwrite.linesWithoutFaint(), [' X']);
+
+  // Wrapping a faint emoji presentation (\ufe0f) from cols - 1 moves its faint flag to next row col 0.
+  const wrap = new Screen(20, 5);
+  wrap.write(`${'a'.repeat(19)}\x1b[2m❤️\x1b[22mZ`);
+  assert.equal(wrap.screen[0].faint?.has(19), false);
+  assert.equal(wrap.screen[1].faint?.has(0), true);
+  assert.deepEqual(wrap.linesWithoutFaint(), ['a'.repeat(19), ' Z']);
+
+  // Shrinking clears faint indices >= cols and a split wide character at cols - 1.
+  const shrink = new Screen(25, 5);
+  shrink.write(`${'a'.repeat(19)}\x1b[2m界bc\x1b[22m`);
+  shrink.resize(20, 5);
+  assert.equal(shrink.screen[0].faint?.size || 0, 0);
+  shrink.resize(25, 5);
+  shrink.write('\x1b[1;20HXYZ');
+  assert.deepEqual(shrink.linesWithoutFaint(), [`${'a'.repeat(19)}XYZ`]);
+});
+
+test('escape-string double ESC before ST and strict SGR parsing handle edge cases cleanly', () => {
+  // ESC ESC \\ ends OSC/APC cleanly without printing a stray backslash.
+  assert.deepEqual(render('a\x1b]0;title\x1b\x1b\\b\x1b_Gfoo\x1b\x1b\\c'), ['abc']);
+
+  // Intermediate bytes before m (e.g. space) must not dispatch to applySgr,
+  // and leading-zero extended colors (38;02;0;0;0m / 48;05;2m) must not toggle faint.
+  const screen = new Screen(40, 5);
+  screen.write('\x1b[2 ma\x1b[38;02;0;0;0mb\x1b[48;05;2mc\x1b[2md\x1b[22me');
+  assert.deepEqual(screen.linesWithoutFaint().filter(Boolean), ['abc e']);
+});

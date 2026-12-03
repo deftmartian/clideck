@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const { readlinkSync } = require('node:fs');
 const { join } = require('node:path');
-const { parseOffline, isLoopbackIp, isLocalName, stripAgentEnv } = require('../../src/network-guard');
+const { parseOffline, isLoopbackIp, isLocalName, lookupAllowed, stripAgentEnv } = require('../../src/network-guard');
 
 const root = join(__dirname, '../..');
 const linux = process.platform === 'linux';
@@ -44,12 +44,30 @@ test('the switch value is parsed fail-closed', () => {
 });
 
 test('only loopback addresses and localhost names count as local', () => {
-  for (const address of ['127.0.0.1', '127.255.0.9', '::1', '::ffff:127.0.0.1', '[::1]']) assert.equal(isLoopbackIp(address), true, address);
-  for (const address of ['192.0.2.1', '10.0.0.1', '::ffff:192.0.2.1', '0.0.0.0', '::', 'fe80::1']) assert.equal(isLoopbackIp(address), false, address);
+  for (const address of ['127.0.0.1', '127.255.0.9', '::1', '0:0:0:0:0:0:0:1', '::1%lo', '[::1%lo]', '0:0:0:0:0:0:0:1%lo', '::ffff:127.0.0.1', '[::1]']) {
+    assert.equal(isLoopbackIp(address), true, address);
+  }
+  for (const address of [
+    '192.0.2.1', '10.0.0.1', '::ffff:192.0.2.1', '0.0.0.0', '::', 'fe80::1',
+    '127.0.0.1%exfil.example', '::ffff:127.0.0.1%exfil.example',
+    '[127.0.0.1]', '[::1', '::1]', '127.999.0.1', '::1%', '::1%%lo',
+  ]) {
+    assert.equal(isLoopbackIp(address), false, address);
+  }
   assert.equal(isLocalName('localhost'), true);
   assert.equal(isLocalName('app.localhost'), false, 'subdomains of .localhost can reach an upstream resolver');
   assert.equal(isLocalName('example.com'), false);
   assert.equal(isLocalName('localhost.example.com'), false);
+  // lookupAllowed performs zero stripping so crafted DNS exfiltration strings never reach getaddrinfo.
+  for (const host of ['localhost', 'LOCALHOST', '127.0.0.1', '::1', '0.0.0.0']) {
+    assert.equal(lookupAllowed(host), true, host);
+  }
+  for (const host of [
+    '127.0.0.1%secret.example.com', '::1%secret.example.com', '::1%lo',
+    '[::1]', '[127.0.0.1]', '[::1', '::1]', 'localhost.', 'secret.localhost', 'example.com',
+  ]) {
+    assert.equal(lookupAllowed(host), false, host);
+  }
 });
 
 test('agent environments never carry the switch', () => {
@@ -116,21 +134,23 @@ test('helper processes run in an empty network namespace unless explicitly exemp
   const host = readlinkSync('/proc/self/ns/net');
   const result = run(`${PRELUDE}
     const cp = require('child_process');
+    const { NETWORK_EXEMPT } = require('./src/network-guard');
     const ns = "readlink /proc/self/ns/net";
     out.execFileSync = cp.execFileSync('sh', ['-c', ns], { encoding: 'utf8' }).trim();
     out.execSync = cp.execSync(ns, { encoding: 'utf8' }).trim();
     out.spawnSync = cp.spawnSync('readlink', ['/proc/self/ns/net'], { encoding: 'utf8' }).stdout.trim();
     out.shellOption = cp.spawnSync(ns, { shell: true, encoding: 'utf8' }).stdout.trim();
     out.uid = cp.execFileSync('id', ['-u'], { encoding: 'utf8' }).trim();
-    out.exempt = cp.spawnSync('readlink', ['/proc/self/ns/net'], { encoding: 'utf8', [Symbol.for('clideck.networkExempt')]: 'test' }).stdout.trim();
-    out.badExempt = cp.spawnSync('readlink', ['/proc/self/ns/net'], { encoding: 'utf8', [Symbol.for('clideck.networkExempt')]: '' }).stdout.trim();
+    out.exempt = cp.spawnSync('readlink', ['/proc/self/ns/net'], { encoding: 'utf8', [NETWORK_EXEMPT]: 'test' }).stdout.trim();
+    out.badExempt = cp.spawnSync('readlink', ['/proc/self/ns/net'], { encoding: 'utf8', [NETWORK_EXEMPT]: '' }).stdout.trim();
+    out.forgedExempt = cp.spawnSync('readlink', ['/proc/self/ns/net'], { encoding: 'utf8', [Symbol.for('clideck.networkExempt')]: 'forged' }).stdout.trim();
     cp.execFile('readlink', ['/proc/self/ns/net'], (e, stdout) => {
       out.execFile = String(stdout).trim();
       const forked = cp.spawnSync(process.execPath, ['-e', "console.log('x')"], { encoding: 'utf8' });
       out.nodeChild = forked.status;
       console.log(JSON.stringify(out));
     });`);
-  for (const key of ['execFileSync', 'execSync', 'spawnSync', 'shellOption', 'execFile', 'badExempt']) {
+  for (const key of ['execFileSync', 'execSync', 'spawnSync', 'shellOption', 'execFile', 'badExempt', 'forgedExempt']) {
     assert.match(result[key], /^net:\[\d+\]$/, key);
     assert.notEqual(result[key], host, `${key} must not share the engine's network namespace`);
   }
@@ -263,4 +283,103 @@ test('startup self-tests are silent', { skip: !linux }, () => {
     { cwd: root, encoding: 'utf8', timeout: 30_000, env: { ...process.env, CLIDECK_OFFLINE: '1' } });
   assert.equal(out.status, 0, out.stderr);
   assert.doesNotMatch(out.stderr, /blocked/, 'the self-test probe is expected to be blocked and must not be reported');
+});
+
+test('hardening: DNS exfil strings, Worker execArgv bypass, fork NODE_OPTIONS, UDP multicast, lookupService guard, relative cwd', { skip: !linux }, () => {
+  const host = readlinkSync('/proc/self/ns/net');
+  const result = run(`${PRELUDE}
+    const { writeFileSync, chmodSync, mkdtempSync, rmSync } = require('fs');
+    const { join } = require('path');
+    const { pathToFileURL } = require('url');
+    const os = require('os');
+    const cp = require('child_process');
+    const dns = require('dns');
+    const dgram = require('dgram');
+    const { Worker } = require('worker_threads');
+    const preload = join(process.cwd(), 'src', 'network-guard-preload.js');
+    const dir = mkdtempSync(join(os.tmpdir(), 'guard-harden-'));
+    const earlyScript = join(dir, 'early.js');
+    writeFileSync(earlyScript, "globalThis.__earlyBlocked = false; try { require('dns').lookup('example.com', (e) => {}); } catch {} const s = require('net').connect(9, '192.0.2.1'); s.on('error', e => { globalThis.__earlyCode = e.code; });");
+    const forkEarly = join(dir, 'fork-early.js');
+    writeFileSync(forkEarly, "globalThis.__ranNodeOptions = true;");
+    const forkChild = join(dir, 'fork-child.js');
+    writeFileSync(forkChild, "process.send({ nodeOptions: process.env.NODE_OPTIONS || null, ran: Boolean(globalThis.__ranNodeOptions) }, () => process.exit(0));");
+    const relScript = join(dir, 'rel.sh');
+    writeFileSync(relScript, "#!/bin/sh\\nreadlink /proc/self/ns/net\\n");
+    chmodSync(relScript, 0o755);
+
+    (async () => {
+      // 1. Crafted DNS exfiltration strings must be blocked before getaddrinfo.
+      out.dnsPercent4 = await settle(dns.promises.lookup('127.0.0.1%secret.example.com'));
+      out.dnsPercent6 = await settle(dns.promises.lookup('::1%secret.example.com'));
+      out.dnsBracket = await settle(dns.promises.lookup('[::1]'));
+      out.dnsDot = await settle(dns.promises.lookup('localhost.'));
+
+      // 2. Worker execArgv bypasses: -- before --require, or another -r before preload.
+      const runWorker = (execArgv, code) => new Promise((resolve, reject) => {
+        const w = new Worker(code, { eval: true, execArgv });
+        w.once('message', resolve);
+        w.once('error', reject);
+      });
+      out.workerDashDash = await runWorker(
+        ['--', '--require', preload],
+        "const s=require('net').connect(9,'192.0.2.1');s.on('error',e=>require('worker_threads').parentPort.postMessage(e.code));"
+      );
+      out.workerEarlyRequire = await runWorker(
+        ['-r', earlyScript, '-r', preload],
+        "setTimeout(() => require('worker_threads').parentPort.postMessage(globalThis.__earlyCode || 'none'), 30);"
+      );
+
+      // 3. fork() strips NODE_OPTIONS both from explicit env and inherited process.env.
+      process.env.NODE_OPTIONS = '--require ' + forkEarly;
+      out.forkExplicitEnv = await new Promise((resolve) => {
+        const c = cp.fork(forkChild, [], { env: { NODE_OPTIONS: '--require ' + forkEarly } });
+        c.once('message', resolve);
+      });
+      out.forkInheritedEnv = await new Promise((resolve) => {
+        const c = cp.fork(forkChild, []);
+        c.once('message', resolve);
+      });
+      delete process.env.NODE_OPTIONS;
+
+      // 4. Relative executable path resolved against options.cwd (string and URL) and missing PATH fallback.
+      out.relStrCwd = cp.spawnSync('./rel.sh', [], { cwd: dir, encoding: 'utf8' }).stdout.trim();
+      out.relUrlCwd = cp.spawnSync('./rel.sh', [], { cwd: pathToFileURL(dir), encoding: 'utf8' }).stdout.trim();
+      out.noPathFallback = cp.spawnSync('true', [], { env: {} }).status;
+
+      // 5. UDP multicast membership is blocked.
+      out.udpMulticast = await new Promise((resolve) => {
+        const sock = dgram.createSocket('udp4');
+        sock.bind(0, '127.0.0.1', () => {
+          let addCode = 'allowed', ssmCode = 'allowed';
+          try { sock.addMembership('224.0.0.251'); } catch (e) { addCode = e.code; }
+          try { sock.addSourceSpecificMembership('192.0.2.1', '232.0.0.1'); } catch (e) { ssmCode = e.code; }
+          sock.close();
+          resolve({ addCode, ssmCode });
+        });
+      });
+
+      // 6. lookupService with non-function callback raises Node's own TypeError synchronously.
+      try { dns.lookupService('192.0.2.1', 80, null); out.badLookupService = 'no-throw'; }
+      catch (e) { out.badLookupService = e.code || e.name; }
+
+      rmSync(dir, { recursive: true, force: true });
+      console.log(JSON.stringify(out));
+    })().catch(e => { rmSync(dir, { recursive: true, force: true }); console.error(e); process.exit(1); });`);
+
+  for (const key of ['dnsPercent4', 'dnsPercent6', 'dnsBracket', 'dnsDot']) {
+    assert.equal(result[key].code, 'ECLIDECKOFFLINE', key);
+  }
+  assert.equal(result.workerDashDash, 'EACCES');
+  assert.equal(result.workerEarlyRequire, 'EACCES', 'preload must run before any caller -r module');
+  assert.deepEqual(result.forkExplicitEnv, { nodeOptions: null, ran: false });
+  assert.deepEqual(result.forkInheritedEnv, { nodeOptions: null, ran: false });
+  assert.match(result.relStrCwd, /^net:\[\d+\]$/);
+  assert.notEqual(result.relStrCwd, host);
+  assert.match(result.relUrlCwd, /^net:\[\d+\]$/);
+  assert.notEqual(result.relUrlCwd, host);
+  assert.equal(result.noPathFallback, 0, 'env without PATH falls back to /usr/bin:/bin');
+  assert.equal(result.udpMulticast.addCode, 'EACCES');
+  assert.equal(result.udpMulticast.ssmCode, 'EACCES');
+  assert.equal(result.badLookupService, 'ERR_INVALID_ARG_TYPE');
 });

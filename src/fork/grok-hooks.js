@@ -1,4 +1,5 @@
-const { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } = require('fs');
+const { randomUUID } = require('crypto');
+const { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } = require('fs');
 const { dirname, join } = require('path');
 
 // Stop is on the turn path: the helper must exit 0. Grok exit 2 blocks the stop.
@@ -27,19 +28,23 @@ function extractQuotedPath(command, needle) {
   return '';
 }
 
+function parseHookSuffix(command, helperPath) {
+  const normalizedCommand = String(command || '').replace(/\\/g, '/');
+  const normalizedPath = helperPath.replace(/\\/g, '/');
+  const quotedIdx = normalizedCommand.indexOf(`"${normalizedPath}"`);
+  if (quotedIdx < 0) return null;
+  return normalizedCommand.slice(quotedIdx + normalizedPath.length + 2).trim().split(/\s+/).filter(Boolean);
+}
+
 function hasExistingHook(arr, port, route, matcher) {
   return !!arr?.some(entry => {
     if (matcher && entry.matcher !== matcher) return false;
     return entry.hooks?.some(hook => {
-      if (!hook.command?.includes('grok-hook.js') || !hook.command?.includes(` ${route}`)) return false;
+      if (!hook.command?.includes('grok-hook.js')) return false;
       const helperPath = extractQuotedPath(hook.command, 'grok-hook.js');
       if (!helperPath || !existsSync(helperPath)) return false;
-      const command = String(hook.command).replace(/\\/g, '/');
-      const normalizedPath = helperPath.replace(/\\/g, '/');
-      const quotedIdx = command.indexOf(`"${normalizedPath}"`);
-      if (quotedIdx < 0) return false;
-      const suffix = command.slice(quotedIdx + normalizedPath.length + 2).trim().split(/\s+/);
-      return suffix[0] === String(port) && suffix[1] === route;
+      const suffix = parseHookSuffix(hook.command, helperPath);
+      return Boolean(suffix && suffix[0] === String(port) && suffix[1] === route);
     });
   });
 }
@@ -93,9 +98,21 @@ function complete(configRoot) {
     return entry.hooks?.some(hook => {
       const path = extractQuotedPath(hook.command, 'grok-hook.js');
       const node = String(hook.command || '').match(/^"([^"]+)"/)?.[1];
-      return path && node && existsSync(node) && existsSync(path) && new RegExp(`\\s${route}(?:\\s|$)`).test(hook.command);
+      if (!path || !node || !existsSync(node) || !existsSync(path)) return false;
+      const suffix = parseHookSuffix(hook.command, path);
+      return Boolean(suffix && /^\d+$/.test(suffix[0]) && suffix[1] === route);
     });
   }));
+}
+
+function writeAtomicJson(path, settings) {
+  mkdirSync(dirname(path), { recursive: true });
+  let mode = 0o600;
+  try { mode = statSync(path).mode & 0o777; } catch {}
+  const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  writeFileSync(tempPath, JSON.stringify(settings, null, 2) + '\n', { mode });
+  try { chmodSync(tempPath, mode); } catch {}
+  renameSync(tempPath, path);
 }
 
 function withoutCliDeckHooks(entries) {
@@ -131,8 +148,7 @@ function install(configRoot, port, options = {}) {
     if (!has(hooks[event], event, route)) hooks[event] = [...hooks[event], clideckHook(event, route)];
   }
   settings.hooks = hooks;
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(settings, null, 2) + '\n');
+  writeAtomicJson(path, settings);
   return { success: true, message: `Added CliDeck hooks to ${path}` };
 }
 
@@ -145,7 +161,7 @@ function remove(configRoot) {
   if (!existsSync(path)) return { success: true, message: 'No config file to clean' };
   if (!settings.hooks) return { success: true, message: 'No hooks to remove' };
 
-  for (const event of Object.keys(EVENTS)) {
+  for (const event of Object.keys(settings.hooks)) {
     const arr = settings.hooks[event];
     if (!arr) continue;
     settings.hooks[event] = withoutCliDeckHooks(arr);
@@ -155,7 +171,7 @@ function remove(configRoot) {
   if (!Object.keys(settings).length) {
     unlinkSync(path);
   } else {
-    writeFileSync(path, JSON.stringify(settings, null, 2) + '\n');
+    writeAtomicJson(path, settings);
   }
   return { success: true, message: `Removed CliDeck hooks from ${path}` };
 }

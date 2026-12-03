@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require('fs');
+const { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } = require('fs');
 const { tmpdir } = require('os');
 const { dirname, join } = require('path');
 const grokHooks = require('../../src/fork/grok-hooks');
@@ -67,4 +67,33 @@ test('Grok setup and removal preserve unrelated hooks sharing an entry', t => {
  const settings=JSON.parse(readFileSync(path,'utf8'));settings.hooks.Stop[0].hooks.push({type:'command',command:'keep-this-hook'});writeFileSync(path,JSON.stringify(settings));
  grokHooks.install(root,4001,{helperPath});grokHooks.remove(root);
  assert.deepEqual(JSON.parse(readFileSync(path,'utf8')).hooks.Stop,[{hooks:[{type:'command',command:'keep-this-hook'}]}]);
+});
+
+test('Grok complete() checks suffix args after grok-hook.js, install writes atomically with 0600, and remove scans all hook keys', t => {
+ const root = mkdtempSync(join(tmpdir(), 'clideck-grok-suffix-'));
+ t.after(() => rmSync(root, { recursive: true, force: true }));
+ const trickyDir = join(root, 'my stop dir');
+ mkdirSync(trickyDir, { recursive: true });
+ const trickyHelper = join(trickyDir, 'grok-hook.js');
+ writeFileSync(trickyHelper, '#!/usr/bin/env node\n');
+
+ grokHooks.install(root, 4000, { helperPath: trickyHelper });
+ const path = grokHooks.configPath(root);
+ assert.equal(statSync(path).mode & 0o777, 0o600);
+ assert.deepEqual(readdirSync(dirname(path)).filter(name => name.endsWith('.tmp')), []);
+ assert.equal(grokHooks.complete(root), true);
+
+ // Replace Stop's suffix route with a wrong route; "stop" inside the path must not fool complete().
+ const settings = JSON.parse(readFileSync(path, 'utf8'));
+ settings.hooks.Stop[0].hooks[0].command = `"${process.execPath}" "${trickyHelper}" 4000 wrong-route`;
+ writeFileSync(path, JSON.stringify(settings));
+ assert.equal(grokHooks.complete(root), false);
+
+ // remove() cleans CliDeck hooks from unknown/legacy event keys too, matching hasAny().
+ settings.hooks.LegacyEvent = [{ hooks: [{ type: 'command', command: `"${process.execPath}" "${trickyHelper}" 4000 legacy` }] }];
+ writeFileSync(path, JSON.stringify(settings));
+ assert.equal(grokHooks.hasAny(root), true);
+ grokHooks.remove(root);
+ assert.equal(grokHooks.hasAny(root), false);
+ assert.equal(existsSync(path), false);
 });

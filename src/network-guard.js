@@ -24,7 +24,7 @@
 const ENV = 'CLIDECK_OFFLINE';
 const MONITORS_ENV = 'CLIDECK_OFFLINE_ALLOW_MONITORS';
 const STRIP_FROM_AGENTS = [ENV, MONITORS_ENV];
-const NETWORK_EXEMPT = Symbol.for('clideck.networkExempt');
+const NETWORK_EXEMPT = Symbol('clideck.networkExempt');
 const PRELOAD = require('path').join(__dirname, 'network-guard-preload.js');
 const NAMESPACE_ARGS = ['--user', '--map-current-user', '--net', '--'];
 const BLOCKED_CODE = 'ECLIDECKOFFLINE';
@@ -44,15 +44,26 @@ function parseOffline(value) {
   return { offline: true, warning: `${ENV}=${JSON.stringify(String(value))} is not a recognised value; treating it as on.` };
 }
 
+function isLoopbackIpv6(value) {
+  const base = value.replace(/%[^%]+$/, '');
+  if (base === '::1' || base === '0:0:0:0:0:0:0:1') return true;
+  const mapped = value.match(/^(?:0:0:0:0:0:ffff:|::ffff:)(127\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+  return Boolean(mapped && require('net').isIPv4(mapped[1]));
+}
+
 function isLoopbackIp(address) {
-  const value = String(address || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/%.*$/, '');
-  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value)) return true;
-  if (value === '::1' || value === '0:0:0:0:0:0:0:1') return true;
-  return /^(?:0:0:0:0:0:ffff:|::ffff:)127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value);
+  const value = String(address || '').toLowerCase();
+  if (value.startsWith('[') && value.endsWith(']')) {
+    return isLoopbackIpv6(value.slice(1, -1));
+  }
+  if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value)) {
+    return require('net').isIPv4(value);
+  }
+  return isLoopbackIpv6(value);
 }
 
 function isLocalName(hostname) {
-  const value = String(hostname || '').toLowerCase().replace(/\.$/, '');
+  const value = String(hostname || '').toLowerCase();
   // Exactly `localhost`: subdomains of .localhost can reach an upstream resolver on hosts without
   // systemd-resolved or nss-myhostname.
   return value === 'localhost' || isLoopbackIp(value);
@@ -60,8 +71,11 @@ function isLocalName(hostname) {
 
 // A lookup of an IP literal never leaves the process (and covers wildcard binds such as 0.0.0.0);
 // where such an address may connect is decided at the socket layer.
+// Zero stripping here: crafted strings with `%zone`, brackets, or trailing dots never reach getaddrinfo.
 function lookupAllowed(hostname) {
-  return require('net').isIP(String(hostname || '').replace(/^\[|\]$/g, '')) !== 0 || isLocalName(hostname);
+  const value = String(hostname || '');
+  if (value.includes('%')) return false;
+  return require('net').isIP(value) !== 0 || value.toLowerCase() === 'localhost';
 }
 
 function report(kind, target) {
@@ -105,6 +119,14 @@ function patchSockets() {
         report('UDP datagram to', `${args[4]}:${args[3]}`); return UV_EACCES;
       }
       return original.apply(this, args);
+    };
+  }
+  for (const name of ['addMembership', 'addSourceSpecificMembership']) {
+    if (typeof UDP.prototype[name] !== 'function') continue;
+    UDP.prototype[name] = function guardedUdpMulticast(address, ...rest) {
+      const target = name === 'addSourceSpecificMembership' ? `${address}->${rest[0]}` : String(address);
+      report('UDP multicast membership for', target);
+      return UV_EACCES;
     };
   }
 }
@@ -151,6 +173,7 @@ function patchDns() {
   });
   const lookupService = dns.lookupService;
   dns.lookupService = function guardedLookupService(address, port, callback) {
+    if (typeof callback !== 'function') return lookupService.call(this, address, port, callback);
     if (!isLoopbackIp(address)) { process.nextTick(callback, offlineError('reverse lookup for', `${address}:${port}`)); return; }
     return lookupService.call(this, address, port, callback);
   };
@@ -209,14 +232,10 @@ function patchWorkers() {
   }
 }
 
-// The preload counts only as an adjacent `--require <path>` pair.
+// The preload counts only when it is at position 0, before any other `-r` or `--` separator.
 function hasPreload(execArgv) {
-  for (let index = 0; index < execArgv.length; index += 1) {
-    const value = execArgv[index];
-    if ((value === '--require' || value === '-r') && execArgv[index + 1] === PRELOAD) return true;
-    if (value === `--require=${PRELOAD}`) return true;
-  }
-  return false;
+  return ((execArgv[0] === '--require' || execArgv[0] === '-r') && execArgv[1] === PRELOAD)
+    || execArgv[0] === `--require=${PRELOAD}`;
 }
 
 function exemptReason(options) {
@@ -245,15 +264,25 @@ function shellOf(options) {
   return typeof options?.shell === 'string' && options.shell ? options.shell : '/bin/sh';
 }
 
-function findExecutable(name, pathValue) {
+function resolveCwd(cwd) {
+  if (!cwd) return process.cwd();
+  if (cwd instanceof URL) return require('url').fileURLToPath(cwd);
+  return String(cwd);
+}
+
+function findExecutable(name, pathValue, cwd) {
   const { accessSync, statSync, constants } = require('fs');
   const { join, isAbsolute, resolve } = require('path');
   const usable = candidate => {
     try { accessSync(candidate, constants.X_OK); return statSync(candidate).isFile(); } catch { return false; }
   };
-  if (String(name).includes('/')) return usable(isAbsolute(name) ? name : resolve(name)) ? name : '';
+  const target = String(name);
+  if (target.includes('/')) {
+    const resolved = isAbsolute(target) ? target : resolve(resolveCwd(cwd), target);
+    return usable(resolved) ? resolved : '';
+  }
   for (const directory of String(pathValue || '').split(':')) {
-    if (directory && usable(join(directory, name))) return join(directory, name);
+    if (directory && usable(join(directory, target))) return join(directory, target);
   }
   return '';
 }
@@ -267,8 +296,10 @@ function namespaced(file, list, options) {
     const { shell: _shell, ...rest } = options;
     return { file: state.unshare, list: [...NAMESPACE_ARGS, shellOf(options), '-c', [file, ...list].join(' ')], options: rest };
   }
-  const pathValue = options?.env ? options.env.PATH : process.env.PATH;
-  const target = findExecutable(String(file), pathValue);
+  const pathValue = options?.env
+    ? (options.env.PATH !== undefined ? options.env.PATH : '/usr/bin:/bin')
+    : process.env.PATH;
+  const target = findExecutable(String(file), pathValue, options?.cwd);
   if (!target) {
     const env = { ...(options?.env || process.env), PATH: NO_PATH };
     return { file: String(file).includes('/') ? `${NO_PATH}/${require('path').basename(String(file))}` : file, list, options: { ...options, env } };
@@ -325,7 +356,12 @@ function patchChildProcess() {
     }
     const execArgv = inheritedExecArgv(options?.execArgv);
     if (!hasPreload(execArgv)) execArgv.unshift('--require', PRELOAD);
-    return original.fork.call(this, modulePath, args, { ...withoutExemption(options), execArgv });
+    const cleanOptions = withoutExemption(options);
+    const env = { ...(cleanOptions?.env || process.env) };
+    for (const key of Object.keys(env)) {
+      if (key.toUpperCase() === 'NODE_OPTIONS') delete env[key];
+    }
+    return original.fork.call(this, modulePath, args, { ...cleanOptions, env, execArgv });
   };
 }
 
@@ -333,29 +369,32 @@ function selfTest() {
   const failures = [];
   state.selfTesting = true;   // the probe below is expected to be blocked; don't report it
   try {
-    const { TCP, TCPConnectWrap, constants } = process.binding('tcp_wrap');
-    const handle = new TCP(constants.SOCKET);
-    const result = handle.connect(new TCPConnectWrap(), '192.0.2.1', 9);
-    handle.close();
-    if (result !== UV_EACCES) failures.push('TCP connects are not intercepted');
-  } catch (error) { failures.push(`TCP self-test failed: ${error.message}`); }
-  try {
-    const { UDP } = process.binding('udp_wrap');
-    if (UDP.prototype.send.name !== 'guardedUdpSend') failures.push('UDP sends are not intercepted');
-  } catch (error) { failures.push(`UDP self-test failed: ${error.message}`); }
-  if (require('dns').lookup.name !== 'guardedLookup' || process.binding('cares_wrap').getaddrinfo.name !== 'guardedGetaddrinfo') {
-    failures.push('DNS lookups are not intercepted');
-  }
-  if (require('worker_threads').Worker.name !== 'GuardedWorker') failures.push('worker threads are not guarded');
-  if (require('worker_threads').isMainThread) {
-    if (process.platform !== 'linux') failures.push('helper-process isolation needs Linux network namespaces');
-    else {
-      const probe = state.unshare ? state.originalSpawnSync(state.unshare, [...NAMESPACE_ARGS, '/bin/true'], { stdio: 'ignore', timeout: 5000 }) : { status: -1 };
-      if (probe.status !== 0) failures.push('`unshare --user --map-current-user --net` is unavailable, so helper processes cannot be isolated');
+    try {
+      const { TCP, TCPConnectWrap, constants } = process.binding('tcp_wrap');
+      const handle = new TCP(constants.SOCKET);
+      const result = handle.connect(new TCPConnectWrap(), '192.0.2.1', 9);
+      handle.close();
+      if (result !== UV_EACCES) failures.push('TCP connects are not intercepted');
+    } catch (error) { failures.push(`TCP self-test failed: ${error.message}`); }
+    try {
+      const { UDP } = process.binding('udp_wrap');
+      if (UDP.prototype.send.name !== 'guardedUdpSend') failures.push('UDP sends are not intercepted');
+    } catch (error) { failures.push(`UDP self-test failed: ${error.message}`); }
+    if (require('dns').lookup.name !== 'guardedLookup' || process.binding('cares_wrap').getaddrinfo.name !== 'guardedGetaddrinfo') {
+      failures.push('DNS lookups are not intercepted');
     }
-    if (require('child_process').spawn.name !== 'guardedFileSpawn') failures.push('child processes are not guarded');
+    if (require('worker_threads').Worker.name !== 'GuardedWorker') failures.push('worker threads are not guarded');
+    if (require('worker_threads').isMainThread) {
+      if (process.platform !== 'linux') failures.push('helper-process isolation needs Linux network namespaces');
+      else {
+        const probe = state.unshare ? state.originalSpawnSync(state.unshare, [...NAMESPACE_ARGS, '/bin/true'], { stdio: 'ignore', timeout: 5000 }) : { status: -1 };
+        if (probe.status !== 0) failures.push('`unshare --user --map-current-user --net` is unavailable, so helper processes cannot be isolated');
+      }
+      if (require('child_process').spawn.name !== 'guardedFileSpawn') failures.push('child processes are not guarded');
+    }
+  } finally {
+    state.selfTesting = false;
   }
-  state.selfTesting = false;
   if (failures.length) {
     throw new Error(`${ENV} is set, but offline mode could not be enforced: ${failures.join('; ')}. CliDeck did not start.`);
   }
@@ -400,7 +439,7 @@ const OFFLINE_CSP = [
 
 module.exports = {
   ENV, MONITORS_ENV, NETWORK_EXEMPT, BLOCKED_CODE, OFFLINE_CSP,
-  install, offline, parseOffline, isLoopbackIp, isLocalName, stripAgentEnv,
+  install, offline, parseOffline, isLoopbackIp, isLocalName, lookupAllowed, stripAgentEnv,
   monitorsAllowed: () => state.allowMonitors,
   status: () => ({ offline: state.offline, installed: state.installed, allowMonitors: state.allowMonitors }),
 };

@@ -1,6 +1,8 @@
+const { timingSafeEqual } = require('crypto');
 const { homedir } = require('os');
 const { join } = require('path');
 const { openSync, readSync, fstatSync, closeSync } = require('fs');
+const { isAllowedWebSocketOrigin, isLoopbackAddress } = require('../security');
 const hooks = require('./grok-hooks');
 const { watchGrokContext } = require('./grok-context');
 const { AGENT_SESSION_GUIDE } = require('../agent-session-guide');
@@ -88,16 +90,28 @@ function acceptGrokSessionStart(session, id) {
   return true;
 }
 
+function tokensMatch(actual, expected) {
+  if (typeof actual !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const left = Buffer.from(actual);
+  const right = Buffer.from(expected);
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
 async function handleLegacyHook(server, req, res, route, readJson) {
-  if (!require('../security').isAllowedWebSocketOrigin(req.headers.origin, req.headers.host, server.host)) { res.writeHead(403).end(); return; }
+  if (!isLoopbackAddress(req.socket?.remoteAddress)
+    || !isAllowedWebSocketOrigin(req.headers.origin, req.headers.host, server.host)) {
+    res.writeHead(403).end();
+    return;
+  }
   try {
     const envelope = await readJson(req);
     const session = server.sessions.get(envelope.clideck_id);
     if (!session || session.closed || session.provider.id !== 'grok') { res.writeHead(404).end(); return; }
     const launch = req.headers['x-clideck-launch'];
-    if (launch !== session.hookToken) { res.writeHead(204).end(); return; }
+    if (!tokensMatch(launch, session.hookToken)) { res.writeHead(204).end(); return; }
     let raw = {};
     try { raw = JSON.parse(envelope.payload || '{}'); } catch {}
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) raw = {};
     if (raw.subagentType || raw.subagent_type) { res.writeHead(204).end(); return; }
     const id = String(envelope.session_id || raw.sessionId || raw.session_id || '').trim();
     if (route === 'session-start') {
@@ -106,13 +120,15 @@ async function handleLegacyHook(server, req, res, route, readJson) {
       res.writeHead(204).end(); return;
     }
     const path = transcriptPath(session.cwd, id, session.launchOptions.grokConfigRoot);
+    const reason = String(envelope.reason || raw.reason || '').trim();
     const assistant = route === 'stop'
-      ? (raw.last_assistant_message || raw.lastAssistantMessage || latestReply(path))
+      ? (raw.last_assistant_message || raw.lastAssistantMessage || (!reason || reason === 'end_turn' ? latestReply(path) : ''))
       : '';
     const payload = { ...raw, ...envelope, session_id: id, transcript_path: path, last_assistant_message: assistant };
+    const metadata = grokProvider.resumeMetadata(payload);
+    server.archive?.hook?.(session, route, payload, metadata);
     session.handleHook(route, payload);
     if (id && (!session.resumeHandle || id === session.resumeHandle)) {
-      const metadata = grokProvider.resumeMetadata(payload);
       session.recordResumeMetadata(metadata);
       server.persistence.recordResumeMetadata(session.id, metadata);
     }

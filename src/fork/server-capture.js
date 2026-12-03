@@ -4,6 +4,7 @@ const { installScrollbackPreservation } = require(require('../static').publicFil
 const { Terminal } = require('@xterm/headless');
 const { SerializeAddon } = require('@xterm/addon-serialize');
 const { requireTerminalSize } = require('./terminal-size');
+const { trimUtf8Prefix } = require('./replay-ring');
 
 const SCROLLBACK_LINES = 5000;
 const MENU_LINES = 80;
@@ -41,10 +42,14 @@ class ServerCapture {
     this.sourcePaused = false;
     this.writePasses = 0;
     this.disposed = false;
+    this.suppressRepliesUntilSeq = 0;
     this.onReply = typeof onReply === 'function' ? onReply : () => {};
     this.onPause = typeof onPause === 'function' ? onPause : () => {};
     this.onResume = typeof onResume === 'function' ? onResume : () => {};
-    this.replyDisposable = this.terminal.onData(data => this.onReply(data));
+    this.replyDisposable = this.terminal.onData(data => {
+      if (this.processedSeq < this.suppressRepliesUntilSeq) return;
+      this.onReply(data);
+    });
   }
 
   _pauseIfNeeded() {
@@ -99,8 +104,18 @@ class ServerCapture {
       return;
     }
 
+    if (first.type === 'noop') {
+      if (!this.disposed) this.processedSeq = Math.max(this.processedSeq, first.atSeq);
+      this.processedOperation = Math.max(this.processedOperation, first.operation);
+      this._resolveWaiters();
+      this._scheduleDrain();
+      return;
+    }
+
     const writes = [first];
-    while (this.queue[0]?.type === 'write') writes.push(this.queue.shift());
+    while (this.queue[0]?.type === 'write' && this.queue[0].suppressReplies === first.suppressReplies) {
+      writes.push(this.queue.shift());
+    }
     const data = writes.length === 1 ? first.data : writes.map(item => item.data).join('');
     const bytes = writes.reduce((total, item) => total + item.bytes, 0);
     const atSeq = writes[writes.length - 1].atSeq;
@@ -140,31 +155,40 @@ class ServerCapture {
     });
   }
 
-  write(data, atSeq) {
+  write(data, atSeq, { suppressReplies = false } = {}) {
     if (this.disposed) return Promise.resolve(false);
     const text = String(data || '');
     const targetSeq = Number(atSeq);
     if (!Number.isSafeInteger(targetSeq) || targetSeq < this.enqueuedSeq) {
       return Promise.reject(new RangeError('capture writes must have monotonic sequence numbers'));
     }
+    const suppress = Boolean(suppressReplies);
+    if (suppress) this.suppressRepliesUntilSeq = Math.max(this.suppressRepliesUntilSeq, targetSeq);
     this.enqueuedSeq = targetSeq;
     if (text) {
       const bytes = Buffer.byteLength(text);
       const operation = ++this.enqueuedOperation;
       const last = this.queue[this.queue.length - 1];
-      if (last?.type === 'write') {
+      if (last?.type === 'write' && last.suppressReplies === suppress) {
         last.data += text;
         last.bytes += bytes;
         last.atSeq = targetSeq;
         last.operation = operation;
       } else {
-        this.queue.push({ type: 'write', data: text, bytes, atSeq: targetSeq, operation });
+        this.queue.push({ type: 'write', data: text, bytes, atSeq: targetSeq, operation, suppressReplies: suppress });
       }
       this.queuedBytes += bytes;
       this._pauseIfNeeded();
-    } else {
+    } else if (!this.processing && this.queue.length === 0) {
       this.processedSeq = Math.max(this.processedSeq, targetSeq);
       this._resolveWaiters();
+    } else {
+      const last = this.queue[this.queue.length - 1];
+      if (last) last.atSeq = Math.max(last.atSeq, targetSeq);
+      else {
+        const operation = ++this.enqueuedOperation;
+        this.queue.push({ type: 'noop', atSeq: targetSeq, operation });
+      }
     }
     this._scheduleDrain();
     return this.barrier(targetSeq);
@@ -218,7 +242,33 @@ class ServerCapture {
           rows: this.terminal.rows,
         };
       }
-      if (scrollback === 0) throw new Error('terminal snapshot exceeds 1 MiB without scrollback');
+      if (scrollback === 0) {
+        const suffix = '\x1b[?1006l\x1b[?1016l' + mouseMode;
+        const prefix = '\x1b[0m';
+        const buffer = this.terminal.buffer.active;
+        const startRow = Math.max(0, buffer.length - this.terminal.rows);
+        const viewportLines = [];
+        for (let index = startRow; index < buffer.length; index += 1) {
+          const line = buffer.getLine(index);
+          if (line) viewportLines.push(line.translateToString(true));
+        }
+        let plain = viewportLines.join('\r\n');
+        const budget = MAX_SNAPSHOT_BYTES - Buffer.byteLength(prefix) - Buffer.byteLength(suffix);
+        const plainBytes = Buffer.byteLength(plain);
+        if (plainBytes > budget) {
+          plain = trimUtf8Prefix(plain, plainBytes - budget).data;
+        }
+        const fallback = prefix + plain + suffix;
+        return {
+          data: fallback,
+          bytes: Buffer.byteLength(fallback),
+          scrollback: 0,
+          truncated: true,
+          atSeq: this.processedSeq,
+          cols: this.terminal.cols,
+          rows: this.terminal.rows,
+        };
+      }
       scrollback = Math.floor(scrollback / 2);
     }
   }

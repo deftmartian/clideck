@@ -2,7 +2,7 @@
 
 The maintenance record for the fork: what it changes and why, what to check when
 rebasing onto the next upstream release, how to verify, and the deployment
-boundary. The fork is `2.7.0-fork.10` on upstream `6bf390a` (CliDeck 2.7.0, tag
+boundary. The fork is `2.7.0-fork.11` on upstream `6bf390a` (CliDeck 2.7.0, tag
 `v2.7.0`). The v2 engine and plugin SDK replace v1; Autopilot is retired.
 
 ## Rebasing onto a new upstream release
@@ -23,6 +23,76 @@ Always commit `public/`: a package cannot restore client sources or tests.
    and packaging", then add a release entry here and update the hotspots.
 
 ## Releases
+
+### 2.7.0-fork.11
+
+- **Tab groups.** A session's pane holds up to three groups of tabs in one row,
+  each with its own strip, active tab and divider-set width; any tab, the agent
+  terminal included, moves by tab menu or `Ctrl+Alt+\`, `Ctrl+Alt+.` cycles
+  focus. Tab bodies are never re-parented, so previews do not reload and xterm
+  does not remount. One group renders upstream's DOM exactly and stores
+  nothing. Layouts persist per browser and session; narrow panes and phones
+  merge groups for display only. Tabs also drag with the mouse: onto another
+  strip at a position, onto another group's body (its outer quarter makes a new
+  group on that side), or onto either half of the tab's own pane to split it
+  there, so one group splits by dragging a tab down and to a side. See "Tab
+  groups".
+- **`clideck show --split`** and the per-browser "Agent previews" setting
+  (`agent`, `beside`, `tab`). `split` rides the live `content.show` only, so
+  replay never repeats it; older engines and browsers ignore it. The agent
+  guide gains one sentence (5,760 → 5,950 of 7,168 bytes).
+- **Transport slots.** One socket streams `main` plus `side1`–`side3`, each with
+  its own cursor, snapshot and credit; `fork-v6` and slot-less clients are
+  unchanged, and `sessions.inventory` advertises `features:["slots"]`. A pane
+  that cannot be measured no longer claims the default 120×34. See "Transport
+  slots".
+- **Side shells.** Plain shells owned by an agent session, beside its terminal
+  on their own slots; capped at four, closed with the parent, resumed after an
+  engine restart, never sidebar sessions, left out of backups, the archive and
+  `clideck agents`. See "Side shells". Files also reopens into its saved group.
+- **Browser lanes repaired** (base of this release): browser-test `handleHttp`
+  wrappers return the promise, phone layouts wait for their connection signal,
+  draft uploads are expected in the attachment tray, and the terminal is fitted
+  before a subscribe claims the PTY size (the source of the `terminal-cursor`
+  flake). `test:browser:fork` gains `groups-browser` and
+  `side-shells-browser`.
+- **Transport, side-shell & drag hardening:** fixed false-positive `ack-stall`
+  resyncs after 30 s idle, snapshot sequence mismatch storms, duplicate
+  `transcript.cache` sends on connect, active-session resubscribe on
+  resume/restart, blank side shells on reload before `sessions.inventory`,
+  orphaned background side shells on tab close, stale reply injection during
+  shell history seed, xterm 6 query reply filters, and side-shell project
+  sync / `/ask` exclusion; oversized (>1 MiB) live captures fall back to a
+  bounded notice rather than resync-looping (clearing that viewport until new
+  output arrives). Unified `terminal-stream.js` + `terminal-slots.js` onto
+  `public/js/terminal-channel.js`, fixed stuck tab/divider/Terminal drags,
+  `Ctrl+Alt+.` into side shells and iframes, merged-column focus, reconnect
+  reset, idle `blurPoll`, polished drag visuals/markers, and decomposed
+  `fork-groups.js` under `public/js/groups/`.
+- **Audit & security hardening:**
+  - Plain shells and non-agent custom commands no longer trigger idle sound or
+    browser alerts (and hide Mute in the session menu); `session.close()`
+    clears `activityTimer`.
+  - Offline mode (`CLIDECK_OFFLINE`) closes DNS zone/bracket/dot bypasses,
+    `Worker`/`fork()` preload bypasses (`--`, `NODE_OPTIONS`), UDP multicast
+    joins, and forged global `Symbol.for('clideck.networkExempt')` calls
+    (replaced with a private exported `NETWORK_EXEMPT` symbol; code that can
+    `require('./network-guard')`, such as shipped plugins, can still read it).
+  - `claude-statusline.js` now reads user settings (`$CLAUDE_CONFIG_DIR/settings.json`)
+    only and runs asynchronously — project-level `.claude/settings*.json`
+    `statusLine` commands no longer run.
+  - Clipboard-image uploads (`/api/session/:id/clipboard-image`) and hook posts
+    (`/hooks/:id/:route`, `/hook/grok/*`) now require a loopback caller (matching
+    `/upload`, `/api/files`, and `/ask`), plus uniform `allowLocalApi`/`allowLocalHost`
+    checks, strict `Host` normalization, and `timingSafeEqual` hook tokens.
+    Same-machine proxies and tunnels are unaffected; a remote proxy connecting
+    directly to a non-loopback engine would be refused.
+  - CLI `--help` no longer runs destructive `config recover`/`worker cancel`;
+    shell-resume helpers moved to `src/fork/shells.js`; worker worktree/transcript
+    cleanup, Codex 4 MiB re-scan & async desktop env fixes; Files/drafts/mobile/
+    PWA/git-diff fixes; `test:backend` now runs `test/fork/*.test.js`; mobile
+    browser tests no longer write to `/tmp` by default.
+- ws 8.21.1 → 8.23.0 (GHSA-37g9-w4hg-h9qr)
 
 ### 2.7.0-fork.10
 
@@ -79,6 +149,26 @@ WebGL `0.20.0-beta.300` come from one xterm commit (`c58ea36`); keep them pinned
 together (stable 6.0 failed the mobile touch-drag regression). Files:
 `src/fork/`, `public/js/terminal-*.js`, `public/js/connection-status.js`.
 
+**Transport slots** (split-pane step 3; side shells use them). One socket can stream four
+terminals: `main` (the selected session; the only slot an older client uses,
+with exactly the old frames) plus `side1`–`side3`. Each slot has its own
+subscription, cursor, snapshot, acknowledgements and credit (main 128 KiB,
+side 64 KiB, so at most 320 KiB in flight under the shared 1 MiB high-water
+mark). Side-slot frames, acks and resync requests carry `slot`; a slot-less
+message means main, so `fork-v6` is unchanged and a slot-less unsubscribe
+still releases main. An unknown slot is refused (`invalid-slot`); a side slot
+cannot take a session another slot holds, and main takes one back
+(`slot-conflict`). Socket backpressure resynchronizes every subscribed slot;
+an ACK stall only its own slot. Side slots are freed on unsubscribe, session
+removal and socket close. `sessions.inventory` carries `features:["slots"]`;
+the browser (`public/js/terminal-slots.js`, `subscribe(sessionId, slot,
+sink)`) uses side slots only after seeing it, because an older engine would
+treat a side subscribe as main. Every subscribe fits its own pane first; a pane
+that cannot be measured (hidden behind a tab) subscribes with
+`claimResize:false` (only on an engine that advertises slots; an older one is
+claimed as before), and its first real resize claims the PTY when no other
+client owns its size.
+
 **Workers.** `clideck spawn --project … --wait` starts a dedicated worker,
 returns its first answer and closes it. At most three active; workers cannot
 spawn workers; `--worktree` keeps a Git worktree for review. `--command-id`
@@ -119,6 +209,74 @@ The read-only Git workspace (`plugins/git-diff`) embeds its theme/diff CSS: run
 rejects stale styles). Installable PWA with an offline page and a service-worker
 update banner. Files: `public/js/{fork-mobile,mobile-*,touch-ui,pwa}.js`.
 
+**Tab groups.** A session's pane holds 1–3 groups in one row, each with its own
+strip and active tab, sized by dividers; one group is focused (accent edge).
+Any tab, the agent terminal included, moves by dragging it (pointer events with
+capture; a drag leaves its strip 24 px to the sides or above, or 8 px down onto
+the pane: onto another strip at a position, another group's body or its outer
+quarter for a new group, or a half of the tab's own pane to split it on that
+side (the first 44 px under its own strip stay a reorder, never a split); a tab
+pulled straight down starts a drag too; nothing moves until the drop, which is
+one `moveTab`;
+off on phones, narrow panes and touch, where the menu remains), by its tab menu
+("Move to new group", "Move to group N", "Merge all groups"; also on a strip's
+empty area) or
+`Ctrl+Alt+\` (focused tab to a new group on the right; with the terminal
+focused, the latest document beside it). `Ctrl+Alt+.` focuses the next group.
+Tab bodies are never re-parented: `#pane-body` becomes a grid and a body only
+gets a `grid-column`, so previews do not reload and xterm does not remount. The
+terminal refits and takes focus on render only when its group is focused.
+Read-along and `getActiveViewerText(id)` follow any visible document; Cmd+W and
+the no-id snapshot follow the focused group. New content opens beside the
+terminal without taking focus; a file dropped on a strip opens in that group.
+An agent's live show (`reportErrors`) follows the per-browser Settings choice
+"Agent previews" (`localStorage["clideck.previewPlacement"]`): `agent`
+(default; one group opens a second group beside the terminal only for
+`--split`), `beside` (every agent show acts as `--split`) or `tab` (always the
+terminal's group; `--split` ignored). That second group is the agent's only
+layout effect: never from a replay, never past one group, never when the pane
+cannot show two, and it never takes focus. A covering preview re-shown with
+`--split` (same name, replaced in place) moves out beside the terminal. "Agent
+show" means the engine marked it `reportErrors`, which plugin payloads also
+carry (`server.js` `addPluginPayload` path), so under `beside` a plugin's
+content splits a one-group pane too.
+Each group needs 320 px: narrower panes and the mobile UI merge groups for
+display only. Layouts of two or more groups persist per browser and session in
+`localStorage["clideck.groups.v1:<sessionId>"]` (tab keys are content ids,
+workspace ids and `terminal`); replayed tabs return to their group, order and
+active state without moving focus, for 10 s after a page load (a reconnect keeps the
+store, and replayed duplicates are ignored). One
+group stores nothing and renders upstream's DOM exactly. Files:
+`public/js/fork-groups.js`, `public/css/fork-groups.css`; tests
+`test-ui/groups-it.mjs`, `test-ui/groups-browser.mjs`.
+
+**Side shells** (split-pane step 4). A plain shell owned by an agent session
+(`sideOf`), opened from any tab menu ("Open a side shell") or `Ctrl+Alt+``.
+The engine (`src/fork/side-shells.js`) starts it in the parent's current
+folder and project (refused if that folder is gone), at most four per parent;
+it rides worker metadata into persistence and both `session.created`
+snapshots. A side shell that closes for any reason but an engine stop (exit,
+its tab, the parent exiting or being removed, the plugin API's `closeSession`)
+leaves no record or transcript. At start, side shells whose parent is gone, or
+that will not resume, are removed before shells resume; the rest resume with
+the plain-shell rule. They are left out of `clideck agents`, name checks,
+backups (both kinds, and on restore), the session archive and the plugin API's
+`getSessions`; the task manager lists their processes as "Agent › Shell 1".
+`clideck show` typed in one opens in the parent's tabs as a user show (its
+render failures are not the agent's). No CLI or agent-guide path creates one. In the browser
+(`public/js/fork-side-terminal.js`) a side shell's events are taken before the
+store (`ws.js` interceptor hook), so it never gets a sidebar row or selection;
+it is a client-built tab (`workspace:$core/shell:<id>`) beside the terminal
+when the pane has room, else a tab. Its body is its own xterm on a transport
+side slot, held while the tab is visible and released when hidden. Its keys go
+only to the shell and stop at its host, so the agent's hotkeys, draft tray,
+attachments, search, Trim & Copy and mobile composer never see them. Closing a
+busy one asks first. A file dropped on a side shell is not attached anywhere
+(`drop.js`, one guard). An engine stop keeps its tab (`resumable` on the dormant
+snapshot); an exit removes it. A dormant side shell otherwise has no tab yet
+(Reopen is a later step). Files reopens into its saved group on load through
+the same saved-key placement (`registerRestorer`).
+
 **Shell resume and history.** Plain shells running when the engine stops restart
 in their last folder (`/proc/<pid>/cwd`) with old output above a dimmed marker;
 `resumeShellsOnStart: false` turns this off. Providers that can resume refuse to
@@ -136,9 +294,10 @@ over 256 KiB or is not a file is never overwritten, and writes are blocked.
 
 **Claude launch and status line.** Fresh launches pass `--session-id` with a
 CliDeck UUID, saved as the resume handle. The status line shows
-`model · N% context`, or runs the user's own `statusLine` (local, project, then
-user settings; `src/claude-statusline.js`). `permission_prompt` and
-`elicitation_dialog` notifications trigger menu detection.
+`model · N% context`, or runs the user's own `statusLine` asynchronously from
+user settings (`$CLAUDE_CONFIG_DIR/settings.json`; `src/claude-statusline.js`,
+project-level `.claude/settings*.json` commands are ignored). `permission_prompt`
+and `elicitation_dialog` notifications trigger menu detection.
 
 **Grok.** A native provider (`src/fork/grok-{provider,hooks,context}.js`):
 lifecycle hooks, transcript replies, resume, preserved launcher flags, custom
@@ -177,9 +336,12 @@ off; any other value means on (fail closed, with a warning). Enforcement is
 - **Helper processes:** every `child_process` child runs in an empty network
   namespace (`unshare --user --map-current-user --net`). A missing binary still
   raises `ENOENT`; `util.promisify` shapes are kept. `fork()` children get the
-  preload instead; `fork()` with a foreign `execPath` is refused. A call site
-  exempts a child only with `[Symbol.for('clideck.networkExempt')]: '<reason>'`:
-  the smart-dictation speech server (loopback) and the desktop folder hand-off.
+  preload instead; `fork()` with a foreign `execPath` is refused and
+  `NODE_OPTIONS` is stripped. A call site exempts a child with the private
+  `NETWORK_EXEMPT` symbol exported by `src/network-guard.js` (closing forged
+  `Symbol.for` lookups, though modules able to `require` `network-guard.js`
+  can still read it): the smart-dictation speech server (loopback) and the
+  desktop folder hand-off.
 - **Monitors** run without network unless `CLIDECK_OFFLINE_ALLOW_MONITORS=1`.
 - **Browser:** pages, plugin assets and previews get a `Content-Security-Policy`
   limiting connections, scripts, images and frames to the engine's origin. The
@@ -228,19 +390,35 @@ conflict but must follow upstream API changes.
 
 | File | Fork content |
 | --- | --- |
-| `src/server.js` | guard install first; transport and protocol gate; one `http-routes.handle()` call; resume refusal; shell resume; `allowLocalHost`; Claude launch-token check; `/api/health` |
-| `src/session.js` | `session-methods` mixin; worker metadata; desktop env; faint view; `fromUser`/`replay`; separate Enter and queued input |
+| `src/server.js` | side shells: `session.create` with `sideOf`, close cascade (live and dormant parent), `sideOf`/`resumable` on the dormant snapshot, name checks/`/ask` skip them, project moves sync them, `/show` from a side shell goes to its parent; `split` on the live `content.show` from `/show` (`publishContent`'s `live` argument); guard install first; transport and protocol gate; one `http-routes.handle()` call; resume refusal; shell-resume delegation (`src/fork/shells.js`); `allowLocalHost`; hook launch-token + loopback checks |
+| `src/session.js` | `session-methods` mixin (`clearPendingInput`); worker metadata (incl. `sideOf` on both `session.created` paths); desktop env; faint view; `fromUser`/`replay`; separate Enter and queued input; `activityTimer` & post-close output guards |
 | `src/persistence.js`, `config-store.js` | worker fields; `historyTruncated`; read-failure buffering; `lastActive`; invalid-config hold and `recover()` |
 | `src/screen.js`, `claude-screen.js` | string sequences, faint tracking, line cache |
 | `src/control.js` | transport messages; 500×300 bounds; attachment `frames`/`paths` |
-| `src/cli.js`, `ask.js` | usage; `--interrupt-existing`; one-line dispatch to `src/fork/cli.js`; cancelled/failed turns end the ask |
+| `src/cli.js`, `ask.js` | usage; `--interrupt-existing`; `show --split`; one-line dispatch to `src/fork/cli.js`; cancelled/failed turns end the ask |
 | `src/claude-{provider,settings,hook}.js` | `--session-id`, hook token, extra hooks, status line |
 | `src/pty.js`, `static.js`, `updates.js`, `update-install.js`, `content-store.js` | env stripping; `dist/public` and br/gzip; local update policy; offline state and CSP |
-| `src/context-usage.js`, `agent-session-guide.js`, `security.js` | Codex model from transcript metadata; worker guidance and 7 KiB; allowed origins |
-| `public/js/ws.js` | `fork-v6`, connection status, attachment input, offline queue |
-| `public/js/ui/{terminal,drop}.js` | renderer, stream, reply filter; drops to the tray |
-| `public/js/ui/{content-dock,plugin-composition}.js` | reset keeps Files; `registerShowTerminal` |
+| `src/context-usage.js`, `agent-session-guide.js`, `security.js` | Codex model from transcript metadata; worker guidance and 7 KiB; `--split` sentence; allowed origins |
+| `public/js/ws.js` | `fork-v6`, connection status, attachment input, offline queue; the inventory event goes to `resumeTerminal` (slot features); `setEventInterceptor` hook (side shells) |
+| `public/js/ui/{terminal,drop}.js` | renderer, stream, reply filter, fit before subscribe (reports an unmeasurable pane and forgets its last size); drops to the tray, never from a side shell |
+| `src/backup.js` | side shells left out of backups and restores |
+| `public/js/ui/content-dock.js` | reset keeps Files (per-group `pruneEntry`); tab groups: `import * as groups from "../fork-groups.js"`, `renderDock` loops groups, `newEntry()` with `activeId` accessor, `placeTab` in `presentInDock`, `visibleItem` for read-along and viewer text, per-strip toolbars and reveal, group menu rows and group-scoped close, neighbour per group in `dropLocally`, drop over several strips (`armDropStrips`/`hitDropStrip`), `#pane-tabs` reorder routed through `groups.reorder` with `escape: escapeTabDrag`; `openWorkspaceTab` honours `background` (placed on arrival) and `beforeClose`, `dropWorkspaceTab`, the side-shell icon, `afterRender` |
+| `src/session-agents.js` | side shells left out of `clideck agents` |
+| `public/js/ui/tab-drag.js` | ~90 changed lines vs upstream: `escape` callback (24 px side/up, 8 px down on downward pulls, 24 px during horizontal reorders), vertical start for mouse/pen only (never touch), lone-tab start for mouse/pen, window-level pointer/blur + `lostpointercapture` cleanup and detached-tab `edgeScroll` guard |
+| `public/js/ui/plugin-composition.js` | `registerShowTerminal` |
 | `public/js/app.js` | `initFork()` only |
+| `public/js/notify.js`, `ui/session-menu.js` | `canAlertSession()` suppresses idle sound/browser alerts (and hides Mute) for plain shells and non-agent custom commands |
+| `public/js/ui/settings.js` | the "Agent previews" row (`placementSettingRow` from `fork-groups.js`) |
+
+Fork-only files added with 2.7.0-fork.11 (no upstream conflicts, but they follow
+`content-dock.js`, the stream protocol and session events):
+`public/js/fork-groups.js`, `public/js/groups/{model,placement,storage,drag,divider}.js`,
+`public/css/fork-groups.css`, `public/js/terminal-channel.js`,
+`public/js/terminal-shared.js`, `public/js/terminal-slots.js`,
+`public/js/fork-side-terminal.js`, `src/fork/side-shells.js`, `src/fork/shells.js`;
+fork files extended: `src/fork/session-stream.js`, `src/fork/transport.js`,
+`src/fork/http-routes.js`, `src/fork-workers.js`, `public/js/terminal-stream.js`,
+`public/js/ui/files.js`, `public/js/fork-init.js`.
 
 A few lines each: the remaining `src/` and `public/js/` files in the diffstat,
 `bin/clideck.js`, `public/index.html`, `plugins/git-diff/public/index.html`,

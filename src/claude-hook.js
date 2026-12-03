@@ -13,20 +13,23 @@ process.stdin.on('data', (chunk) => {
   input += chunk;
 });
 process.stdin.on('end', () => {
+  const body = input || '{}';
   const request = requestHook(`/hooks/${sessionId}/${route}`, port, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'Content-Length': Buffer.byteLength(input),
+      'Content-Length': Buffer.byteLength(body),
       'X-Clideck-Launch': process.env.CLIDECK_HOOK_TOKEN || '',
     },
     timeout: 2000,
   }, process.argv[5] || process.env.CLIDECK_URL);
   request.on('error', () => {});
-  request.end(input || '{}');
+  request.on('timeout', () => request.destroy());
+  request.end(body);
   if (route === 'context') {
-    const line = require('./claude-statusline').renderStatusLine(input);
-    if (line) process.stdout.write(line.endsWith('\n') ? line : `${line}\n`);
+    require('./claude-statusline').renderStatusLine(input).then((line) => {
+      if (line) process.stdout.write(line.endsWith('\n') ? line : `${line}\n`);
+    }).catch(() => {});
   }
 });
 process.stdin.resume();

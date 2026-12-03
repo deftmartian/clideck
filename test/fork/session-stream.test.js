@@ -2,6 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('events');
 const {
+  ACK_STALL_MS,
   APPLICATION_CREDIT_BYTES,
   BACKLOG_HIGH_WATER,
   BATCH_MAX_BYTES,
@@ -36,6 +37,7 @@ class FakeSocket extends EventEmitter {
       queueMicrotask(() => this.acknowledge({
         type: 'output.ack', id: message.id, streamId: message.streamId,
         generation: message.generation, seq: message.type === 'output' ? message.endSeq : message.atSeq,
+        ...(message.slot ? { slot: message.slot } : {}),
         ...(message.type === 'session.snapshot' ? { part: message.part } : {}),
       }));
     }
@@ -453,4 +455,109 @@ test('a control frame crossing high water closes with 1013', async t => {
   ws.bufferedAmount = BACKLOG_HIGH_WATER - 2;
   assert.equal(f.stream.sendControl(ws, { type: 'control', value: 'large enough' }), false);
   assert.equal(ws.closeCode, 1013);
+});
+
+test('idle stream for over 30s does not trigger false-positive ack-stall on fresh output', async t => {
+  const f = fixture();
+  t.after(() => f.stream.stop());
+  const session = f.add('a');
+  const ws = new FakeSocket({ autoAck: false });
+  f.stream.register(ws);
+  await f.stream.subscribe(ws, {
+    id: 'a', strategy: 'auto', cursor: { generation: session.outputGeneration, seq: 0 },
+  });
+  ws.messages.length = 0;
+  const state = f.stream._stateFor(ws);
+  state.lastAckAt = Date.now() - ACK_STALL_MS - 5000;
+  session.replayRing.append('hello', 0);
+  session.outputSeq = 5;
+  f.stream.queueOutput('a', 'hello', 0, 5);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(messages(ws, 'session.resyncRequired').length, 0, 'freshly sent frame must not stall');
+  state.inFlight[0].sentAt = Date.now() - ACK_STALL_MS - 1;
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.equal(messages(ws, 'session.resyncRequired').at(-1).reason, 'ack-stall');
+});
+
+test('snapshot capture tolerates advanced atSeq within outputSeq and rejects out-of-range atSeq', async t => {
+  const f = fixture();
+  t.after(() => f.stream.stop());
+  const session = f.add('a', 'first', 'g1');
+  let release;
+  f.captures.set('a', () => new Promise(resolve => { release = resolve; }));
+  const ws = new FakeSocket();
+  f.stream.register(ws);
+  const pending = f.stream.subscribe(ws, { id: 'a', strategy: 'snapshot' });
+  await Promise.resolve();
+  session.replayRing.append('more', session.outputSeq);
+  session.outputSeq += 4;
+  release({ data: 'snap-advanced', atSeq: 9, cols: 80, rows: 24 });
+  assert.equal(await pending, true);
+  assert.equal(messages(ws, 'session.resyncRequired').length, 0);
+  assert.equal(messages(ws, 'session.snapshot').at(-1).atSeq, 9);
+
+  ws.messages.length = 0;
+  f.captures.set('a', async () => ({ data: 'bad', atSeq: 2, cols: 80, rows: 24 }));
+  assert.equal(await f.stream.subscribe(ws, { id: 'a', strategy: 'snapshot' }), false);
+  assert.equal(messages(ws, 'session.resyncRequired').at(-1).reason, 'snapshot-sequence-mismatch');
+});
+
+test('isCurrent rejects stale planning snapshot after backpressure interrupts phase', async t => {
+  const f = fixture();
+  t.after(() => f.stream.stop());
+  f.add('a', 'init', 'g1');
+  f.add('b', 'init', 'g2');
+  let release;
+  f.captures.set('a', () => new Promise(resolve => { release = resolve; }));
+  const ws = new FakeSocket();
+  f.stream.register(ws);
+  await f.stream.subscribe(ws, { id: 'b', slot: 'side1', strategy: 'snapshot' });
+  await new Promise(resolve => setImmediate(resolve));
+  const pending = f.stream.subscribe(ws, { id: 'a', strategy: 'snapshot' });
+  await Promise.resolve();
+  ws.messages.length = 0;
+  ws.bufferedAmount = BACKLOG_HIGH_WATER + 1;
+  const b = f.sessions.get('b');
+  b.replayRing.append('x', b.outputSeq);
+  b.outputSeq += 1;
+  f.stream.queueOutput('b', 'x', b.outputSeq - 1, b.outputSeq);
+  assert.equal(f.stream._stateFor(ws).phase, 'network-backpressured');
+  release({ data: 'late-snap', atSeq: 4, cols: 80, rows: 24 });
+  assert.equal(await pending, false);
+  assert.equal(f.stream._stateFor(ws).phase, 'network-backpressured');
+  assert.equal(messages(ws, 'session.snapshot').length, 0);
+});
+
+test('beginDelta marks missed bytes replay:true and post-target live bytes replay:false', async t => {
+  const f = fixture();
+  t.after(() => f.stream.stop());
+  const session = f.add('a', 'missed', 'g1');
+  const ws = new FakeSocket();
+  f.stream.register(ws);
+  await f.stream.subscribe(ws, { id: 'a', strategy: 'auto', cursor: { generation: 'g1', seq: 0 } });
+  session.replayRing.append('LIVE', session.outputSeq);
+  session.outputSeq += 4;
+  f.stream.queueOutput('a', 'LIVE', 6, 10);
+  assert.deepEqual(messages(ws, 'output').map(m => [m.data, m.replay]), [
+    ['missed', true],
+    ['LIVE', false],
+  ]);
+});
+
+test('oversize snapshot error falls back to bounded snapshot without resyncRequired loop', async t => {
+  const f = fixture();
+  t.after(() => f.stream.stop());
+  const session = f.add('a', 'hello', 'g1');
+  f.captures.set('a', async () => { throw new Error('terminal snapshot exceeds 1 MiB without scrollback'); });
+  const ws = new FakeSocket();
+  f.stream.register(ws);
+  assert.equal(await f.stream.subscribe(ws, { id: 'a', strategy: 'snapshot' }), true);
+  assert.equal(messages(ws, 'session.resyncRequired').length, 0);
+  assert.equal(messages(ws, 'session.snapshot').length, 1);
+  await new Promise(resolve => setImmediate(resolve));
+  ws.messages.length = 0;
+  session.replayRing.append('live', session.outputSeq);
+  session.outputSeq += 4;
+  f.stream.queueOutput('a', 'live', 5, 9);
+  assert.deepEqual(messages(ws, 'output').map(m => m.data), ['live']);
 });

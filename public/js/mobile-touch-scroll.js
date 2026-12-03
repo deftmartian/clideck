@@ -6,7 +6,7 @@ const LONG_PRESS_MS = 500;
 const MOMENTUM_MIN_VELOCITY = 0.05; // px per ms
 const MOMENTUM_DECAY = 0.94;        // per animation frame
 
-function touchFrom(list, identifier = null) {
+export function touchFrom(list, identifier = null) {
   if (!list) return null;
   for (let index = 0; index < list.length; index += 1) {
     const touch = list.item ? list.item(index) : list[index];
@@ -16,7 +16,7 @@ function touchFrom(list, identifier = null) {
 }
 
 export function createMobileTouchScroll({
-  isSelectionActive, isNativeScroll, sendInput, onDragClaim, onLongPress, onTap, onAppScroll,
+  isSelectionActive, isNativeScroll, sendInput, onDragClaim, onLongPress,
 }) {
   const attachments = new Map();
 
@@ -75,9 +75,6 @@ export function createMobileTouchScroll({
       // the terminal onData bridge drops xterm-originated input while the
       // Composer owns input.
       sendInput(id, `\u001b[<${button};${lastColumn};${lastRow}M`.repeat(Math.abs(steps)));
-      // The app owns its scrollback, so xterm's viewport never records this
-      // movement; report it so the jump-to-latest button can track it.
-      onAppScroll?.(id, steps);
     };
 
     // Flick momentum: keep emitting decaying wheel reports after the finger
@@ -179,13 +176,8 @@ export function createMobileTouchScroll({
       if (claimed && tracking()) {
         if (event.cancelable) event.preventDefault();
         event.stopPropagation();
+        if (!lastMoveAt || performance.now() - lastMoveAt > 120) velocity = 0;
         startMomentum();
-      } else if (!claimed && !isSelectionActive() && onTap?.(id, term, screen, touch)) {
-        // xterm's link provider is hover-driven and touch browsers do not
-        // reliably synthesize its mouse activation sequence. Suppress the
-        // delayed compatibility click after onTap activates the link once.
-        if (event.cancelable) event.preventDefault();
-        event.stopPropagation();
       }
       reset();
     };

@@ -56,12 +56,14 @@ function observeRegistration(registration) {
 export function registerPwa() {
   pageReloadButton = document.getElementById('mobile-page-reload');
   installButton = document.getElementById('mobile-composer-install');
+  syncInstallButton();
   pageReloadButton?.addEventListener('click', () => window.location.reload());
   installButton?.addEventListener('click', promptInstall);
   if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
 
+  const hadController = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    if (!activationRequested) return;
+    if (!activationRequested && !waitingWorker && !hadController) return;
     activationRequested = false;
     clearTimeout(activationTimer);
     activationTimer = null;
@@ -120,7 +122,6 @@ function syncInstallButton() {
 }
 
 window.addEventListener('beforeinstallprompt', event => {
-  if (!installButton) return;
   event.preventDefault();
   deferredInstallPrompt = event;
   syncInstallButton();
