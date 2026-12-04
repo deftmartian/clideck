@@ -4,42 +4,11 @@
 // so the fake-DOM tests (plain Node) never need them.
 import { EditorState, Compartment, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, highlightSpecialChars } from "@codemirror/view";
-import { LanguageDescription, syntaxHighlighting, bracketMatching, indentOnInput } from "@codemirror/language";
-import { languages } from "@codemirror/language-data";
+import { LanguageDescription, syntaxHighlighting, bracketMatching, indentOnInput, foldGutter, foldKeymap } from "@codemirror/language";
+import { languages } from "./code-languages.js";
 import { search, searchKeymap, openSearchPanel, highlightSelectionMatches } from "@codemirror/search";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { highlight } from "./code-highlight.js";
-
-const theme = EditorView.theme({
-  "&": { height: "100%", color: "var(--text)", backgroundColor: "var(--surface-1)", fontSize: "12.5px" },
-  ".cm-scroller": { fontFamily: "var(--mono)", lineHeight: "1.65", overflow: "auto" },
-  ".cm-content": { caretColor: "var(--accent)", padding: "10px 0 24px" },
-  "&.cm-focused": { outline: "none" },
-  ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--accent)" },
-  ".cm-gutters": { backgroundColor: "var(--surface-1)", color: "var(--faint)", border: "none", borderRight: "1px solid var(--border)" },
-  ".cm-activeLine": { backgroundColor: "color-mix(in srgb, var(--accent) 7%, transparent)" },
-  ".cm-activeLineGutter": { backgroundColor: "var(--accent-soft)", color: "var(--dim)" },
-  ".cm-selectionBackground, &.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, ::selection": { backgroundColor: "var(--fill-subtle)" },
-  ".cm-selectionMatch": { backgroundColor: "var(--accent-soft)" },
-  ".cm-searchMatch": { backgroundColor: "color-mix(in srgb, var(--working) 28%, transparent)", outline: "1px solid color-mix(in srgb, var(--working) 55%, transparent)" },
-  ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: "color-mix(in srgb, var(--accent) 38%, transparent)" },
-  ".cm-matchingBracket, &.cm-focused .cm-matchingBracket": { backgroundColor: "var(--fill-subtle)", outline: "1px solid var(--border-strong)" },
-  ".cm-panels": { backgroundColor: "var(--surface-2)", color: "var(--text)", borderColor: "var(--border)" },
-  ".cm-panels.cm-panels-bottom": { borderTop: "1px solid var(--border)" },
-  ".cm-panels.cm-panels-top": { borderBottom: "1px solid var(--border)" },
-  ".cm-panel.cm-search": { fontFamily: "var(--sans)", fontSize: "12px" },
-  ".cm-panel.cm-search input, .cm-panel.cm-search button, .cm-panel.cm-search label": { fontFamily: "var(--sans)", fontSize: "12px", color: "var(--text)" },
-  ".cm-panel.cm-search label": { color: "var(--dim)" },
-  ".cm-panel.cm-search input[type=checkbox]": { accentColor: "var(--accent)" },
-  ".cm-button:hover": { backgroundColor: "var(--fill-subtle)" },
-  ".cm-textfield:focus": { outline: "2px solid var(--accent)", outlineOffset: "0" },
-  ".cm-textfield": { backgroundColor: "var(--surface-1)", border: "1px solid var(--border-strong)", borderRadius: "5px", color: "var(--text)", padding: "2px 6px" },
-  ".cm-button": { backgroundImage: "none", backgroundColor: "var(--surface-3)", border: "1px solid var(--border-strong)", borderRadius: "5px", color: "var(--text)" },
-  ".cm-button:active": { backgroundImage: "none", backgroundColor: "var(--fill-subtle)" },
-  ".cm-panel.cm-search [name=close]": { color: "var(--dim)" },
-  ".cm-readAlong": { backgroundColor: "color-mix(in srgb, #f0be4d 26%, transparent)" },
-  ".cm-specialChar": { color: "var(--danger)" },
-});
+import { codeHighlight, codeTheme } from "./code-highlight.js";
 
 // The read-along mark: one decoration range, set and cleared by the host (content-dock codeReadAlong).
 const setMark = StateEffect.define();
@@ -80,14 +49,14 @@ export async function openView({ parent, doc, name, onChange, onSave, wrap = fal
   const make = (text) => EditorState.create({
     doc: text,
     extensions: [
-      lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), highlightSpecialChars(), drawSelection(),
+      lineNumbers(), foldGutter({ openText: "\u2304", closedText: "\u203a" }), highlightActiveLine(), highlightActiveLineGutter(), highlightSpecialChars(), drawSelection(),
       history(), indentOnInput(), bracketMatching(), highlightSelectionMatches(),
-      syntaxHighlighting(highlight), theme, support, markField,
+      syntaxHighlighting(codeHighlight), codeTheme, support, markField,
       search({ top: true }),
       keymap.of([
         { key: "Mod-s", run: () => { if (onSave) onSave(); return true; }, preventDefault: true },
         { key: "Mod-h", run: openSearchPanel, preventDefault: true },
-        ...searchKeymap, ...historyKeymap, ...defaultKeymap,
+        ...searchKeymap, ...historyKeymap, ...foldKeymap, ...defaultKeymap,
       ]),
       editable.of(modes[mode]),
       wrapping.of(wrapOn ? EditorView.lineWrapping : []),

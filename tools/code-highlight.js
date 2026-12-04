@@ -1,23 +1,126 @@
-// The code view's syntax colours: a Lezer tag -> CSS variable mapping. The variables (--syn-*) are defined for dark
-// and light in public/css/fork-code-view.css, so a theme switch repaints through CSS alone. Kept in its own small
-// module so the palette can change without touching the editor setup.
+// CliDeck code view: syntax colours (Lezer tag -> CSS variable) and editor chrome.
+// Every colour is a var(--code-*) / app token, so a data-theme switch repaints through CSS alone.
+// Variables live in public/css/fork-code-view.css (dark on :root, light on :root[data-theme="light"]).
 import { HighlightStyle } from "@codemirror/language";
+import { EditorView } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 
-export const highlight = HighlightStyle.define([
-  { tag: [t.keyword, t.operatorKeyword, t.modifier, t.controlKeyword, t.definitionKeyword, t.moduleKeyword], color: "var(--syn-keyword)" },
-  { tag: [t.string, t.special(t.string), t.regexp, t.character], color: "var(--syn-string)" },
-  { tag: [t.number, t.bool, t.null, t.atom, t.unit], color: "var(--syn-number)" },
-  { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: "var(--syn-comment)", fontStyle: "italic" },
-  { tag: [t.function(t.variableName), t.function(t.propertyName), t.macroName, t.labelName], color: "var(--syn-function)" },
-  { tag: [t.typeName, t.className, t.namespace, t.definition(t.typeName)], color: "var(--syn-type)" },
-  { tag: [t.propertyName, t.attributeName], color: "var(--syn-attr)" },
-  { tag: [t.tagName, t.angleBracket], color: "var(--syn-tag)" },
-  { tag: [t.operator, t.punctuation, t.separator, t.bracket, t.derefOperator], color: "var(--syn-punct)" },
-  { tag: [t.link, t.url, t.heading], color: "var(--syn-function)" },
-  { tag: t.heading, fontWeight: "600" },
-  { tag: t.emphasis, fontStyle: "italic" },
-  { tag: t.strong, fontWeight: "600" },
-  { tag: t.invalid, color: "var(--danger)" },
-]);
+const c = (name) => `var(--code-${name})`;
 
+// ORDER MATTERS. A span can carry several classes (Markdown `Heading/...`, `Link/...`, Rust `Attribute/...`
+// inherit into their children); the rule defined LATER wins the cascade. So: block-level content first,
+// code roles next, then punctuation/meta/comment, then diff and invalid last.
+export const codeHighlight = HighlightStyle.define([
+  // ── prose structure (Markdown and friends) ──
+  { tag: t.heading, color: c("heading"), fontWeight: "700" },
+  { tag: t.quote, color: c("string") },                    // also shell $(…) and `…`, which the legacy mode tags "quote"
+  { tag: t.link, color: c("link") },
+  { tag: t.emphasis, fontStyle: "italic" },
+  { tag: t.strong, fontWeight: "700" },
+  { tag: t.strikethrough, textDecoration: "line-through" },
+
+  // ── keywords: one hue for control / definition / module / modifier / operator keywords, and this/self ──
+  { tag: t.keyword, color: c("keyword") },
+
+  // ── types, classes, namespaces; the defining occurrence is semibold ──
+  { tag: [t.typeName, t.className, t.namespace], color: c("type") },
+  { tag: [t.definition(t.typeName), t.definition(t.className)], color: c("type"), fontWeight: "600" },
+
+  // ── markup tags (tagName is a subtag of typeName, so this must follow the type rule) ──
+  { tag: [t.tagName, t.standard(t.tagName)], color: c("tag") },
+
+  // ── functions: calls, macros, shell/SQL builtins; the defining occurrence is semibold ──
+  { tag: [t.function(t.variableName), t.function(t.propertyName), t.macroName, t.standard(t.variableName), t.standard(t.name)], color: c("function") },
+  { tag: [t.function(t.definition(t.variableName)), t.function(t.definition(t.propertyName))], color: c("function"), fontWeight: "600" },
+
+  // ── declared names: properties, keys, attributes, binding sites, shell $vars; Markdown code ──
+  { tag: [t.propertyName, t.definition(t.variableName), t.monospace], color: c("property") },
+
+  // ── literals ──
+  { tag: t.string, color: c("string") },                   // covers special(string), docString, character, attributeValue
+  { tag: [t.number, t.bool, t.null, t.atom, t.unit, t.color, t.escape, t.regexp, t.labelName,
+          t.constant(t.name), t.constant(t.className), t.special(t.variableName), t.special(t.name), t.special(t.brace)],
+    color: c("constant") },
+  { tag: t.url, color: c("link"), textDecoration: "underline", textUnderlineOffset: "2px" },
+
+  // ── structure: operators a step under text, punctuation and meta a step under that ──
+  { tag: t.operator, color: c("operator") },
+  { tag: [t.punctuation, t.derefOperator], color: c("punct") },
+  { tag: [t.meta, t.contentSeparator], color: c("meta") }, // meta covers annotation, documentMeta, processingInstruction
+  { tag: t.comment, color: c("comment"), fontStyle: "italic" },
+
+  // ── diff and errors ──
+  { tag: t.inserted, color: c("inserted") },
+  { tag: t.deleted, color: c("deleted") },
+  { tag: t.changed, color: c("changed") },
+  { tag: t.invalid, color: c("invalid"), textDecoration: "underline wavy", textDecorationThickness: "1px", textUnderlineOffset: "3px" },
+]);
+// Deliberately unstyled (render in --code-fg): variableName, local(variableName), name, content, list.
+
+export const codeTheme = EditorView.theme({
+  "&": { height: "100%", color: c("fg"), backgroundColor: c("bg"), fontSize: "12.5px" },
+  "&.cm-focused": { outline: "none" },
+  ".cm-scroller": { fontFamily: "var(--mono)", lineHeight: "1.65", overflow: "auto", fontVariantLigatures: "none" },
+  ".cm-content": { caretColor: c("cursor"), padding: "10px 0 24px" },
+  ".cm-line": { padding: "0 16px 0 10px" },
+
+  // cursor
+  ".cm-cursor, .cm-dropCursor": { borderLeftColor: c("cursor"), borderLeftWidth: "2px" },
+
+  // gutter: same surface as the code, no rule; the number of the active line steps up, nothing else
+  ".cm-gutters": { backgroundColor: c("bg"), color: c("gutter"), border: "none" },
+  ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px 0 14px", minWidth: "3ch", fontVariantNumeric: "tabular-nums" },
+  ".cm-activeLineGutter": { backgroundColor: "transparent", color: c("gutter-active") },
+  "&.cm-focused .cm-activeLineGutter": { backgroundColor: c("active-line") },
+
+  // active line: only while the editor has focus (a read-only preview should not stripe line 1); translucent,
+  // because the drawn selection sits underneath the line
+  ".cm-activeLine": { backgroundColor: "transparent" },
+  "&.cm-focused .cm-activeLine": { backgroundColor: c("active-line") },
+
+  // selection (drawSelection): neutral, so every token keeps its hue contrast
+  ".cm-selectionBackground": { backgroundColor: c("selection-blur") },
+  "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": { backgroundColor: c("selection") },
+  "& ::selection": { backgroundColor: c("selection") },   // only seen if drawSelection() is ever removed
+  ".cm-selectionMatch": { backgroundColor: c("selection-blur"), outline: "1px solid var(--border-strong)", borderRadius: "2px" },
+
+  // brackets
+  ".cm-matchingBracket, &.cm-focused .cm-matchingBracket": { backgroundColor: c("bracket-bg"), outline: `1px solid ${c("bracket-border")}`, borderRadius: "2px" },
+  ".cm-nonmatchingBracket, &.cm-focused .cm-nonmatchingBracket": { backgroundColor: "color-mix(in srgb, var(--danger) 22%, transparent)", outline: "1px solid var(--danger)", borderRadius: "2px" },
+
+  // search: every hit is an amber outline with a light wash (the terminal's search language);
+  // the current hit is solid amber with the text knocked out
+  ".cm-searchMatch": { backgroundColor: c("match-bg"), outline: `1px solid ${c("match-border")}`, borderRadius: "2px" },
+  ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: c("match-current-bg"), outline: `1px solid ${c("match-current-bg")}` },
+  ".cm-searchMatch.cm-searchMatch-selected, .cm-searchMatch.cm-searchMatch-selected *": { color: c("match-current-fg") },
+
+  // folding (when foldGutter() is added)
+  ".cm-foldGutter .cm-gutterElement": { padding: "0 4px", color: c("gutter"), cursor: "pointer" },
+  ".cm-foldGutter .cm-gutterElement:hover": { color: c("fg") },
+  ".cm-foldPlaceholder": { margin: "0 4px", padding: "0 6px", border: "1px solid var(--border-strong)", borderRadius: "4px", backgroundColor: "var(--surface-3)", color: "var(--dim)" },
+
+  // search / replace panel: continues the .cv-meta strip, controls borrowed from .term-search
+  ".cm-panels": { backgroundColor: "var(--bg-side)", color: "var(--text)" },
+  ".cm-panels.cm-panels-top": { borderBottom: "1px solid var(--border)" },
+  ".cm-panels.cm-panels-bottom": { borderTop: "1px solid var(--border)" },
+  ".cm-panel.cm-search": { padding: "8px 34px 8px 12px", fontFamily: "var(--sans)", fontSize: "12px", lineHeight: "1.4" },
+  ".cm-panel.cm-search label": { display: "inline-flex", alignItems: "center", gap: "4px", margin: "0 8px 0 2px", color: "var(--dim)", fontSize: "11.5px" },
+  ".cm-panel.cm-search input[type=checkbox]": { accentColor: "var(--accent)", margin: "0" },
+  ".cm-textfield": { minWidth: "180px", margin: "0 6px 0 0", padding: "5px 8px", border: "1px solid var(--border)", borderRadius: "7px",
+    backgroundColor: "var(--surface-2)", color: "var(--text)", fontFamily: "var(--sans)", fontSize: "12px", outline: "none" },
+  ".cm-textfield:focus": { borderColor: "var(--accent)" },
+  ".cm-textfield::placeholder": { color: "var(--faint)" },
+  ".cm-button": { margin: "0 4px 0 0", padding: "4px 9px", border: "1px solid var(--border)", borderRadius: "6px", backgroundImage: "none",
+    backgroundColor: "transparent", color: "var(--dim)", fontFamily: "var(--sans)", fontSize: "12px", cursor: "pointer" },
+  ".cm-button:hover": { backgroundColor: "var(--surface-2)", color: "var(--text)" },
+  ".cm-button:active": { backgroundImage: "none", backgroundColor: "var(--surface-3)" },
+  ".cm-button:focus-visible": { outline: "2px solid var(--accent)", outlineOffset: "-2px" },
+  ".cm-panel.cm-search [name=close]": { top: "6px", right: "8px", width: "22px", height: "22px", padding: "0", borderRadius: "5px",
+    backgroundColor: "transparent", color: "var(--dim)", fontSize: "16px", lineHeight: "1", cursor: "pointer" },
+  ".cm-panel.cm-search [name=close]:hover": { backgroundColor: "var(--surface-3)", color: "var(--text)" },
+
+  // tooltips, special characters, the host's read-along cue
+  ".cm-tooltip": { border: "1px solid var(--border-strong)", borderRadius: "8px", backgroundColor: "var(--surface-2)", color: "var(--text)", boxShadow: "0 4px 14px var(--shadow)" },
+  ".cm-specialChar": { color: c("invalid") },
+  ".cm-readAlong": { backgroundColor: "color-mix(in srgb, #f0be4d 26%, transparent)" },
+});

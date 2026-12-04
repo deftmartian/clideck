@@ -337,9 +337,11 @@ with CodeMirror 6 (line numbers, active line, find, an optional line-wrap
 toggle remembered in `localStorage` `clideck.codeWrap`; read-only until Edit is
 turned on). Files: `public/js/fork-code-view.js` (the viewer and its
 fallbacks), `tools/code-editor-entry.js` (the bundle entry),
-`tools/code-highlight.js` (the tag -> variable mapping),
-`public/css/fork-code-view.css` (the `--syn-*` token colours for dark and
-light; the editor's own chrome reads the app's CSS variables, so a theme switch
+`tools/code-highlight.js` (the tag -> variable mapping and the editor theme),
+`tools/code-languages.js` (language table: GFM Markdown with highlighted
+fences, Go/JS tag patches, a diff warning fix; checked against the real parsers
+in `test/fork/code-languages.test.js`), `public/css/fork-code-view.css` (the
+`--code-*` colours for dark and light; the editor's own chrome reads the app's CSS variables, so a theme switch
 repaints with no re-render). `tools/build-client.js` builds the entry as a
 second, code-split esbuild bundle into `dist/public/vendor/code/` (`core.js`
 plus one hashed `chunk-*.js` per language pack, fetched only when a file of

@@ -44,6 +44,7 @@ try {
   const open = async (context) => {
     const page = await context.newPage();
     page.errors = []; page.on('pageerror', (error) => page.errors.push(error.message));
+    page.consoleProblems = []; page.on('console', (message) => { if (['error', 'warning'].includes(message.type()) && !/GL Driver Message|WebGL context|scroll-linked/.test(message.text())) page.consoleProblems.push(message.text()); });
     page.csp = []; page.on('console', (message) => { if (/content security policy|refused to/i.test(message.text())) page.csp.push(message.text()); });
     await page.goto(httpUrl);
     await page.locator('#conn-text').filter({ hasText: 'live' }).waitFor();
@@ -81,8 +82,8 @@ try {
   await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
   const light = await colour(keyword());
   assert.notEqual(dark, light, `keyword colour differs between themes (${dark} vs ${light})`);
-  assert.equal(dark, 'rgb(232, 148, 111)');
-  assert.equal(light, 'rgb(168, 66, 31)');
+  assert.equal(dark, 'rgb(225, 128, 99)');
+  assert.equal(light, 'rgb(148, 47, 28)');
   assert.equal(await editor.evaluate((node) => node.__stamp), stamp, 'the editor was not rebuilt by the theme switch');
   const bg = (theme) => page.evaluate((value) => { document.documentElement.setAttribute('data-theme', value); return getComputedStyle(document.querySelector('.cd-code:not([hidden]) .cm-editor')).backgroundColor; }, theme);
   assert.notEqual(await bg('dark'), await bg('light'), 'editor surface follows the theme');
@@ -277,7 +278,7 @@ try {
   await page.keyboard.press('Shift+Enter');
   assert.equal(await page.locator(`${doc} .cm-search input[main-field], ${doc} .cm-search input[name=search]`).first().evaluate((n) => n === document.activeElement), true, 'Enter / Shift+Enter keep focus in the search field');
   const panelBg = await page.locator(`${doc} .cm-panels`).evaluate((n) => getComputedStyle(n).backgroundColor);
-  assert.equal(panelBg, await page.evaluate(() => { const probe = document.createElement('i'); probe.style.backgroundColor = 'var(--surface-2)'; document.body.append(probe); const c = getComputedStyle(probe).backgroundColor; probe.remove(); return c; }), 'the panel uses the app surface token');
+  assert.equal(panelBg, await page.evaluate(() => { const probe = document.createElement('i'); probe.style.backgroundColor = 'var(--bg-side)'; document.body.append(probe); const c = getComputedStyle(probe).backgroundColor; probe.remove(); return c; }), 'the search panel uses the app side-surface token');
   await page.keyboard.press('Escape');
   await page.locator(`${doc} .cm-search`).waitFor({ state: 'detached' });
   await page.locator('.cv-edit').click();
@@ -313,6 +314,18 @@ try {
   assert.equal(await page.evaluate(() => localStorage.getItem('clideck.codeWrap')), '1', 'remembered');
   await page.locator('.cv-wrap').click();
   assert.equal(await overflows(), true, 'wrap off again');
+
+  // 11. Languages with grammar quirks: markdown (GFM, fenced code) and diff shown as text, a Go file. No console noise.
+  writeFileSync(join(work, 'notes.md'), '# Title\n\n~~gone~~ and `code`\n\n```js\nconst a = "x";\n```\n');
+  writeFileSync(join(work, 'change.diff'), '--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old  \n+new\n');
+  writeFileSync(join(work, 'main.go'), 'package main\n\nfunc (s *S) Close() error { return fmt.Errorf("x") }\n');
+  for (const [name, kind, lang] of [['notes.md', 'text', /Markdown/], ['change.diff', 'text', /diff/i], ['main.go', undefined, /Go/]]) {
+    await show(name, kind);
+    await tab(name).waitFor();
+    await page.locator(`${doc} .cv-lang`, { hasText: lang }).waitFor();
+  }
+  await page.locator(`${doc} .cm-line span`).first().waitFor();
+  assert.deepEqual(page.consoleProblems, [], 'no console errors or warnings across the languages shown');
 
   assert.deepEqual(page.errors, [], 'no browser runtime errors');
   console.log('PASS: code view highlights, themes via CSS variables, keeps Ctrl+F, copes with large files, and falls back without its bundle');
