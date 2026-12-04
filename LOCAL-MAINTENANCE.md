@@ -339,10 +339,17 @@ turned on). Files: `public/js/fork-code-view.js` (the viewer and its
 fallbacks), `tools/code-editor-entry.js` (the bundle entry),
 `tools/code-highlight.js` (the tag -> variable mapping and the editor theme),
 `tools/code-languages.js` (language table: GFM Markdown with highlighted
-fences, Go/JS tag patches, a diff warning fix; checked against the real parsers
-in `test/fork/code-languages.test.js`), `public/css/fork-code-view.css` (the
+fences, per-language tag patches for Go, JS/TS, Python, Rust, CSS and YAML, SQL
+builtin functions, a diff warning fix; checked against the real parsers in
+`test/fork/code-languages.test.js`), `tools/code-dockerfile.js` (our own
+Dockerfile tokenizer), `tools/code-yaml.js` (YAML true/null/number colouring),
+`tools/code-search-ui.js` (find-panel labels and the match counter), `public/css/fork-code-view.css` (the
 `--code-*` colours for dark and light; the editor's own chrome reads the app's CSS variables, so a theme switch
-repaints with no re-render). `tools/build-client.js` builds the entry as a
+repaints with no re-render). Follow-up: the pre-existing "Auto layout" select
+(`public/css/fork-mobile.css`, fixed bottom-right, z-index 200) floats over the
+editor's bottom-right corner; the editor pads 56px below the last line to
+clear it, but the end of the horizontal scrollbar still sits under it, so that
+control should move (for example into the header menu). `tools/build-client.js` builds the entry as a
 second, code-split esbuild bundle into `dist/public/vendor/code/` (`core.js`
 plus one hashed `chunk-*.js` per language pack, fetched only when a file of
 that language is shown; chunks are served `immutable`). The packages are

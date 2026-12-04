@@ -103,6 +103,16 @@ try {
   await page.keyboard.type('greet');
   await page.locator('.cd-code:not([hidden]) .cm-searchMatch').first().waitFor();
   assert.ok(await page.locator('.cd-code:not([hidden]) .cm-searchMatch').count() >= 2, 'search highlights matches');
+  // Round 1: Title-case labels, a match counter, and a styled check box.
+  const panel = '.cd-code:not([hidden]) .cm-search';
+  assert.equal(await page.locator(`${panel} button[name=next]`).textContent(), 'Next');
+  assert.equal(await page.locator(`${panel} button[name=select]`).textContent(), 'All');
+  assert.match(await page.locator(`${panel} label`).first().textContent(), /^Match case$/);
+  await page.waitForFunction(() => /^\d+ (of \d+\+?|matches)$/.test(document.querySelector('.cd-code:not([hidden]) .cm-searchCount')?.textContent || ''));
+  await page.locator(`${panel} input[name=case]`).check();
+  const box = await page.locator(`${panel} input[name=case]`).evaluate((el) => { const s = getComputedStyle(el); return { w: s.width, bg: s.backgroundColor, a: s.appearance }; });
+  assert.equal(box.w, '13px'); assert.equal(box.a, 'none');
+  await page.locator(`${panel} input[name=case]`).uncheck();
   await page.keyboard.press('Escape');
   await page.locator('.cd-code:not([hidden]) .cm-search').waitFor({ state: 'detached' });
   // Read-only: typing changes nothing.

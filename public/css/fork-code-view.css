@@ -23,7 +23,7 @@
 }
 :root[data-theme="light"] {
   --code-keyword:#942f1c; --code-function:#1653ce; --code-type:#6e0a72; --code-string:#005d4a;
-  --code-constant:#9d6000; --code-property:#0e657e; --code-comment:#6a6d76;
+  --code-constant:#856a00; /* 4.62:1 on the light code background #f1f2f5 (WCAG AA needs 4.5) */ --code-property:#0e657e; --code-comment:#6a6d76;
   --code-operator:#44474e; --code-punct:#5c5f66; --code-meta:#5c5f66;
   --code-invalid:#b5342a; --code-inserted:#0a7861; --code-deleted:#a01010; --code-changed:#8c610e;
   --code-gutter:#7c7f86;

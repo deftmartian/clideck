@@ -60,3 +60,94 @@ test('Diff highlights without the legacy mode\'s unknown-tag console warning', a
   } finally { console.warn = original; }
   assert.deepEqual(warnings, []);
 });
+
+// Round 1 visual fixes: each asserts the semantic role the real parser's node resolves to (test/fork/code-roles.js).
+const { roles } = require('./code-roles.js');
+
+test('Python: decorators are macros and annotations are types, with punctuation still winning', async () => {
+  const { found } = await roles('a.py', '@dataclass\nclass A:\n    @app.route("/x")\n    def f(self, x: int, y: list[str] = None) -> dict[str, int]:\n        return None\n');
+  assert.equal(found.dataclass, 'macro');
+  assert.equal(found.app, 'macro');
+  assert.equal(found.route, 'macro');
+  assert.match(found.int, /\btype\b/);   // plain variableName is unstyled in the real highlight style
+  assert.equal(found.x, 'variable');
+  assert.equal(found[':'] || found['('], 'punct');
+  assert.match(found[','], /\bpunct\b/);   // punctuation is styled after types, so it wins inside an annotation
+});
+
+test('YAML: plain scalars read as strings, keys as properties', async () => {
+  const { found } = await roles('a.yaml', 'name: demo\nitems:\n  - foo\n  - "bar"\n');
+  assert.equal(found.name, 'def-prop');
+  assert.equal(found.demo, 'string');
+  assert.equal(found.foo, 'string');
+});
+
+test('YAML: booleans, null and numbers are found among plain scalars (not keys, not quoted)', async () => {
+  const { scalarRanges } = await import('../../tools/code-yaml.js');
+  const { languages } = await import('../../tools/code-languages.js');
+  const { LanguageDescription } = await import('@codemirror/language');
+  const src = 'on: true\nn: 42\nf: 1.5e3\nz: ~\nq: "true"\ns: hello\nNo: Off\nv: 1.2.3\n';
+  const support = await LanguageDescription.matchFilename(languages, 'a.yaml').load();
+  const tree = support.language.parser.parse(src);
+  const hits = scalarRanges(tree, (a, b) => src.slice(a, b), 0, src.length).map(([a, b]) => src.slice(a, b));
+  assert.deepEqual(hits, ['true', '42', '1.5e3', '~', 'Off']);
+});
+
+test('Go: default in a switch is a control keyword like case', async () => {
+  const { found } = await roles('a.go', 'package m\nfunc f(x int) {\n switch x {\n case 1:\n default:\n }\n}\n');
+  assert.equal(found.default, 'control');
+  assert.equal(found.case, 'control');
+});
+
+test('Rust: scoped calls are function colour; use leaves read like the name elsewhere', async () => {
+  const { list } = await roles('a.rs', 'use std::collections::HashMap;\nfn main(){ let m = HashMap::new(); let n: HashMap<i32, i32> = x; }\n');
+  const of = (text, n) => list.filter(([s]) => s === text)[n][1];
+  assert.equal(of('new', 0), 'function');
+  assert.equal(of('HashMap', 0), 'namespace');   // the use leaf
+  assert.equal(of('HashMap', 1), 'namespace');   // the scope of HashMap::new
+});
+
+test('TypeScript and TSX: generic calls are functions, new X is a class', async () => {
+  for (const file of ['a.ts', 'a.tsx']) {
+    const { list } = await roles(file, 'const [a] = useState<string>("");\nconst m = new Map<string, number>();\nconst f = new Foo(1);\n');
+    const of = (text) => list.find(([s]) => s === text)[1];
+    assert.equal(of('useState'), 'function', file);
+    assert.equal(of('Map'), 'type', file);
+    assert.equal(of('Foo'), 'type', file);
+  }
+});
+
+test('CSS: function names are function colour', async () => {
+  const { found } = await roles('a.css', 'a { width: calc(1px + var(--x)); background: url(a.png) }\n');
+  assert.equal(found.calc, 'function');
+  assert.equal(found.var, 'function');
+  assert.equal(found.url, 'function');
+});
+
+test('SQL: common functions are function colour, keywords stay keywords', async () => {
+  const { found } = await roles('q.sql', 'SELECT sum(a), coalesce(b, 0), row_number() OVER (ORDER BY c) FROM t WHERE x = now();\n');
+  for (const fn of ['sum', 'coalesce', 'row_number', 'now']) assert.equal(found[fn], 'function', fn);
+  assert.equal(found.SELECT, 'keyword');
+  assert.equal(found.FROM, 'keyword');
+});
+
+test('Dockerfile: instructions, flags, stages, variables, keys, ports, strings and directives', async () => {
+  const { list } = await roles('Dockerfile', '# syntax=docker/dockerfile:1\nFROM --platform=linux/amd64 node:22-alpine@sha256:abc AS build\nARG VERSION=1.0\nENV PORT=8080 NAME="x y"\nCOPY --from=build /app/dist ./dist\nRUN echo $HOME ${VERSION}\nEXPOSE 8080/tcp\nCMD ["node", "server.js"]\n');
+  const of = (text, n = 0) => list.filter(([s]) => s === text)[n][1];
+  assert.equal(of('# syntax=docker/dockerfile:1'), 'meta');
+  assert.equal(of('FROM'), 'keyword');
+  assert.equal(of('AS'), 'keyword');
+  assert.equal(of('build', 0), 'def-var');
+  assert.equal(of('build', 1), 'def-var');
+  assert.equal(of('--platform'), 'attr');
+  assert.equal(of('node:22-alpine@sha256:abc'), 'type');
+  assert.equal(of('VERSION'), 'def-prop');
+  assert.equal(of('PORT'), 'def-prop');
+  assert.equal(of('8080'), 'constant');
+  assert.equal(of('8080/tcp'), 'constant');
+  assert.equal(of('"x y"'), 'string');
+  assert.equal(of('$HOME'), 'constant');   // special(variableName) shares the constant label in the test highlighter
+  assert.equal(of('${VERSION}'), 'constant');
+  assert.equal(of('"node"'), 'string');
+  assert.equal(of('RUN'), 'keyword');
+});

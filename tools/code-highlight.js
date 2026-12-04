@@ -61,7 +61,7 @@ export const codeTheme = EditorView.theme({
   "&": { height: "100%", color: c("fg"), backgroundColor: c("bg"), fontSize: "12.5px" },
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": { fontFamily: "var(--mono)", lineHeight: "1.65", overflow: "auto", fontVariantLigatures: "none" },
-  ".cm-content": { caretColor: c("cursor"), padding: "10px 0 24px" },
+  ".cm-content": { caretColor: c("cursor"), padding: "10px 0 56px" },   // 56px: clears the fixed bottom-right "Auto layout" control (fork-mobile.css),
   ".cm-line": { padding: "0 16px 0 10px" },
 
   // cursor
@@ -85,8 +85,8 @@ export const codeTheme = EditorView.theme({
   ".cm-selectionMatch": { backgroundColor: c("selection-blur"), outline: "1px solid var(--border-strong)", borderRadius: "2px" },
 
   // brackets
-  ".cm-matchingBracket, &.cm-focused .cm-matchingBracket": { backgroundColor: c("bracket-bg"), outline: `1px solid ${c("bracket-border")}`, borderRadius: "2px" },
-  ".cm-nonmatchingBracket, &.cm-focused .cm-nonmatchingBracket": { backgroundColor: "color-mix(in srgb, var(--danger) 22%, transparent)", outline: "1px solid var(--danger)", borderRadius: "2px" },
+  "&.cm-focused .cm-matchingBracket": { backgroundColor: c("bracket-bg"), outline: `1px solid ${c("bracket-border")}`, borderRadius: "2px" },
+  "&.cm-focused .cm-nonmatchingBracket": { backgroundColor: "color-mix(in srgb, var(--danger) 22%, transparent)", outline: "1px solid var(--danger)", borderRadius: "2px" },
 
   // search: every hit is an amber outline with a light wash (the terminal's search language);
   // the current hit is solid amber with the text knocked out
@@ -95,7 +95,7 @@ export const codeTheme = EditorView.theme({
   ".cm-searchMatch.cm-searchMatch-selected, .cm-searchMatch.cm-searchMatch-selected *": { color: c("match-current-fg") },
 
   // folding (when foldGutter() is added)
-  ".cm-foldGutter .cm-gutterElement": { padding: "0 4px", color: c("gutter"), cursor: "pointer" },
+  ".cm-foldGutter .cm-gutterElement": { boxSizing: "border-box", width: "14px", padding: "0 2px", textAlign: "center", color: c("gutter"), cursor: "pointer" },
   ".cm-foldGutter .cm-gutterElement:hover": { color: c("fg") },
   ".cm-foldPlaceholder": { margin: "0 4px", padding: "0 6px", border: "1px solid var(--border-strong)", borderRadius: "4px", backgroundColor: "var(--surface-3)", color: "var(--dim)" },
 
@@ -105,7 +105,13 @@ export const codeTheme = EditorView.theme({
   ".cm-panels.cm-panels-bottom": { borderTop: "1px solid var(--border)" },
   ".cm-panel.cm-search": { padding: "8px 34px 8px 12px", fontFamily: "var(--sans)", fontSize: "12px", lineHeight: "1.4" },
   ".cm-panel.cm-search label": { display: "inline-flex", alignItems: "center", gap: "4px", margin: "0 8px 0 2px", color: "var(--dim)", fontSize: "11.5px" },
-  ".cm-panel.cm-search input[type=checkbox]": { accentColor: "var(--accent)", margin: "0" },
+  ".cm-panel.cm-search input[type=checkbox]": { appearance: "none", WebkitAppearance: "none", width: "13px", height: "13px", margin: "0", flex: "none",
+    border: "1px solid var(--border-strong, var(--border))", borderRadius: "3px", backgroundColor: "var(--surface-2)", cursor: "pointer", display: "inline-block", position: "relative" },
+  ".cm-panel.cm-search input[type=checkbox]:checked": { backgroundColor: "var(--accent)", borderColor: "var(--accent)" },
+  ".cm-panel.cm-search input[type=checkbox]:checked::after": { content: '""', position: "absolute", left: "3.5px", top: "0.5px", width: "3px", height: "7px",
+    border: "solid var(--bg, #fff)", borderWidth: "0 1.5px 1.5px 0", transform: "rotate(45deg)" },
+  ".cm-panel.cm-search input[type=checkbox]:focus-visible": { outline: "2px solid var(--accent)", outlineOffset: "1px" },
+  ".cm-searchCount": { margin: "0 8px", color: "var(--dim)", fontSize: "11.5px", fontVariantNumeric: "tabular-nums", whiteSpace: "nowrap" },
   ".cm-textfield": { minWidth: "180px", margin: "0 6px 0 0", padding: "5px 8px", border: "1px solid var(--border)", borderRadius: "7px",
     backgroundColor: "var(--surface-2)", color: "var(--text)", fontFamily: "var(--sans)", fontSize: "12px", outline: "none" },
   ".cm-textfield:focus": { borderColor: "var(--accent)" },
@@ -121,6 +127,7 @@ export const codeTheme = EditorView.theme({
 
   // tooltips, special characters, the host's read-along cue
   ".cm-tooltip": { border: "1px solid var(--border-strong)", borderRadius: "8px", backgroundColor: "var(--surface-2)", color: "var(--text)", boxShadow: "0 4px 14px var(--shadow)" },
+  ".cm-yamlConstant, .cm-yamlConstant *": { color: c("constant") },   // YAML true / null / numbers (tools/code-yaml.js)
   ".cm-specialChar": { color: c("invalid") },
   ".cm-readAlong": { backgroundColor: "color-mix(in srgb, #f0be4d 26%, transparent)" },
 });

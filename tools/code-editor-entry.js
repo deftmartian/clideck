@@ -8,6 +8,8 @@ import { LanguageDescription, syntaxHighlighting, bracketMatching, indentOnInput
 import { languages } from "./code-languages.js";
 import { search, searchKeymap, openSearchPanel, highlightSelectionMatches } from "@codemirror/search";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { searchPhrases, searchCounter } from "./code-search-ui.js";
+import { yamlConstants } from "./code-yaml.js";
 import { codeHighlight, codeTheme } from "./code-highlight.js";
 
 // The read-along mark: one decoration range, set and cleared by the host (content-dock codeReadAlong).
@@ -52,7 +54,8 @@ export async function openView({ parent, doc, name, onChange, onSave, wrap = fal
       lineNumbers(), foldGutter({ openText: "\u2304", closedText: "\u203a" }), highlightActiveLine(), highlightActiveLineGutter(), highlightSpecialChars(), drawSelection(),
       history(), indentOnInput(), bracketMatching(), highlightSelectionMatches(),
       syntaxHighlighting(codeHighlight), codeTheme, support, markField,
-      search({ top: true }),
+      ...(description.name === "YAML" ? [yamlConstants] : []),
+      search({ top: true }), searchPhrases, searchCounter,
       keymap.of([
         { key: "Mod-s", run: () => { if (onSave) onSave(); return true; }, preventDefault: true },
         { key: "Mod-h", run: openSearchPanel, preventDefault: true },
