@@ -172,6 +172,12 @@ function normalizeViewerText(value) {
     .replace(/\n{3,}/g, "\n\n").trim().slice(0, MAX_VIEWER_TEXT);
 }
 function documentIndex(item) {
+  // Fork: the code view (fork-code-view.js) renders only the lines on screen, so it hands over the whole text
+  // instead; there are no DOM nodes to map back to, hence no parts (and no read-along highlight, see below).
+  if (item && item.kind === "text" && item.node && typeof item.node._readText === "function") {
+    const { text, at, truncated } = normalizeWithMap(item.node._readText());
+    return { root: item.node, text, at, parts: [], truncated };
+  }
   return docTextIndex(item && item.node && item.kind === "markdown" ? item.node.querySelector?.(".md-view")
     : item && item.node && item.kind === "text" ? item.node.querySelector?.(".ct-text-body") : null);
 }
@@ -364,6 +370,30 @@ function previewReadAlong(item, meta) {
     dispose() { post({ ck: "clear" }); },
   };
 }
+// Fork: the code view's document is one string, and `index.at` maps the reduced text straight to offsets in it,
+// so the cue is marked by a CodeMirror decoration (and scrolled into view) instead of a DOM range.
+function codeReadAlong(item, meta, index, page, base, source) {
+  const view = item.node._codeView;
+  if (!view || typeof view.mark !== "function") return null;
+  const spans = meta.cues.map((cue) => {
+    let from = -1, to = -1;
+    for (let i = cue.textStart; i < cue.textEnd; i++) { const at = source.to[i]; if (at < 0) continue; if (from < 0) from = at; to = at; }
+    const start = from < 0 ? undefined : page.at[base + from], end = from < 0 ? undefined : page.at[base + to];
+    return start === undefined || end === undefined ? null : [index.at[start], index.at[end] + 1];
+  });
+  if (!spans.some(Boolean)) return null;
+  const clear = () => { try { view.mark(null); } catch {} };
+  return {
+    show(cue) {
+      clear();
+      const current = visibleItem(meta.contentId);
+      if (!current || current.id !== meta.contentId || store.activeId !== meta.sessionId) return;
+      const span = spans[cue];
+      if (span) { try { view.mark(span[0], span[1]); } catch {} }
+    },
+    clear, dispose: clear,
+  };
+}
 function viewerReadAlong(meta) {
   if (typeof Highlight !== "function" || typeof CSS === "undefined" || !CSS.highlights) return null;
   const item = visibleItem(meta.contentId);
@@ -391,6 +421,7 @@ function viewerReadAlong(meta) {
     if (first >= 0 && first === page.text.lastIndexOf(source.text)) base = first;   // unique, or nothing
   }
   if (base < 0) return null;
+  if (typeof item.node._readText === "function") return codeReadAlong(item, meta, index, page, base, source);   // fork
 
   // reduced page index -> the character it came from -> the node holding it
   const nodeAt = (reduced) => {
@@ -580,6 +611,9 @@ function renderDock() {
   groups.afterRender(entry);   // fork: save the layout; side shells follow their tab's visibility
 }
 
+// Fork: the code view changes what a tab shows (unsaved dot) or offers (Edit / Save) after the dock last rendered.
+export function repaintDock() { renderDock(); }
+
 registerShowTerminal(showTerminalTab);   // plugin-composition must not import this module (import cycle)
 export function showTerminalTab() {
   const entry = docks.get(store.activeId);
@@ -610,7 +644,8 @@ function docTab(it, on, entry) {
   const label = h("span", "cd-tab-name"); label.textContent = it.name || it.kind; label.title = it.name || it.kind;
   const close = h("button", "cd-tab-x", X); close.type = "button"; close.title = "Close"; close.setAttribute("aria-label", "Close " + (it.name || it.kind));
   close.addEventListener("click", (e) => { e.stopPropagation(); closeItem(store.activeId, it.id); });
-  tab.append(label, close);
+  if (it.dirty) { tab.classList.add("dirty"); const dot = h("span", "cd-tab-dirty"); dot.title = "Unsaved changes"; dot.setAttribute("role", "img"); dot.setAttribute("aria-label", "Unsaved changes"); tab.append(label, dot, close); }   // fork: code view edits
+  else tab.append(label, close);
   tab.addEventListener("click", () => selectTab(entry, it.id, tab));
   // The tab is where the document's IDENTITY lives, so its menu answers "what file is this?". Only a document
   // the engine sourced from disk has an answer; a payload the agent sent inline has no file, and the row says
@@ -766,6 +801,7 @@ function paintDockTools(item, strip = tabsEl) {   // fork: each group strip carr
   if (!item || (!previewable && !hasActions("viewer.header"))) return null;
   const toolbar = h("div", "cd-viewer-actions"); toolbar.setAttribute("role", "toolbar"); toolbar.setAttribute("aria-label", "Document actions");
   toolbar.appendChild(h("div", "cd-viewer-plugin-slot"));
+  if (item && item.node && item.node._viewerTools) toolbar.appendChild(item.node._viewerTools);   // fork: the code view's Edit / Save
   if (previewable) {
     const reload = h("button", "cd-viewer-action cd-dock-refresh", REFRESH); reload.type = "button";
     reload.title = "Reload preview"; reload.setAttribute("aria-label", "Reload preview");
@@ -871,6 +907,7 @@ function htmlShell(item, fail) {
 let refreshRevision = 0;
 function reloadPreview(item) {
   if (!item || item.workspace || !item.url || !viewerFor(item.kind)) return false;
+  if (item.node && item.node._beforeClose && !item.node._beforeClose()) return false;   // fork: unsaved code view edits
   const url = new URL(item.url, location.href || "http://localhost");
   url.searchParams.set("r", Date.now() + "-" + ++refreshRevision);
   item.url = item.url.startsWith("/") ? url.pathname + url.search + url.hash : url.href;
@@ -901,6 +938,7 @@ function closeItem(sid, id) {
     dropLocally(sid, id, true);
     return;
   }
+  if (item.node && item.node._beforeClose && !item.node._beforeClose()) return;   // fork: unsaved code view edits
   tombstone(sid, id);
   closeContent(sid, id);   // durable: the engine drops the asset, so replay cannot bring this tab back
   dropLocally(sid, id, true);

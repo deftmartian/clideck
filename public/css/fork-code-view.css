@@ -1,0 +1,57 @@
+/* Code view (public/js/fork-code-view.js): CodeMirror in a tab body. Syntax colours are variables so a light/dark
+   switch repaints through CSS alone; the editor's own chrome (tools/code-editor-entry.js) reads the app tokens. */
+/* Code view palette. Dark is the base; light overrides only the literal colours.
+   Everything defined with var()/color-mix() over app tokens follows data-theme by itself. */
+:root {
+  /* syntax */
+  --code-keyword:#e18063; --code-function:#6f99f0; --code-type:#e0a5cc; --code-string:#9fd6b3;
+  --code-constant:#f5d584; --code-property:#a1dcfa; --code-comment:#8b8f9b;
+  --code-operator:#c5c8d1; --code-punct:#a1a4ad; --code-meta:#a1a4ad;
+  --code-invalid:#e06a6a; --code-inserted:#8fe8cd; --code-deleted:#f56a64; --code-changed:#e6b04a;
+  --code-gutter:#787b85;
+  /* aliases: retune one role without touching the module */
+  --code-tag:var(--code-keyword); --code-heading:var(--code-keyword); --code-link:var(--code-function);
+  /* chrome, all from app tokens */
+  --code-bg:var(--surface-1); --code-fg:var(--text); --code-cursor:var(--accent); --code-gutter-active:var(--dim);
+  --code-active-line:color-mix(in srgb, var(--text) 4.5%, transparent);
+  --code-selection:color-mix(in srgb, var(--text) 16%, transparent);
+  --code-selection-blur:color-mix(in srgb, var(--text) 9%, transparent);
+  --code-bracket-bg:var(--accent-soft); --code-bracket-border:color-mix(in srgb, var(--accent) 60%, transparent);
+  --code-match-bg:color-mix(in srgb, var(--working) 22%, transparent);
+  --code-match-border:color-mix(in srgb, var(--working) 60%, transparent);
+  --code-match-current-bg:var(--working); --code-match-current-fg:var(--code-bg);
+}
+:root[data-theme="light"] {
+  --code-keyword:#942f1c; --code-function:#1653ce; --code-type:#6e0a72; --code-string:#005d4a;
+  --code-constant:#856a00; /* 4.62:1 on the light code background #f1f2f5 (WCAG AA needs 4.5) */ --code-property:#0e657e; --code-comment:#6a6d76;
+  --code-operator:#44474e; --code-punct:#5c5f66; --code-meta:#5c5f66;
+  --code-invalid:#b5342a; --code-inserted:#0a7861; --code-deleted:#a01010; --code-changed:#8c610e;
+  --code-gutter:#7c7f86;
+}
+/* Scrollbar: Chromium/WebKit already get app.css's global ::-webkit-scrollbar rules. Firefox needs the standard
+   properties; they are fenced off because setting them in Chromium would switch the ::-webkit- styling off. */
+@supports not selector(::-webkit-scrollbar) {
+  .cv-editor .cm-scroller { scrollbar-width:thin; scrollbar-color:var(--fill-subtle) transparent; }
+}
+
+.cd-code { display:flex; flex-direction:column; height:100%; min-height:0; overflow:hidden; background:var(--code-bg); }
+.cv-meta { flex:0 0 auto; display:flex; align-items:center; gap:10px; padding:7px 16px; border-bottom:1px solid var(--border);
+  color:var(--faint); background:var(--bg-side); font:600 9.5px/1.2 var(--mono); letter-spacing:.075em; text-transform:uppercase; }
+.cv-meta .cv-note { margin-left:auto; text-transform:none; letter-spacing:0; font:500 11.5px var(--sans); color:var(--dim); }
+.cv-editor { flex:1 1 auto; min-height:0; }
+.cv-editor .cm-editor { height:100%; }
+.cv-meta .cv-note.dirty { color:var(--working); }
+.cv-meta .cv-note.bad { color:var(--danger); }
+.cv-tools { display:flex; align-items:center; gap:3px; }
+.cv-tools [hidden] { display:none; }
+.cv-edit.on, .cv-wrap.on { color:var(--accent); background:var(--accent-soft); border-color:var(--border); }
+.cv-edit:disabled, .cv-save:disabled { cursor:default; opacity:.4; }
+.cv-banner { flex:0 0 auto; display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 16px; border-bottom:1px solid var(--border);
+  background:color-mix(in srgb, var(--working) 14%, var(--surface-1)); color:var(--text); font:500 12.5px var(--sans); }
+.cv-banner[hidden] { display:none; }
+.cv-banner span { margin-right:auto; }
+.cv-btn { padding:3px 10px; border:1px solid var(--border-strong); border-radius:6px; background:var(--surface-3); color:var(--text); font:550 12px var(--sans); cursor:pointer; }
+.cv-btn:hover { background:var(--fill-subtle); }
+.cv-btn:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+.cd-tab-dirty { flex:0 0 auto; width:7px; height:7px; margin:0 2px 0 4px; border-radius:50%; background:var(--accent); }
+.cd-tab.dirty .cd-tab-x { margin-left:0; }

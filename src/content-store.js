@@ -153,6 +153,19 @@ async function resolveFilePath(filePath, kind) {
   return { path, name: basename(path), ...type };
 }
 
+// UTF-8 sniff for the text fallback: binary or oversized files are refused with the usual content errors.
+async function sniffText(path) {
+  try {
+    await readText(path);
+  } catch (readError) {
+    throw new ContentError(
+      readError.code || 'unsupported_type',
+      readError.message,
+      readError.code === 'too_large' ? 413 : 415,
+    );
+  }
+}
+
 async function resolveContentPath(cwd, filePath, kind) {
   validateFilePath(filePath);
   let root;
@@ -212,7 +225,15 @@ class ContentStore {
   }
 
   async addFile(sessionId, cwd, filePath, kind) {
-    const content = await resolveContentPath(cwd, filePath, kind);
+    let content;
+    try { content = await resolveContentPath(cwd, filePath, kind); }
+    catch (error) {
+      // Fork: an unknown extension shows as text when the file is UTF-8 (same check as addOpenFile), so
+      // `clideck show foo.py` works without --kind. An explicit --kind is never second-guessed.
+      if (error.code !== 'unsupported_type' || requestedKind(kind)) throw error;
+      content = await resolveContentPath(cwd, filePath, 'text');
+      await sniffText(content.path);
+    }
     return this.store(sessionId, { ...content, cwd, source: 'file' });
   }
 
@@ -223,15 +244,7 @@ class ContentStore {
       if (error.code !== 'unsupported_type') throw error;
       content = await resolveFilePath(filePath, 'text');
       // User-opened source/extensionless files may use the text viewer; reject binary/large fallbacks.
-      try {
-        await readText(content.path);
-      } catch (readError) {
-        throw new ContentError(
-          readError.code || 'unsupported_type',
-          readError.message,
-          readError.code === 'too_large' ? 413 : 415,
-        );
-      }
+      await sniffText(content.path);
     }
     return this.store(sessionId, { ...content, source: 'file', scope: 'user' });
   }
@@ -529,18 +542,20 @@ class ContentStore {
     sessionNames.set(content.name, contentId);
   }
 
-  async getServable(contentId) {
+  // Fork: getServable's resolution, but throwing the ContentError (not_found, outside_scope, ...) instead of
+  // collapsing it to null, so src/fork/content-edit.js can say why a save was refused.
+  async servable(contentId) {
     const content = this.get(contentId);
-    if (!content) return null;
+    if (!content) throw new ContentError('not_found', 'Content was not found.', 404);
     if (content.source !== 'file') return content;
-    try {
-      const resolved = content.scope === 'user'
-        ? await resolveFilePath(content.path, content.kind)
-        : await resolveContentPath(content.cwd, content.path, content.kind);
-      return { ...content, path: resolved.path, mime: resolved.mime };
-    } catch {
-      return null;
-    }
+    const resolved = content.scope === 'user'
+      ? await resolveFilePath(content.path, content.kind)
+      : await resolveContentPath(content.cwd, content.path, content.kind);
+    return { ...content, path: resolved.path, mime: resolved.mime };
+  }
+
+  async getServable(contentId) {
+    try { return await this.servable(contentId); } catch { return null; }
   }
 
   async replay(sessionId) {

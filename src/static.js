@@ -94,7 +94,7 @@ async function serveStatic(req, res, { uiVersion } = {}) {
     }
     res.writeHead(200, {
       'Content-Type': contentType,
-      'Cache-Control': /^\/build\/[a-zA-Z0-9_-]+-[A-Z0-9]{8}\.js$/.test(pathname) ? 'public, max-age=31536000, immutable' : 'no-cache',
+      'Cache-Control': /^\/(build\/[a-zA-Z0-9_-]+-[A-Z0-9]{8}|vendor\/code\/chunk-[A-Z0-9]{8})\.js$/.test(pathname) ? 'public, max-age=31536000, immutable' : 'no-cache',
       'Vary': 'Accept-Encoding',
       ...(encoding && { 'Content-Encoding': encoding }),
       'X-Content-Type-Options': 'nosniff',

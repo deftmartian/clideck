@@ -64,7 +64,7 @@ export async function attachPickedFiles(session, files, directory = filesDirecto
   const view = views.get(session.id);
   if (view?.path === directory) void view.refresh();
 }
-function recoverEditor(path, value, eol) {
+export function recoverEditor(path, value, eol) {
   const overlay = el('div', undefined, 'files-recovery');
   const dialog = el('section'); dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true');
   dialog.setAttribute('aria-label', 'Unsaved file recovery');

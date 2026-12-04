@@ -411,7 +411,8 @@ test('CLI show broadcasts scoped content and serves ranged media', async () => {
   writeFileSync(join(cwd, 'changes.patch'), '@@ -1 +1 @@');
   writeFileSync(join(cwd, 'data.json'), '{"value":1}');
   writeFileSync(join(cwd, 'positions.csv'), 'symbol,notes\r\n001,"a,b"\r\n');
-  writeFileSync(join(cwd, 'unsupported.bin'), 'unsupported');
+  writeFileSync(join(cwd, 'unsupported.bin'), Buffer.from([0x50, 0, 0xff, 0x4b]));
+  writeFileSync(join(cwd, 'tool.py'), 'print(1)\n');
   writeFileSync(join(dataDir, 'outside.png'), Buffer.from('outside'));
   symlinkSync(join(dataDir, 'outside.png'), join(cwd, 'linked.png'));
 
@@ -600,7 +601,7 @@ test('CLI show broadcasts scoped content and serves ranged media', async () => {
     assert.match(linked.stderr, /outside the session working directory/i);
     const unsupported = await runCli(['show', 'unsupported.bin'], env, '', cwd);
     assert.equal(unsupported.code, 1);
-    assert.match(unsupported.stderr, /unsupported content file type/i);
+    assert.match(unsupported.stderr, /not utf-8 text|binary data/i);   // fork: unknown extensions fall back to text only for UTF-8
     const payloadOnlyFile = await runCli(
       ['show', 'data.json', '--kind', 'chart'],
       env,
@@ -613,6 +614,11 @@ test('CLI show broadcasts scoped content and serves ranged media', async () => {
     assert.equal(missing.code, 1);
     assert.match(missing.stderr, /not found/i);
     assert.equal(broadcasts.length, eventCount);
+    const source = await runCli(['show', 'tool.py'], env, '', cwd);   // fork: unknown extension, UTF-8 -> text
+    assert.equal(source.code, 0);
+    assert.equal(broadcasts.length, eventCount + 1);
+    assert.equal(broadcasts.at(-1).kind, 'text');
+    broadcasts.pop();
 
     const unknown = await runCli(['show', 'preview.png'], {
       CLIDECK_SESSION_ID: 'missing-session',
