@@ -627,6 +627,23 @@ plugin's own header action. The plugin stays installed as a fallback.
   code view's `heavyReason` numbers; a test keeps them equal): git's patch in the
   fixed renderer. Line endings are compared as LF with a note. A submodule shows a
   pointer card (its new commit is not read: that would run git inside it).
+- *Conflicts and floods.* A conflicted path is one row with badge `U` (git's
+  letter; an untracked file is `?`): our side (stage 2, HEAD) against the worktree
+  with its markers, a "Merge conflict" note, and in Staged a card saying the file
+  is unmerged. Untracked files are capped at 2,000 (the plugin's number) with an
+  honest "N more" notice; if `status --untracked-files=all` overflows git's output
+  buffer the list falls back to one note per untracked directory, then to none, so
+  the tracked changes always open. A hand-edited `.git/worktrees/*/gitdir` is
+  ignored unless the worktree's common git dir is the session repository's.
+- *Concurrency.* The client queues file requests three at a time and retries the
+  server's `busy` (503, `retry: true`) with a short back-off; the server shares one
+  listing between simultaneous requests for the same scope. A scope or worktree
+  switch drops the older poll's answer.
+- *Split alignment.* `@codemirror/merge` drops a height change that arrives while its
+  own measure is queued, which left the two panes' spacers sized from stale heights
+  (panes 13-44 px apart on some loads). `openDiff` asks the merge view to measure
+  again after every height or viewport change. Both editors are `readOnly` and
+  `editable:false` (no keyboard on phones).
 - *Refresh.* While the tab is visible the view polls `/summary` every 3 s; an
   unchanged `revision` repaints nothing. Only open files whose signature changed
   are refetched, updated in place (no rebuild), and marked "Updated". The scroll

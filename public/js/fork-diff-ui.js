@@ -45,7 +45,7 @@ export function parsePatch(source) {
   const lines = String(source == null ? "" : source).replace(/\r\n?/g, "\n").split("\n");
   if (lines.length && lines[lines.length - 1] === "") lines.pop();
   const files = [];
-  let file = null, hunk = null, oldLeft = 0, newLeft = 0, oldNo = 0, newNo = 0, binaryBlock = false, lenient = false;
+  let file = null, hunk = null, oldLeft = 0, newLeft = 0, oldNo = 0, newNo = 0, binaryBlock = false;
   const start = (names) => {
     file = { oldPath: names ? names[0] : "", newPath: names ? names[1] : "", status: "M", binary: false, oldMode: "", newMode: "", similarity: 0, header: [], hunks: [], additions: 0, deletions: 0, sawNames: false };
     files.push(file); hunk = null; binaryBlock = false; return file;
@@ -60,15 +60,14 @@ export function parsePatch(source) {
   };
   for (let index = 0; index < lines.length; index++) {
     const raw = lines[index];
-    const inHunk = hunk && (oldLeft > 0 || newLeft > 0 || lenient);
+    const inHunk = hunk && (oldLeft > 0 || newLeft > 0);
     if (inHunk) {
       if (raw[0] === "\\") { const last = hunk.lines.at(-1); if (last) last.noEol = true; continue; }
       const c = raw[0];
-      if (lenient && (raw.startsWith("@@") || raw.startsWith("diff ") )) { lenient = false; hunk = null; }
-      else if (c === "+" && (lenient || newLeft > 0)) { push("add", raw.slice(1)); newLeft--; continue; }
-      else if (c === "-" && (lenient || oldLeft > 0)) { push("del", raw.slice(1)); oldLeft--; continue; }
-      else if ((c === " " || raw === "") && (lenient || (oldLeft > 0 && newLeft > 0))) { push("ctx", raw.slice(1)); oldLeft--; newLeft--; continue; }
-      else if (!lenient) { hunk = null; }   // counts ran out or the patch is malformed: read this line as a header again
+      if (c === "+" && newLeft > 0) { push("add", raw.slice(1)); newLeft--; continue; }
+      else if (c === "-" && oldLeft > 0) { push("del", raw.slice(1)); oldLeft--; continue; }
+      else if ((c === " " || raw === "") && oldLeft > 0 && newLeft > 0) { push("ctx", raw.slice(1)); oldLeft--; newLeft--; continue; }
+      else { hunk = null; }   // counts ran out or the patch is malformed: read this line as a header again
     }
     if (hunk && !inHunk && raw[0] === "\\") { const last = hunk.lines.at(-1); if (last) last.noEol = true; continue; }
     if (raw.startsWith("diff --git ")) { start(gitHeaderNames(raw.slice(11))); file.header.push(raw); continue; }
@@ -76,7 +75,7 @@ export function parsePatch(source) {
     const m = raw.match(/^@@+ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@+(.*)$/);
     if (m) {
       if (!file) start(null);
-      oldNo = +m[1]; newNo = +m[3]; oldLeft = m[2] === undefined ? 1 : +m[2]; newLeft = m[4] === undefined ? 1 : +m[4]; lenient = false;
+      oldNo = +m[1]; newNo = +m[3]; oldLeft = m[2] === undefined ? 1 : +m[2]; newLeft = m[4] === undefined ? 1 : +m[4];
       hunk = { header: raw, context: m[5].trim(), oldStart: oldNo, newStart: newNo, lines: [] }; file.hunks.push(hunk);
       continue;
     }
@@ -118,9 +117,9 @@ export function parsePatch(source) {
 }
 
 // ── badges, names, cards ─────────────────────────────────────────────────────────────────────────────────
-export const STATUS = { M: "Modified", A: "Added", D: "Deleted", R: "Renamed", C: "Conflict", T: "Type changed", U: "Untracked" };
+export const STATUS = { M: "Modified", A: "Added", D: "Deleted", R: "Renamed", C: "Copied", T: "Type changed", U: "Unmerged (conflict)", "?": "Untracked" };
 export const badge = (status) => {
-  const el = t("span", "chg-badge chg-s-" + status, status);
+  const el = t("span", "chg-badge chg-s-" + (status === "?" ? "new" : status), status);
   el.title = STATUS[status] || status; el.setAttribute("aria-label", STATUS[status] || status);
   return el;
 };
@@ -211,7 +210,6 @@ function wordMarks(lines) {
         while (p < max && x.text[p] === y.text[p]) p++;
         let s = 0;
         while (s < max - p && x.text[x.text.length - 1 - s] === y.text[y.text.length - 1 - s]) s++;
-        if (p + s >= Math.min(x.text.length, y.text.length) && Math.abs(x.text.length - y.text.length) > 0 && p + s === Math.min(x.text.length, y.text.length)) { /* a pure insertion or removal still marks */ }
         x.mark = [p, x.text.length - s]; y.mark = [p, y.text.length - s];
       }
     }

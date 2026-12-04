@@ -13,7 +13,7 @@ import { registerRestorer } from "./fork-groups.js";
 import { registerAction, setActionFilter } from "./ui/action-registry.js";
 import { registerCoreViewer, viewerFor } from "./ui/viewer-registry.js";
 import { renderDiff } from "./ui/content-renderers.js";
-import { t, parsePatch, buildPatchBody, paintPatchTokens, fileCard, noteCard, counts, bytesLabel } from "./fork-diff-ui.js";
+import { t, parsePatch, buildPatchBody, paintPatchTokens, fileCard, noteCard, counts, bytesLabel, badge } from "./fork-diff-ui.js";
 
 const POLL_MS = 3000;
 const SCOPES = [["uncommitted", "Uncommitted"], ["staged", "Staged"], ["unstaged", "Unstaged"], ["branch", "Branch vs base"]];
@@ -35,14 +35,30 @@ const store_ = {
 };
 const MODE_KEY = "clideck.changesMode", WRAP_KEY = "clideck.changesWrap", baseKey = (repo) => "clideck.changesBase." + repo;
 
+// A view opens up to a dozen files at once, and the server answers `busy` past six concurrent requests (two windows,
+// or a phone beside a desktop, can reach that too): file requests wait their turn here, and a busy answer is retried.
+const MAX_FILE_REQUESTS = 3, BUSY_RETRIES = 6;
+let fileSlots = 0; const fileQueue = [];
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function slot(task) {
+  if (fileSlots >= MAX_FILE_REQUESTS) await new Promise((resolve) => fileQueue.push(resolve));
+  fileSlots++;
+  try { return await task(); } finally { fileSlots--; const next = fileQueue.shift(); if (next) next(); }
+}
 async function api(route, params) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await (route === "file" ? slot(() => once(route, params)) : once(route, params)); }
+    catch (error) { if (!error.retry || attempt >= BUSY_RETRIES) throw error; await sleep(250 * (attempt + 1)); }
+  }
+}
+async function once(route, params) {
   const url = "/api/changes/" + route + "?" + new URLSearchParams(Object.fromEntries(Object.entries(params).filter(([, v]) => v !== undefined && v !== ""))).toString();
   const response = await fetch(url, { cache: "no-store" });
   let data = null;
   try { data = await response.json(); } catch {}
   if (response.ok === false || !data || data.ok === false) {
     const error = new Error((data && data.message) || "HTTP " + response.status);
-    error.code = data && data.error; throw error;
+    error.code = data && data.error; error.retry = !!(data && data.retry) || response.status === 503; throw error;
   }
   return data;
 }
@@ -56,7 +72,7 @@ const ICONS = {
 const icon = (name) => '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + ICONS[name] + "</svg>";
 const button = (cls, label, inner) => { const b = h("button", "chg-btn " + cls, inner); b.type = "button"; b.title = label; b.setAttribute("aria-label", label); return b; };
 
-function buildChanges(session) {
+function buildChanges(session, { focus = false } = {}) {
   const sessionId = session.id;
   const root = t("section", "chg-root"); root.setAttribute("aria-label", "Changes"); root.tabIndex = -1;
   // toolbar
@@ -67,6 +83,9 @@ function buildChanges(session) {
   const scopeGroup = t("div", "chg-seg"); scopeGroup.setAttribute("role", "group"); scopeGroup.setAttribute("aria-label", "Scope");
   const scopeButtons = new Map();
   for (const [value, label] of SCOPES) { const b = t("button", "chg-seg-btn", label); b.type = "button"; b.dataset.scope = value; scopeButtons.set(value, b); scopeGroup.append(b); }
+  // on a phone the four scope buttons would need a row of their own: a select carries the same choice in one control
+  const scopeSelect = t("select", "chg-select chg-scope-select"); scopeSelect.setAttribute("aria-label", "Scope");
+  for (const [value, label] of SCOPES) { const o = t("option", "", label); o.value = value; scopeSelect.append(o); }
   const baseSelect = t("select", "chg-select chg-base"); baseSelect.setAttribute("aria-label", "Base branch"); baseSelect.hidden = true;
   const spacer = t("span", "chg-spacer");
   const modeGroup = t("div", "chg-seg chg-mode-seg"); modeGroup.setAttribute("role", "group"); modeGroup.setAttribute("aria-label", "Layout");
@@ -78,7 +97,7 @@ function buildChanges(session) {
   const prevFile = button("chg-prev-file", "Previous file (Alt+Up)", icon("prevFile")), nextFile = button("chg-next-file", "Next file (Alt+Down)", icon("nextFile"));
   const refreshButton = button("chg-refresh", "Refresh", icon("refresh"));
   const navGroup = t("div", "chg-nav"); navGroup.append(prevHunk, nextHunk, prevFile, nextFile);
-  bar.append(filesButton, treeSelect, scopeGroup, baseSelect, spacer, modeGroup, wrapButton, navGroup, refreshButton);
+  bar.append(filesButton, treeSelect, scopeGroup, scopeSelect, baseSelect, spacer, modeGroup, wrapButton, navGroup, refreshButton);
   // body
   const main = t("div", "chg-main");
   const list = t("aside", "chg-list"); list.setAttribute("aria-label", "Changed files");
@@ -99,14 +118,15 @@ function buildChanges(session) {
   root.append(bar, main, foot);
 
   // state
-  const prefs = { mode: store_.get(MODE_KEY) === "split" ? "split" : "unified", wrap: store_.get(WRAP_KEY) === "1" };
+  const prefs = { mode: store_.get(MODE_KEY) === "split" ? "split" : "unified", wrap: store_.get(WRAP_KEY) === null ? null : store_.get(WRAP_KEY) === "1" };   // null: never chosen, so wrap on a phone and not elsewhere
   const st = { info: null, wt: "", scope: null, base: "", summary: null, revision: "", scopeByTree: new Map(), narrow: false, filter: "" };
   const sections = new Map();     // path -> section
-  let disposed = false, timer = null, refreshing = false, again = false, seq = 0, lastAnchor = null, io = null, ro = null, checkedAt = null, activePath = "";
+  let disposed = false, timer = null, refreshing = false, again = false, failures = 0, seq = 0, lastAnchor = null, io = null, ro = null, checkedAt = null, activePath = "";
 
   const bundleCache = { value: null };
   const bundle = () => loadBundle().then((b) => { bundleCache.value = b; return b; });
   const effectiveMode = () => (st.narrow ? "unified" : prefs.mode);
+  const effectiveWrap = () => (prefs.wrap === null ? st.narrow : prefs.wrap);
 
   // ── place keeping: the scroll position follows the file the reader was looking at, however content above it grows
   const scrollTop = () => scroll.getBoundingClientRect().top;
@@ -114,14 +134,16 @@ function buildChanges(session) {
     const top = scrollTop();
     for (const section of ordered()) {
       const r = section.card.el.getBoundingClientRect();
-      if (r.bottom > top + 1) return { el: section.card.el, offset: r.top - top };
+      if (r.bottom > top + 1) return { el: section.card.el, offset: r.top - top, at: scroll.scrollTop };
     }
     return null;
   };
   const restore = (anchor) => {
     if (!anchor || !anchor.el.isConnected || scroll.scrollTop === 0 && anchor.offset >= 0) return;
+    // A reader who has scrolled since the anchor was taken (a jump, a drag) owns the position: restoring the old anchor would undo it.
+    if (Math.abs(scroll.scrollTop - anchor.at) > 1) return;
     const delta = anchor.el.getBoundingClientRect().top - scrollTop() - anchor.offset;
-    if (Math.abs(delta) > 0.5) scroll.scrollTop += delta;
+    if (Math.abs(delta) > 0.5) { scroll.scrollTop += delta; anchor.at = scroll.scrollTop; }
   };
   const ordered = () => [...sectionsEl.children].map((el) => sections.get(el.dataset.path)).filter(Boolean);
   let scrollQueued = false;
@@ -193,7 +215,7 @@ function buildChanges(session) {
         const host = t("div", "chg-cm"); cardBody(section, host); section.hostEl = host;
         let controller;
         try {
-          controller = await b.openDiff({ parent: host, name: data.path, oldText, newText, mode: effectiveMode(), wrap: prefs.wrap, onHeight: () => restore(lastAnchor) });
+          controller = await b.openDiff({ parent: host, name: data.path, oldText, newText, mode: effectiveMode(), wrap: effectiveWrap(), onHeight: () => restore(lastAnchor) });
         } catch { if (id === section.seq && !disposed) await load(section, refresh, "patch"); return; }
         if (id !== section.seq || disposed) { controller.destroy(); return; }
         section.controller = controller;
@@ -212,7 +234,9 @@ function buildChanges(session) {
       destroyBody(section); cardBody(section, cardFor(data));
     }
     section.state = "ready"; section.loadedSig = data.sig;
-    if (changed) { section.card.updated.hidden = false; }
+    if (changed) { section.card.updated.hidden = false; setTimeout(() => { section.card.updated.hidden = true; }, 10000); }
+    // the summary moved on while this file was loading: load it again rather than leave the older content
+    if (section.meta.sig && data.sig && section.meta.sig !== data.sig && section.card.isOpen() && !disposed) { load(section, true); return; }
     lastAnchor = lastAnchor || anchorNow();
     markActive();
   }
@@ -221,6 +245,7 @@ function buildChanges(session) {
     const parts = [];
     if (data.eol && data.eol.old !== data.eol.new && data.eol.old !== "none" && data.eol.new !== "none") parts.push("Line endings " + data.eol.old.toUpperCase() + " → " + data.eol.new.toUpperCase() + " (compared as LF)");
     if (data.lossy) parts.push("Not valid UTF-8: shown with replacement characters");
+    if (data.flags && data.flags.conflict) parts.unshift("Merge conflict: the conflict markers below are part of the file");
     if (!parts.length) return null;
     return t("div", "chg-fallback", parts.join(" · "));
   }
@@ -238,6 +263,7 @@ function buildChanges(session) {
       return noteCard(lines.length ? "No content change" : "Unchanged content", lines);
     }
     if (data.reason === "large") return noteCard("Too large to display", [...sizeLine, "The file list and counts above come from git; the contents are withheld."]);
+    if (data.reason === "conflict") return noteCard("Merge conflict", [data.note || "This file has an unresolved merge conflict."]);
     if (data.reason === "special") return noteCard("Not a regular file", [data.note || ""].filter(Boolean));
     return noteCard("Can’t show this file", [data.note || "It could not be read."]);
   }
@@ -261,7 +287,7 @@ function buildChanges(session) {
     totals.append(t("b", "", String(total.files)), document.createTextNode(total.files === 1 ? " file " : " files "), counts(total.additions, total.deletions));
     filesText.textContent = "Files " + total.files;
   }
-  function statusBadge(status) { const el = t("span", "chg-badge chg-s-" + status, status); el.title = status; return el; }
+  const statusBadge = (status) => badge(status);
   function nameOnly(meta) {
     const wrap = t("span", "chg-name");
     const slash = meta.path.lastIndexOf("/");
@@ -284,6 +310,7 @@ function buildChanges(session) {
     for (const section of ordered()) { if (section.card.el.getBoundingClientRect().top <= top) current = section.meta.path; else break; }
     if (current === activePath) return;
     activePath = current;
+    const reached = sections.get(current); if (reached) reached.card.updated.hidden = true;
     for (const row of rows.children) row.classList.toggle("on", row.dataset.path === activePath);
   }
 
@@ -301,7 +328,7 @@ function buildChanges(session) {
         const headChanged = JSON.stringify([section.meta.status, section.meta.additions, section.meta.deletions, section.meta.flags, section.meta.mode, section.meta.oldPath]) !== JSON.stringify([meta.status, meta.additions, meta.deletions, meta.flags, meta.mode, meta.oldPath]);
         section.meta = meta;
         if (headChanged) section.card.repaint(meta);
-        if (sigChanged && section.state === "ready") { if (section.card.isOpen()) load(section, true); else { section.state = "idle"; destroyBody(section); section.card.body.replaceChildren(); } }
+        if (sigChanged && section.state === "ready") { if (section.card.isOpen()) load(section, true); else { section.state = "idle"; destroyBody(section); section.card.body.replaceChildren(); section.card.updated.hidden = false; } }
         else if (sigChanged && section.state === "error") section.state = "idle";
       }
       const at = sectionsEl.children[index];
@@ -313,8 +340,13 @@ function buildChanges(session) {
       if (st.scope === "branch" && summary.base && summary.base.fallback) empty.append(t("span", "", "There is no base branch to compare against here."));
       else if (st.scope === "branch") empty.append(t("span", "", "Compared with " + (summary.base && summary.base.label || "the base") + "."));
     }
-    notice.hidden = !summary.truncated;
-    if (summary.truncated) notice.textContent = summary.truncated + " more changed files are not listed.";
+    const more = [];
+    if (summary.truncated) more.push(summary.truncated + " more changed files are not listed.");
+    const un = summary.untracked || {};
+    if (un.more) more.push(un.more + " more untracked files are not shown.");
+    if (un.directories) more.push(un.directories + " untracked " + (un.directories === 1 ? "folder is" : "folders are") + " not expanded (too many files to list).");
+    if (un.unknown) more.push("Untracked files could not be listed (too many of them).");
+    notice.hidden = !more.length; notice.textContent = more.join(" ");
     paintList();
     for (const section of sections.values()) if (section.state === "idle" && section.card.isOpen() && inView(section)) ensure(section);
     restore(anchor); markActive();
@@ -333,21 +365,28 @@ function buildChanges(session) {
     foot.textContent = error ? "Couldn’t refresh: " + error + " · retrying" : where + base + (checkedAt ? "checked " + clock() : "");
   }
 
+  let inflight = "";
   async function refresh(manual) {
     if (disposed || !st.info) return;
-    if (refreshing) { again = true; return; }
-    refreshing = true;
+    const key = [st.wt, st.scope, st.base].join("\0");
+    // The same request is already out: ask for one more round afterwards. A different one (the reader switched scope,
+    // base or worktree) starts at once, and the older answer is dropped when it arrives.
+    if (refreshing && key === inflight) { if (manual === "force") again = "force"; else if (!again) again = true; return; }
+    refreshing = true; inflight = key;
     const mine = ++seq;
     try {
       const summary = await api("summary", { sessionId, wt: st.wt, scope: st.scope, base: st.base });
       if (disposed || mine !== seq) return;
-      checkedAt = Date.now();
+      checkedAt = Date.now(); failures = 0;
       if (summary.revision !== st.revision || manual === "force") reconcile(summary);
       paintFoot("");
     } catch (error) {
-      if (disposed) return;
+      if (disposed || mine !== seq) return;
+      failures++;
       if (!st.summary) { showFatal(error); } else paintFoot(error.message);
-    } finally { refreshing = false; if (again) { again = false; refresh(); } }
+    } finally {
+      if (mine === seq) { refreshing = false; if (again) { const next = again; again = false; refresh(next === "force" ? "force" : undefined); } }
+    }
   }
   function showFatal(error) {
     totals.textContent = "";
@@ -365,7 +404,8 @@ function buildChanges(session) {
   function schedule() {
     clearTimeout(timer);
     if (disposed) return;
-    timer = setTimeout(() => { if (visible()) refresh(); schedule(); }, POLL_MS);
+    // after repeated failures (a server that is down, a repository that went away) poll less often
+    timer = setTimeout(() => { if (visible()) refresh(); schedule(); }, POLL_MS * Math.min(10, 1 + Math.floor(failures / 3)));
   }
   const onVisible = () => { if (visible()) refresh(); };
   document.addEventListener("visibilitychange", onVisible);
@@ -387,7 +427,7 @@ function buildChanges(session) {
     const ref = scrollTop() + headRoom();
     const tops = hunkTops();
     const target = direction > 0 ? tops.find((t) => t.y > ref + 3) : [...tops].reverse().find((t) => t.y < ref - 3);
-    if (target) { scrollToY(target.y); return true; }
+    if (target) { scrollToY(target.y); lastAnchor = anchorNow(); return true; }
     return goFile(direction);
   }
   function currentIndex() {
@@ -407,6 +447,7 @@ function buildChanges(session) {
     if (!section.card.isOpen()) { section.card.set(true); section.userOpen = true; }
     ensure(section);
     scroll.scrollTop += section.card.el.getBoundingClientRect().top - scrollTop();
+    lastAnchor = anchorNow(); section.card.updated.hidden = true;
     return true;
   }
   root.addEventListener("keydown", (event) => {
@@ -418,7 +459,6 @@ function buildChanges(session) {
     else if (event.altKey && event.key === "ArrowDown") { event.preventDefault(); goFile(1); }
     else if (event.altKey && event.key === "ArrowUp") { event.preventDefault(); goFile(-1); }
   });
-  root.addEventListener("pointerdown", (event) => { if (!event.target.closest || !event.target.closest("input,select,textarea,[contenteditable]")) { /* keep focus inside so the keys work */ } });
   nextHunk.addEventListener("click", () => goHunk(1)); prevHunk.addEventListener("click", () => goHunk(-1));
   nextFile.addEventListener("click", () => goFile(1)); prevFile.addEventListener("click", () => goFile(-1));
   refreshButton.addEventListener("click", () => refresh("force"));
@@ -426,12 +466,13 @@ function buildChanges(session) {
   // ── controls
   const paintControls = () => {
     for (const [value, b] of scopeButtons) { b.classList.toggle("on", value === st.scope); b.setAttribute("aria-pressed", String(value === st.scope)); }
+    scopeSelect.value = st.scope;
     baseSelect.hidden = st.scope !== "branch";
     const mode = effectiveMode();
     unifiedButton.classList.toggle("on", mode === "unified"); splitButton.classList.toggle("on", mode === "split");
     unifiedButton.setAttribute("aria-pressed", String(mode === "unified")); splitButton.setAttribute("aria-pressed", String(mode === "split"));
     modeGroup.hidden = st.narrow; splitButton.disabled = st.narrow;
-    wrapButton.classList.toggle("on", prefs.wrap); wrapButton.setAttribute("aria-pressed", String(prefs.wrap));
+    wrapButton.classList.toggle("on", effectiveWrap()); wrapButton.setAttribute("aria-pressed", String(effectiveWrap()));
     root.classList.toggle("narrow", st.narrow);
   };
   function setScope(scope) {
@@ -445,17 +486,18 @@ function buildChanges(session) {
     scroll.scrollTop = 0;
   }
   for (const [value, b] of scopeButtons) b.addEventListener("click", () => setScope(value));
+  scopeSelect.addEventListener("change", () => setScope(scopeSelect.value));
   const setMode = (mode) => {
     prefs.mode = mode; store_.set(MODE_KEY, mode); paintControls(); applyMode();
   };
   function applyMode() {
     const anchor = anchorNow() || lastAnchor;
-    for (const section of sections.values()) if (section.controller) section.controller.setMode(effectiveMode());
+    for (const section of sections.values()) if (section.controller) { section.controller.setMode(effectiveMode()); section.controller.setWrap(effectiveWrap()); }
     restore(anchor);
   }
   unifiedButton.addEventListener("click", () => setMode("unified")); splitButton.addEventListener("click", () => { if (!st.narrow) setMode("split"); });
   wrapButton.addEventListener("click", () => {
-    prefs.wrap = !prefs.wrap; store_.set(WRAP_KEY, prefs.wrap ? "1" : "0"); paintControls();
+    prefs.wrap = !effectiveWrap(); store_.set(WRAP_KEY, prefs.wrap ? "1" : "0"); paintControls();
     for (const section of sections.values()) if (section.controller) section.controller.setWrap(prefs.wrap);
   });
   baseSelect.addEventListener("change", () => {
@@ -511,6 +553,19 @@ function buildChanges(session) {
   })();
   paintControls();
 
+  // The keys work only while focus is inside the view, so take focus when the tab is opened (not when it is restored
+  // in the background, which must not steal it from what the reader is doing).
+  if (focus && typeof requestAnimationFrame === "function") {
+    let frames = 0;
+    const take = () => {
+      if (disposed || ++frames > 30) return;
+      if (!root.isConnected || (typeof root.getClientRects === "function" && root.getClientRects().length === 0)) return requestAnimationFrame(take);
+      const active = document.activeElement;
+      if (!active || active === document.body || !root.contains(active)) root.focus({ preventScroll: true });
+    };
+    requestAnimationFrame(take);
+  }
+
   root._dispose = () => {
     disposed = true; clearTimeout(timer);
     document.removeEventListener("visibilitychange", onVisible); window.removeEventListener("focus", onVisible);
@@ -526,7 +581,7 @@ function buildChanges(session) {
 const open = (sessionId, options = {}) => {
   const session = store.sessions.get(sessionId);
   if (!session) return false;
-  return openWorkspaceTab("$core", { id: "changes", title: "Changes", build: () => buildChanges(session) }, { sessionId, ...options });
+  return openWorkspaceTab("$core", { id: "changes", title: "Changes", build: () => buildChanges(session, { focus: !options.background }) }, { sessionId, ...options });
 };
 
 // ── `clideck show --kind diff`: the same file sections over a pasted patch ────────────────────────────────────

@@ -60,14 +60,14 @@ view.__setMergeBundleLoader(async () => stubBundle);
 
 const text = (path, o, n, extra = {}) => ({ ok: true, ...meta(path), kind: "text", old: o, new: n, ...extra });
 state.info = baseInfo();
-state.summary = summaryOf([meta("a.js"), meta("b.png", { binary: true }), meta("big.bin", { large: true }), meta("wide.js"), meta("run.sh", { mode: ["100644", "100755"], additions: 0, deletions: 0 }), meta("new.txt", { status: "U", flags: { untracked: true } })]);
+state.summary = summaryOf([meta("a.js"), meta("b.png", { binary: true }), meta("big.bin", { large: true }), meta("wide.js"), meta("run.sh", { mode: ["100644", "100755"], additions: 0, deletions: 0 }), meta("new.txt", { status: "?", flags: { untracked: true } })]);
 state.files = {
   "a.js": text("a.js", "one\ntwo\n", "one\nTWO\n"),
   "b.png": { ok: true, ...meta("b.png"), kind: "binary", sizes: { old: 16, new: 17 } },
   "big.bin": { ok: true, ...meta("big.bin"), kind: "card", reason: "large", sizes: { old: 6e6, new: 6.1e6 } },
   "wide.js": { ok: true, ...meta("wide.js"), kind: "patch", patch: "diff --git a/wide.js b/wide.js\n--- a/wide.js\n+++ b/wide.js\n@@ -1 +1 @@\n-var a = 1;\n+var a = 2;\n" },
   "run.sh": { ok: true, ...meta("run.sh"), kind: "identical", mode: ["100644", "100755"], eol: { old: "lf", new: "lf" } },
-  "new.txt": text("new.txt", null, "hello\n", { status: "U" }),
+  "new.txt": text("new.txt", null, "hello\n", { status: "?" }),
 };
 const root = view.buildChanges({ id: "S" });
 document.body.appendChild(root);
@@ -90,7 +90,7 @@ ok("no request carries a free path or revision, only the session, worktree, scop
 {
   const before = state.requests.length;
   state.files["a.js"] = text("a.js", "one\ntwo\n", "one\nTWO\nthree\n", { sig: "changed" });
-  state.summary = summaryOf([meta("a.js", { sig: "changed", additions: 3 }), meta("b.png", { binary: true }), meta("big.bin", { large: true }), meta("wide.js"), meta("run.sh", { mode: ["100644", "100755"], additions: 0, deletions: 0 }), meta("new.txt", { status: "U", flags: { untracked: true } })]);
+  state.summary = summaryOf([meta("a.js", { sig: "changed", additions: 3 }), meta("b.png", { binary: true }), meta("big.bin", { large: true }), meta("wide.js"), meta("run.sh", { mode: ["100644", "100755"], additions: 0, deletions: 0 }), meta("new.txt", { status: "?", flags: { untracked: true } })]);
   await root._changes.refresh(); await tick(20);
   const fresh = state.requests.slice(before);
   ok("a refresh fetches the summary and only the changed file", fresh.filter((r) => r.startsWith("file")).length === 1 && fresh.some((r) => /^file\?.*path=a\.js/.test(r)));
@@ -193,6 +193,95 @@ root._dispose();
   const hostile = view.buildChanges({ id: 'S' }); document.body.appendChild(hostile); await tick(20);
   ok('a file name with markup in it is drawn as text', hostile.querySelectorAll('img').length === 0 && hostile.textContent.includes('<img src=x onerror=alert(1)>.js'));
   hostile._dispose();
+}
+
+// ── round 2: queueing, busy retries, stale answers, focus, the Updated pill, conflicts and the untracked notice ──
+{
+  const manyFiles = Array.from({ length: 12 }, (_, i) => meta(`f${i}.js`));
+  const fileTexts = Object.fromEntries(manyFiles.map((m) => [m.path, text(m.path, "a\n", "b\n")]));
+  let live = 0, peak = 0, busyLeft = 2;
+  const info0 = baseInfo();
+  globalThis.fetch = async (url) => {
+    const u = new URL(url, "http://x"); const route = u.pathname.split("/").pop();
+    if (route === "info") return { ok: true, status: 200, json: async () => info0 };
+    if (route === "summary") return { ok: true, status: 200, json: async () => summaryOf(manyFiles) };
+    live++; peak = Math.max(peak, live);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    live--;
+    if (u.searchParams.get("path") === "f3.js" && busyLeft-- > 0) return { ok: false, status: 503, json: async () => ({ ok: false, error: "busy", message: "Git is busy.", retry: true }) };
+    return { ok: true, status: 200, json: async () => fileTexts[u.searchParams.get("path")] };
+  };
+  controllers.length = 0;
+  const many = view.buildChanges({ id: "S" }, { focus: true }); document.body.appendChild(many);
+  await tick(10); await new Promise((resolve) => setTimeout(resolve, 1200)); await tick(20);
+  ok("twelve open sections never have more than three file requests out at once", peak <= 3 && peak >= 2);
+  ok("a busy answer is retried until the file loads", controllers.some((c) => c.options.name === "f3.js") && !/Couldn’t load/.test(many.querySelector('.chg-file[data-path="f3.js"]').textContent));
+  ok("the view takes focus when the tab opens, so the keys work at once", document.activeElement === many);
+  many._dispose();
+  const quiet = view.buildChanges({ id: "S" }); document.body.appendChild(quiet); document.body.focus && document.body.focus(); document.activeElement = document.body; await tick(10);
+  ok("a view restored in the background does not take focus", document.activeElement !== quiet);
+  quiet._dispose();
+}
+{
+  // a scope switch during a poll: the slow old answer is dropped, the new scope is requested at once
+  const staged = meta("staged.js", { flags: { staged: true } }), loose = [meta("u1.js"), meta("u2.js"), meta("u3.js")];
+  const releases = [];
+  globalThis.fetch = async (url) => {
+    const u = new URL(url, "http://x"); const route = u.pathname.split("/").pop(); const scope = u.searchParams.get("scope");
+    if (route === "info") return { ok: true, status: 200, json: async () => baseInfo() };
+    if (route === "summary") {
+      const body = summaryOf(scope === "staged" ? [staged] : loose, { scope });
+      if (scope !== "staged" && state.hold) await new Promise((resolve) => releases.push(resolve));
+      return { ok: true, status: 200, json: async () => body };
+    }
+    return { ok: true, status: 200, json: async () => text(u.searchParams.get("path"), "a\n", "b\n") };
+  };
+  state.hold = false;
+  const racing = view.buildChanges({ id: "S" }); document.body.appendChild(racing); await tick(30);
+  const click = (el) => (el._on.click || []).forEach((fn) => fn({ target: el }));
+  state.hold = true;
+  const poll = racing._changes.refresh();                      // an Uncommitted poll that is slow to answer
+  await tick(4);
+  click(racing.querySelector('[data-scope="staged"]')); await tick(20);
+  ok("the new scope is shown even though the old poll is still out", [...racing.querySelectorAll(".chg-file")].map((el) => el.dataset.path).join() === "staged.js");
+  releases.splice(0).forEach((release) => release()); await poll; await tick(20);
+  ok("the old scope's late answer is dropped", [...racing.querySelectorAll(".chg-file")].map((el) => el.dataset.path).join() === "staged.js" && racing.querySelectorAll(".chg-row").length === 1);
+  state.hold = false;
+  racing._dispose();
+}
+{
+  // the Updated pill clears once the file is visited; a collapsed file whose content changed gets it too; conflicts; the untracked notice
+  const one = meta("a.js"), two = meta("b.js"), con = meta("c.js", { status: "U", flags: { conflict: true, staged: true, unstaged: true } });
+  let files = [one, two, con], untracked = { more: 300, directories: 2 };
+  globalThis.fetch = async (url) => {
+    const u = new URL(url, "http://x"); const route = u.pathname.split("/").pop();
+    if (route === "info") return { ok: true, status: 200, json: async () => baseInfo() };
+    if (route === "summary") return { ok: true, status: 200, json: async () => summaryOf(files, { untracked }) };
+    const path = u.searchParams.get("path"); const m = files.find((f) => f.path === path);
+    if (path === "c.js") return { ok: true, status: 200, json: async () => ({ ok: true, ...m, kind: "text", old: "a\n", new: "<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> x\n" }) };
+    return { ok: true, status: 200, json: async () => text(path, "a\n", "b\n", { sig: m.sig }) };
+  };
+  const v = view.buildChanges({ id: "S" }); document.body.appendChild(v); await tick(30);
+  ok("a conflicted file shows once with a U badge", [...v.querySelectorAll(".chg-row .chg-badge")].filter((b) => b.textContent === "U").length === 1 && v.querySelectorAll('.chg-file[data-path="c.js"]').length === 1);
+  ok("a conflicted file's diff says the markers are part of the file", /Merge conflict/.test(v.querySelector('.chg-file[data-path="c.js"]').textContent));
+  ok("the untracked notice says how many files and folders are not shown", /300 more untracked files/.test(v.querySelector(".chg-notice").textContent) && /2 untracked folders/.test(v.querySelector(".chg-notice").textContent) && v.querySelector(".chg-notice").hidden === false);
+  files = [meta("a.js", { sig: "a2" }), two, con];
+  await v._changes.refresh(); await tick(20);
+  const pill = v.querySelector('.chg-file[data-path="a.js"] .chg-updated');
+  ok("an edited open file is marked Updated", pill.hidden === false);
+  const row = [...v.querySelectorAll(".chg-row")].find((r) => r.dataset.path === "a.js");
+  (row._on.click || []).forEach((fn) => fn({ target: row }));
+  ok("visiting the file clears the Updated mark", pill.hidden === true);
+  v._changes.sections.get("b.js").card.set(false); files = [meta("a.js", { sig: "a2" }), meta("b.js", { sig: "b2" }), con];
+  await v._changes.refresh(); await tick(20);
+  ok("a collapsed file whose content changed is marked Updated too", v.querySelector('.chg-file[data-path="b.js"] .chg-updated').hidden === false);
+  v._dispose();
+}
+{
+  const { readFileSync } = await import("node:fs");
+  ok("the tab has its own icon rather than the HTML document mark", /"\$core\/changes":\s*icon\(/.test(readFileSync(new URL("../public/js/ui/content-dock.js", import.meta.url), "utf8")));
+  const merge = readFileSync(new URL("../tools/code-merge-entry.js", import.meta.url), "utf8");
+  ok("both diff editors are read-only and not editable (no phone keyboard)", /EditorState\.readOnly\.of\(true\), EditorView\.editable\.of\(false\)/.test(merge));
 }
 const failed = checks.filter(([, pass]) => !pass);
 console.log(failed.length ? `✗ ${failed.length} failed` : `✓ ${checks.length} passed, 0 failed`);
