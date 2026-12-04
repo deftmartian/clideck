@@ -26,6 +26,22 @@ Always commit `public/`: a package cannot restore client sources or tests.
 
 ### Unreleased
 
+Changes view (`feat/changes-view`).
+
+- **Changes view.** A read-only git view per session replaces the Git Changes
+  plugin's header button: every changed file with status, +/- counts and
+  staged / unstaged / untracked markers, highlighted unified or side-by-side
+  diffs, scopes Uncommitted / Staged / Unstaged / Branch vs base (the default
+  for `spawn --worktree` workers), live refresh, hunk and file navigation. See
+  "Changes view".
+- **`clideck show --kind diff`** draws per-file sections with highlighting; a
+  removed `-- comment` line is no longer dropped and binary, rename, mode and
+  `\ No newline` lines no longer shift the numbers.
+- **Security: the Git Changes plugin's git environment is an allowlist**
+  (previously the service environment minus six variables), and git no longer
+  runs inside submodules (`--ignore-submodules=dirty`), whose filter drivers the
+  folder probe never read. Ships on its own in the first commit of the branch.
+
 Keyboard and mouse handling (`fix/key-bindings`). All of it stays in the fork;
 no upstream PRs. The binding table is in "Fork features" > Shortcuts.
 
@@ -578,6 +594,60 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
 - *Offline CSP.* Same-origin scripts only; the browser lane replays the
   `CLIDECK_OFFLINE` CSP over the page to prove nothing is blocked.
 
+**Changes view.** `public/js/fork-changes-view.js` (the workspace tab, polling,
+navigation, `show --kind diff` viewer), `public/js/fork-diff-ui.js` (patch parser,
+fixed patch renderer, file cards; plain DOM, no npm imports),
+`public/css/fork-changes.css`, `tools/code-merge-entry.js` (the lazy
+`@codemirror/merge` entry, `vendor/code/merge.js`, a second entry of the code
+view's code-split build so language chunks are shared), `src/fork/changes.js`
+(routes). `@codemirror/merge` is pinned in `devDependencies` like the other
+CodeMirror packages. Opened from the terminal header ("Git changes", also the
+phone button); `action-registry.js` has a `setActionFilter` hook that hides the
+plugin's own header action. The plugin stays installed as a fallback.
+- *Routes* (GET only, same loopback / same-origin / Host checks as the code view's
+  save route, no token): `/api/changes/info` (worktrees, base candidates, default
+  scope), `/summary` (the complete file list with counts and a revision), `/file`
+  (one file's two sides, or its patch, or a card). The browser sends only the
+  session id, a worktree id taken from the server's `git worktree list`, a base
+  name that must be one of the repository's own branches (resolved to a
+  merge-base commit id), and a path that must equal a path in the server's
+  changed-file list for that scope. Nothing else reaches git or the filesystem.
+- *Git.* Every call goes through the plugin's `makeGit` (allowlisted environment,
+  `BASE_ARGS`, the folder's filter drivers switched off by name, a config the probe
+  cannot read refuses the repository) with `--ignore-submodules=dirty`. Lists come
+  from `status --porcelain=v2 -z`, `diff --raw -z` and `diff --numstat -z`; old
+  contents from `cat-file --batch` by object id; the worktree side from `lstat` +
+  `O_NOFOLLOW` after checking the parent directory still resolves inside the
+  worktree. A symlink shows its target path, never what it points to. Scopes:
+  Uncommitted = HEAD vs worktree, Staged = HEAD vs index, Unstaged = index vs
+  worktree, Branch vs base = merge-base vs worktree; untracked files are in every
+  scope except Staged. A repository with no commits compares with the empty tree.
+- *Limits.* Either side over 5 MiB, or a binary file: a card, and the list and
+  counts stay complete (numstat). Over 1 MiB or a line over 10,000 characters (the
+  code view's `heavyReason` numbers; a test keeps them equal): git's patch in the
+  fixed renderer. Line endings are compared as LF with a note. A submodule shows a
+  pointer card (its new commit is not read: that would run git inside it).
+- *Refresh.* While the tab is visible the view polls `/summary` every 3 s; an
+  unchanged `revision` repaints nothing. Only open files whose signature changed
+  are refetched, updated in place (no rebuild), and marked "Updated". The scroll
+  position follows the file being read through any content growth above it.
+- *Keys.* `]` / `[` next / previous change, `Alt+ArrowDown` / `Alt+ArrowUp` next /
+  previous file, only while focus is inside the view and never in a form field;
+  nothing is registered globally (another branch reworks global hotkeys).
+- *Read-only.* No stage, unstage or revert: the whole-client authentication gap
+  (see "No write token" under the code view) makes diff writes a separate decision.
+  Anything that can read a session's repository through these routes could already
+  do so through the plugin.
+- *Tests.* `test/fork/changes.test.js` (real temporary repositories: parsers,
+  scopes, renames, binary, mode, untracked, symlinks, empty repo, worktree
+  confinement, refused paths, hostile config, submodule), `test-ui/changes-view-it.mjs`
+  (fake DOM with a stand-in bundle, `__setMergeBundleLoader`),
+  `test-ui/changes-view-browser.mjs` (Chromium / Firefox, desktop and phone;
+  in `test:browser:fork`), `test-ui/changes-gallery.mjs` (screenshots, review only).
+- *Rebase friction.* `plugins/git-diff/git.js` is upstream's: the fork changes there
+  are `buildGitEnv`/`GIT_ENV_ALLOW`, `SUBMODULE_ARG` in `diffArgs`/`numstatArgs`, and
+  the exports `gitPrefix`, `GIT_ENV`, `GIT_TIMEOUT`.
+
 **Security.** Session backup/restore, Files download, content and the Ask agent
 listing check Host against DNS rebinding (`allowLocalHost`). Claude, Codex and
 Grok hooks must carry the session's launch token (`X-Clideck-Launch`), so hooks
@@ -726,6 +796,8 @@ conflict but must follow upstream API changes.
 | `src/files.js`, `src/fork/http-routes.js`, `src/content-store.js` | code view: `saveText`/`Files.save`/`serialise` split out of `Files.mutate`; the `content-edit` route call; `ContentStore.servable()` |
 | `public/js/ui/files.js` | `recoverEditor` is exported |
 | `tools/build-client.js`, `public/index.html`, `public/js/fork-init.js` | code view: the second (code-split) esbuild bundle into `vendor/code/`; the `fork-code-view.css` link; `initCodeView()` |
+| `public/js/ui/action-registry.js`, `public/js/fork-mobile.js`, `public/js/ui/content-renderers.js` | Changes view: `setActionFilter` hides the plugin's header action; the phone Git button finds `fork-changes/open`; `renderDiff` parses through `fork-diff-ui.js` |
+| `plugins/git-diff/git.js`, `src/fork/http-routes.js`, `tools/build-client.js` | Changes view: allowlisted git environment, `--ignore-submodules=dirty`, extra exports; the `changes` route call; `merge` as a second entry of the code-split build |
 | `public/js/notify.js`, `ui/session-menu.js` | `canAlertSession()` suppresses idle sound/browser alerts (and hides Mute) for plain shells and non-agent custom commands |
 | `public/js/ui/settings.js` | the "Agent previews" row (`placementSettingRow` from `fork-groups.js`); the Trim & Copy shortcut row; the recorder refuses Super off a Mac |
 | `public/js/ui/hotkeys.js` | marked fork lines: Meta folds into Ctrl on a Mac only; `dispatch` guards (repeat, composition, AltGr); `inTerminal` and `firesFromTextField` (in `fork-keys.js`) in the global listener; copy via `handleCopyKey`; Shift+Enter composition guard; clear by `e.code` |
