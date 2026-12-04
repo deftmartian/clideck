@@ -83,7 +83,12 @@ function navigate(path) {
 
 function onList(res) {
   if (!overlay || res.path !== lastRequested) return;     // STALE-RESPONSE GUARD (closed, or navigated away)
-  if (!res.success) { els.listing.replaceChildren(h("div", "fp-error", res.error || "Couldn't read this folder.")); return; }
+  if (!res.success) {
+    // The engine's error quotes the path, which is attacker-controllable: text only, never markup.
+    const err = h("div", "fp-error"); err.textContent = res.error || "Couldn't read this folder.";
+    els.listing.replaceChildren(err);
+    return;
+  }
   currentPath = res.resolvedPath || res.path;
   lastBrowsed = currentPath;
   els.path.textContent = currentPath; els.path.title = currentPath;
