@@ -112,6 +112,7 @@ async function handle(server, req, res, pathname, { sendJson, readJson }) {
     await handleFileDownload(server, req, res, sendJson);
     return true;
   }
+  if (pathname.startsWith('/api/content/') && await require('./content-edit').handle(server, req, res, pathname, { sendJson, readJson })) return true;
   if (req.method === 'POST' && pathname === '/api/files') {
     if (!server.allowLocalApi(req) || !server.allowLocalHost(req)) {
       sendJson(res, 403, { ok: false, error: 'local_only' }); return true;

@@ -542,18 +542,20 @@ class ContentStore {
     sessionNames.set(content.name, contentId);
   }
 
-  async getServable(contentId) {
+  // Fork: getServable's resolution, but throwing the ContentError (not_found, outside_scope, ...) instead of
+  // collapsing it to null, so src/fork/content-edit.js can say why a save was refused.
+  async servable(contentId) {
     const content = this.get(contentId);
-    if (!content) return null;
+    if (!content) throw new ContentError('not_found', 'Content was not found.', 404);
     if (content.source !== 'file') return content;
-    try {
-      const resolved = content.scope === 'user'
-        ? await resolveFilePath(content.path, content.kind)
-        : await resolveContentPath(content.cwd, content.path, content.kind);
-      return { ...content, path: resolved.path, mime: resolved.mime };
-    } catch {
-      return null;
-    }
+    const resolved = content.scope === 'user'
+      ? await resolveFilePath(content.path, content.kind)
+      : await resolveContentPath(content.cwd, content.path, content.kind);
+    return { ...content, path: resolved.path, mime: resolved.mime };
+  }
+
+  async getServable(contentId) {
+    try { return await this.servable(contentId); } catch { return null; }
   }
 
   async replay(sessionId) {

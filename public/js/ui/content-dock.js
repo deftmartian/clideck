@@ -611,6 +611,9 @@ function renderDock() {
   groups.afterRender(entry);   // fork: save the layout; side shells follow their tab's visibility
 }
 
+// Fork: the code view changes what a tab shows (unsaved dot) or offers (Edit / Save) after the dock last rendered.
+export function repaintDock() { renderDock(); }
+
 registerShowTerminal(showTerminalTab);   // plugin-composition must not import this module (import cycle)
 export function showTerminalTab() {
   const entry = docks.get(store.activeId);
@@ -641,7 +644,8 @@ function docTab(it, on, entry) {
   const label = h("span", "cd-tab-name"); label.textContent = it.name || it.kind; label.title = it.name || it.kind;
   const close = h("button", "cd-tab-x", X); close.type = "button"; close.title = "Close"; close.setAttribute("aria-label", "Close " + (it.name || it.kind));
   close.addEventListener("click", (e) => { e.stopPropagation(); closeItem(store.activeId, it.id); });
-  tab.append(label, close);
+  if (it.dirty) { tab.classList.add("dirty"); const dot = h("span", "cd-tab-dirty"); dot.title = "Unsaved changes"; dot.setAttribute("role", "img"); dot.setAttribute("aria-label", "Unsaved changes"); tab.append(label, dot, close); }   // fork: code view edits
+  else tab.append(label, close);
   tab.addEventListener("click", () => selectTab(entry, it.id, tab));
   // The tab is where the document's IDENTITY lives, so its menu answers "what file is this?". Only a document
   // the engine sourced from disk has an answer; a payload the agent sent inline has no file, and the row says
@@ -797,6 +801,7 @@ function paintDockTools(item, strip = tabsEl) {   // fork: each group strip carr
   if (!item || (!previewable && !hasActions("viewer.header"))) return null;
   const toolbar = h("div", "cd-viewer-actions"); toolbar.setAttribute("role", "toolbar"); toolbar.setAttribute("aria-label", "Document actions");
   toolbar.appendChild(h("div", "cd-viewer-plugin-slot"));
+  if (item && item.node && item.node._viewerTools) toolbar.appendChild(item.node._viewerTools);   // fork: the code view's Edit / Save
   if (previewable) {
     const reload = h("button", "cd-viewer-action cd-dock-refresh", REFRESH); reload.type = "button";
     reload.title = "Reload preview"; reload.setAttribute("aria-label", "Reload preview");
@@ -902,6 +907,7 @@ function htmlShell(item, fail) {
 let refreshRevision = 0;
 function reloadPreview(item) {
   if (!item || item.workspace || !item.url || !viewerFor(item.kind)) return false;
+  if (item.node && item.node._beforeClose && !item.node._beforeClose()) return false;   // fork: unsaved code view edits
   const url = new URL(item.url, location.href || "http://localhost");
   url.searchParams.set("r", Date.now() + "-" + ++refreshRevision);
   item.url = item.url.startsWith("/") ? url.pathname + url.search + url.hash : url.href;
@@ -932,6 +938,7 @@ function closeItem(sid, id) {
     dropLocally(sid, id, true);
     return;
   }
+  if (item.node && item.node._beforeClose && !item.node._beforeClose()) return;   // fork: unsaved code view edits
   tombstone(sid, id);
   closeContent(sid, id);   // durable: the engine drops the asset, so replay cannot bring this tab back
   dropLocally(sid, id, true);

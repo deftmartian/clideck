@@ -4,29 +4,11 @@
 // so the fake-DOM tests (plain Node) never need them.
 import { EditorState, Compartment, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, highlightSpecialChars } from "@codemirror/view";
-import { LanguageDescription, HighlightStyle, syntaxHighlighting, bracketMatching, indentOnInput } from "@codemirror/language";
+import { LanguageDescription, syntaxHighlighting, bracketMatching, indentOnInput } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
-import { search, searchKeymap, highlightSelectionMatches } from "@codemirror/search";
+import { search, searchKeymap, openSearchPanel, highlightSelectionMatches } from "@codemirror/search";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { tags as t } from "@lezer/highlight";
-
-// Colours come from CSS variables (public/css/fork-code-view.css) so a light/dark switch needs no re-render.
-const highlight = HighlightStyle.define([
-  { tag: [t.keyword, t.operatorKeyword, t.modifier, t.controlKeyword, t.definitionKeyword, t.moduleKeyword], color: "var(--syn-keyword)" },
-  { tag: [t.string, t.special(t.string), t.regexp, t.character], color: "var(--syn-string)" },
-  { tag: [t.number, t.bool, t.null, t.atom, t.unit], color: "var(--syn-number)" },
-  { tag: [t.comment, t.lineComment, t.blockComment, t.docComment], color: "var(--syn-comment)", fontStyle: "italic" },
-  { tag: [t.function(t.variableName), t.function(t.propertyName), t.macroName, t.labelName], color: "var(--syn-function)" },
-  { tag: [t.typeName, t.className, t.namespace, t.definition(t.typeName)], color: "var(--syn-type)" },
-  { tag: [t.propertyName, t.attributeName], color: "var(--syn-attr)" },
-  { tag: [t.tagName, t.angleBracket], color: "var(--syn-tag)" },
-  { tag: [t.operator, t.punctuation, t.separator, t.bracket, t.derefOperator], color: "var(--syn-punct)" },
-  { tag: [t.link, t.url, t.heading], color: "var(--syn-function)" },
-  { tag: t.heading, fontWeight: "600" },
-  { tag: t.emphasis, fontStyle: "italic" },
-  { tag: t.strong, fontWeight: "600" },
-  { tag: t.invalid, color: "var(--danger)" },
-]);
+import { highlight } from "./code-highlight.js";
 
 const theme = EditorView.theme({
   "&": { height: "100%", color: "var(--text)", backgroundColor: "var(--surface-1)", fontSize: "12.5px" },
@@ -47,6 +29,10 @@ const theme = EditorView.theme({
   ".cm-panels.cm-panels-top": { borderBottom: "1px solid var(--border)" },
   ".cm-panel.cm-search": { fontFamily: "var(--sans)", fontSize: "12px" },
   ".cm-panel.cm-search input, .cm-panel.cm-search button, .cm-panel.cm-search label": { fontFamily: "var(--sans)", fontSize: "12px", color: "var(--text)" },
+  ".cm-panel.cm-search label": { color: "var(--dim)" },
+  ".cm-panel.cm-search input[type=checkbox]": { accentColor: "var(--accent)" },
+  ".cm-button:hover": { backgroundColor: "var(--fill-subtle)" },
+  ".cm-textfield:focus": { outline: "2px solid var(--accent)", outlineOffset: "0" },
   ".cm-textfield": { backgroundColor: "var(--surface-1)", border: "1px solid var(--border-strong)", borderRadius: "5px", color: "var(--text)", padding: "2px 6px" },
   ".cm-button": { backgroundImage: "none", backgroundColor: "var(--surface-3)", border: "1px solid var(--border-strong)", borderRadius: "5px", color: "var(--text)" },
   ".cm-button:active": { backgroundImage: "none", backgroundColor: "var(--fill-subtle)" },
@@ -76,30 +62,59 @@ export function matchLanguage(name) {
 }
 
 // Resolves with a controller; rejects if no pack matches or its chunk cannot load (the caller falls back).
-export async function openView({ parent, doc, name, extensions = [] }) {
+//   onChange(dirty)  fires when the buffer starts or stops differing from the last saved text
+//   onSave()         Ctrl/Cmd+S (always swallowed, so the browser never offers to save the page)
+// Read-only until setEditable(true); then history (undo/redo), Tab indents, and Ctrl+H opens find-and-replace.
+export async function openView({ parent, doc, name, onChange, onSave, wrap = false }) {
   const description = LanguageDescription.matchFilename(languages, String(name || ""));
   if (!description) throw new Error("no language for " + name);
   const support = await description.load();
   const editable = new Compartment();
-  const state = EditorState.create({
-    doc,
+  const wrapping = new Compartment();
+  let wrapOn = !!wrap;
+  const modes = {
+    view: [EditorState.readOnly.of(true)],
+    edit: [EditorState.readOnly.of(false), keymap.of([indentWithTab])],
+  };
+  let mode = "view", saved = null, dirty = false;
+  const make = (text) => EditorState.create({
+    doc: text,
     extensions: [
       lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), highlightSpecialChars(), drawSelection(),
       history(), indentOnInput(), bracketMatching(), highlightSelectionMatches(),
       syntaxHighlighting(highlight), theme, support, markField,
       search({ top: true }),
-      keymap.of([...searchKeymap, ...historyKeymap, ...defaultKeymap, indentWithTab]),
-      editable.of(EditorState.readOnly.of(true)),
+      keymap.of([
+        { key: "Mod-s", run: () => { if (onSave) onSave(); return true; }, preventDefault: true },
+        { key: "Mod-h", run: openSearchPanel, preventDefault: true },
+        ...searchKeymap, ...historyKeymap, ...defaultKeymap,
+      ]),
+      editable.of(modes[mode]),
+      wrapping.of(wrapOn ? EditorView.lineWrapping : []),
       EditorView.contentAttributes.of({ "aria-label": String(name || "Code") }),
-      ...extensions,
+      EditorView.updateListener.of((update) => {
+        if (!update.docChanged) return;
+        const now = !saved.eq(update.state.doc);
+        if (now !== dirty) { dirty = now; if (onChange) onChange(dirty); }
+      }),
     ],
   });
+  const state = make(doc);
+  saved = state.doc;
   const view = new EditorView({ state, parent });
+  const settle = () => { saved = view.state.doc; if (dirty) { dirty = false; if (onChange) onChange(false); } };
   return {
     language: description.name,
     view,
     text: () => view.state.doc.toString(),
     lines: () => view.state.doc.lines,
+    isDirty: () => dirty,
+    // The buffer is now what is on disk.
+    markSaved: settle,
+    // Replace the whole document (a reload from disk): history and dirty state start over.
+    setText: (text) => { view.setState(make(text)); settle(); },
+    setWrap: (on) => { wrapOn = !!on; view.dispatch({ effects: wrapping.reconfigure(wrapOn ? EditorView.lineWrapping : []) }); },
+    setEditable: (on) => { mode = on ? "edit" : "view"; view.dispatch({ effects: editable.reconfigure(modes[mode]) }); },
     // mark(from, to) paints the read-along cue and scrolls it into view; mark(null) clears it.
     mark: (from, to) => {
       if (from == null) { view.dispatch({ effects: setMark.of(null) }); return; }

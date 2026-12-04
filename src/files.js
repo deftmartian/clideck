@@ -88,6 +88,34 @@ async function statDownload(path) {
   return { name, size };
 }
 
+// The one save: SHA-256 revision conflict check (again just before the rename), O_NOFOLLOW read, hard-link
+// refusal, and an atomic temp-and-rename that keeps mode and owner. Shared by the Files editor (through
+// Files.mutate) and the code view's content route (src/fork/content-edit.js, through Files.save).
+async function saveText(path, text, expectedRevision) {
+  if (typeof text !== 'string' || text.includes('\0')) fail('Save requires UTF-8 text up to 1 MiB.');
+  if (Buffer.byteLength(text) > MAX_TEXT_BYTES) fail('Save requires UTF-8 text up to 1 MiB.', 'too_large');
+  const current = await readText(path);
+  if (current.links > 1) fail('Use another editor for hard-linked files to preserve their link relationships.', 'hard_link');
+  if (expectedRevision !== current.revision) fail('The file changed on disk. Copy your edits, then reopen it before saving.', 'conflict');
+  const temp = join(dirname(path), `.clideck-${randomUUID()}.tmp`);
+  try {
+    await fs.writeFile(temp, text, { flag: 'wx', mode: 0o600 });
+    const tempInfo = await fs.stat(temp);
+    if (tempInfo.uid !== current.uid || tempInfo.gid !== current.gid) {
+      try {
+        await fs.chown(temp, current.uid, current.gid);
+      } catch (error) {
+        if (!['EPERM', 'ENOTSUP', 'ENOSYS'].includes(error.code)) throw error;
+      }
+    }
+    await fs.chmod(temp, current.mode);
+    // Recheck immediately before replacement; a stale editor must not overwrite newer text.
+    if ((await readText(path)).revision !== current.revision) fail('The file changed while saving. Reopen it before saving.', 'conflict');
+    await fs.rename(temp, path);
+  } finally { await fs.unlink(temp).catch(() => {}); }
+  return { path, revision: revision(Buffer.from(text)) };
+}
+
 class Files {
   constructor() { this.mutations = Promise.resolve(); }
   request(body) {
@@ -95,11 +123,15 @@ class Files {
     if (body.action === 'list') return listFiles(pathValue(body.path), body.showHidden === true);
     if (body.action === 'read') return readText(pathValue(body.path));
     if (body.action === 'stat') return statDownload(pathValue(body.path));
-    // Keep our own concurrent editors and rename/delete requests ordered.
-    const pending = this.mutations.then(() => this.mutate(body));
+    return this.serialise(() => this.mutate(body));
+  }
+  // Keep our own concurrent editors and rename/delete requests ordered.
+  serialise(task) {
+    const pending = this.mutations.then(task);
     this.mutations = pending.catch(() => {});
     return pending;
   }
+  save(path, text, expectedRevision) { return this.serialise(() => saveText(path, text, expectedRevision)); }
   async mutate(body) {
     const path = pathValue(body.path);
     if (body.action === 'create') {
@@ -109,29 +141,7 @@ class Files {
       else fail('Choose file or folder.');
       return { path: target };
     }
-    if (body.action === 'save') {
-      if (typeof body.text !== 'string' || Buffer.byteLength(body.text) > MAX_TEXT_BYTES || body.text.includes('\0')) fail('Save requires UTF-8 text up to 1 MiB.');
-      const current = await readText(path);
-      if (current.links > 1) fail('Use another editor for hard-linked files to preserve their link relationships.', 'hard_link');
-      if (body.revision !== current.revision) fail('The file changed on disk. Copy your edits, then reopen it before saving.', 'conflict');
-      const temp = join(dirname(path), `.clideck-${randomUUID()}.tmp`);
-      try {
-        await fs.writeFile(temp, body.text, { flag: 'wx', mode: 0o600 });
-        const tempInfo = await fs.stat(temp);
-        if (tempInfo.uid !== current.uid || tempInfo.gid !== current.gid) {
-          try {
-            await fs.chown(temp, current.uid, current.gid);
-          } catch (error) {
-            if (!['EPERM', 'ENOTSUP', 'ENOSYS'].includes(error.code)) throw error;
-          }
-        }
-        await fs.chmod(temp, current.mode);
-        // Recheck immediately before replacement; a stale editor must not overwrite newer text.
-        if ((await readText(path)).revision !== current.revision) fail('The file changed while saving. Reopen it before saving.', 'conflict');
-        await fs.rename(temp, path);
-      } finally { await fs.unlink(temp).catch(() => {}); }
-      return { path, revision: revision(Buffer.from(body.text)) };
-    }
+    if (body.action === 'save') return saveText(path, body.text, body.revision);
     if (path === dirname(path)) fail('The filesystem root cannot be moved or deleted.');
     if (body.action === 'move') {
       const target = child(body.destination, body.name || basename(path));
@@ -165,4 +175,4 @@ class Files {
     fail('Unknown file operation.');
   }
 }
-module.exports = { Files, MAX_TEXT_BYTES, MAX_ENTRIES, readText, openDownload, pathValue };
+module.exports = { Files, saveText, MAX_TEXT_BYTES, MAX_ENTRIES, readText, openDownload, pathValue };

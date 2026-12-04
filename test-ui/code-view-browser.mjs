@@ -2,7 +2,7 @@
 // against a real engine: highlighted token spans, a light/dark switch that repaints without rebuilding the editor,
 // Ctrl+F staying inside the editor, large and long-line files, the offline CSP, and the read-only guarantee.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -172,6 +172,147 @@ try {
   assert.deepEqual(guarded.csp, [], 'offline CSP: no violations');
   assert.deepEqual(guarded.errors, [], 'offline CSP: no page errors');
   await offline.close();
+
+  // 8. Editing: read-only until Edit is turned on; Ctrl+S persists to disk (mode kept, CRLF kept); undo and replace
+  //    work; an outside change reloads a clean buffer silently and offers Reload / Keep mine to a dirty one; a
+  //    dirty tab asks before it closes; inline previews cannot be edited.
+  const editPath = join(work, 'editme.py');
+  writeFileSync(editPath, 'a = 1\nb = 2\n');
+  chmodSync(editPath, 0o640);
+  await show('editme.py');
+  await tab('editme.py').waitFor();
+  const doc = '.cd-code:not([hidden])';
+  await page.locator(`${doc} .cm-line`).first().waitFor();
+  const edit = page.locator('.cv-edit');
+  const note = () => page.locator(`${doc} .cv-note`).textContent();
+  assert.equal(await edit.getAttribute('aria-pressed'), 'false', 'read-only by default');
+  await edit.click();
+  await page.locator(`${doc} .cv-note`, { hasText: /^Editing/ }).waitFor();
+  assert.equal(await page.locator(`${doc} .cm-content`).getAttribute('aria-readonly'), null, 'editable now');
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type('c = 3');
+  await tab('editme.py').locator('.cd-tab-dirty').waitFor();
+  assert.match(await note(), /Unsaved changes/, 'dirty note');
+  assert.equal(readFileSync(editPath, 'utf8'), 'a = 1\nb = 2\n', 'nothing is written before Save');
+  await page.keyboard.press('Control+z');
+  await page.waitForFunction(() => !document.querySelector('.cd-code:not([hidden]) .cm-content').textContent.includes('c = 3'), null, { timeout: 3000 }).catch(async () => { throw new Error('undo removes the typing; saw ' + JSON.stringify(await page.locator('.cd-code:not([hidden]) .cm-content').textContent())); });
+  await page.keyboard.press('Control+Shift+z');
+  await page.keyboard.press('Control+s');
+  await tab('editme.py').locator('.cd-tab-dirty').waitFor({ state: 'detached' });
+  assert.equal(readFileSync(editPath, 'utf8'), 'a = 1\nb = 2\nc = 3', 'Ctrl+S writes the file');
+  assert.equal(statSync(editPath).mode & 0o7777, 0o640, 'mode kept');
+  assert.equal(await note(), 'Saved');
+  // Ctrl+H opens find and replace.
+  await page.keyboard.press('Control+h');
+  await page.locator(`${doc} .cm-search input[name=replace]`).waitFor();
+  await page.keyboard.press('Escape');
+  // An outside change with a clean buffer reloads silently.
+  writeFileSync(editPath, 'a = 1\nb = 2\nc = 3\nd = 4 # outside\n');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.locator(`${doc} .cm-line`, { hasText: 'd = 4 # outside' }).waitFor();
+  assert.equal(await tab('editme.py').locator('.cd-tab-dirty').count(), 0, 'silent reload leaves the tab clean');
+  // ... and with a dirty buffer it asks.
+  await page.locator(`${doc} .cm-content`).click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type('e = 5\n');
+  await tab('editme.py').locator('.cd-tab-dirty').waitFor();
+  writeFileSync(editPath, 'rewritten outside\n');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.locator(`${doc} .cv-banner:not([hidden])`).waitFor();
+  assert.ok(await page.locator(`${doc} .cm-content`).textContent().then((t) => t.includes('e = 5')), 'the dirty buffer is kept');
+  await page.locator(`${doc} .cv-banner button`, { hasText: 'Keep mine' }).click();
+  await page.keyboard.press('Control+s');
+  await tab('editme.py').locator('.cd-tab-dirty').waitFor({ state: 'detached' });
+  assert.equal(readFileSync(editPath, 'utf8'), 'a = 1\nb = 2\nc = 3\nd = 4 # outside\ne = 5\n', 'Keep mine then Save overwrites');
+  // Dirty again, then try to close: Cancel keeps the tab, OK closes it.
+  await page.locator(`${doc} .cm-content`).click();
+  await page.keyboard.type('f = 6\n');
+  await tab('editme.py').locator('.cd-tab-dirty').waitFor();
+  page.once('dialog', (dialog) => dialog.dismiss());
+  await tab('editme.py').locator('.cd-tab-x').click();
+  await settle(200);
+  assert.equal(await tab('editme.py').count(), 1, 'Cancel keeps a dirty tab');
+  page.once('dialog', (dialog) => dialog.accept());
+  await tab('editme.py').locator('.cd-tab-x').click();
+  await tab('editme.py').waitFor({ state: 'detached' });
+  assert.equal(readFileSync(editPath, 'utf8').includes('f = 6'), false, 'discarded edits were never written');
+  // CRLF survives a save.
+  const crlfPath = join(work, 'win.py');
+  writeFileSync(crlfPath, 'x = 1\r\ny = 2\r\n');
+  await show('win.py');
+  await tab('win.py').waitFor();
+  await page.locator(`${doc} .cm-line`).first().waitFor();
+  await page.locator('.cv-edit').click();
+  await page.locator(`${doc} .cv-note`, { hasText: /^Editing/ }).waitFor();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type('z = 3\n');
+  await page.keyboard.press('Control+s');
+  await tab('win.py').locator('.cd-tab-dirty').waitFor({ state: 'detached' });
+  assert.equal(readFileSync(crlfPath, 'utf8'), 'x = 1\r\ny = 2\r\nz = 3\r\n', 'CRLF line endings kept');
+  // A piped preview (no file) cannot be edited.
+  const piped = await fetch(`${httpUrl}/show`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sessionId: session.id, payload: 'print(1)\n', kind: 'text', name: 'piped.py' }) });
+  assert.equal(piped.status, 200);
+  await tab('piped.py').waitFor();
+  await page.locator(`${doc} .cm-line`).first().waitFor();
+  assert.equal(await page.locator('.cv-edit').isDisabled(), true, 'piped preview: Edit disabled');
+  assert.match(await note(), /Read-only/);
+
+  // 9. Find and replace. Find works read-only; Replace and Replace All only while editing; Ctrl+F / Ctrl+H /
+  //    Enter / Shift+Enter / Escape belong to the editor.
+  const findPath = join(work, 'find.py');
+  writeFileSync(findPath, 'foo = 1\nbar = foo + foo\nbaz = Foo\n');
+  await show('find.py');
+  await tab('find.py').waitFor();
+  await page.locator(`${doc} .cm-line`).first().waitFor();
+  await page.locator(`${doc} .cm-content`).click();
+  await page.keyboard.press('Control+f');
+  await page.locator(`${doc} .cm-search`).waitFor();
+  assert.equal(await page.locator(`${doc} .cm-search input[name=replace]`).count(), 0, 'no replace field while read-only');
+  await page.keyboard.type('foo');
+  await page.waitForFunction(() => document.querySelectorAll('.cd-code:not([hidden]) .cm-searchMatch').length >= 4);   // foo x3 + Foo (case-insensitive)
+  assert.equal(await page.locator(`${doc} .cm-search input[name=case]`).count(), 1, 'match-case option present');
+  assert.equal(await page.locator(`${doc} .cm-search input[name=re]`).count(), 1, 'regex option present');
+  assert.equal(await page.locator(`${doc} .cm-search input[name=word]`).count(), 1, 'whole-word option present');
+  await page.keyboard.press('Enter');
+  await page.keyboard.press('Shift+Enter');
+  assert.equal(await page.locator(`${doc} .cm-search input[main-field], ${doc} .cm-search input[name=search]`).first().evaluate((n) => n === document.activeElement), true, 'Enter / Shift+Enter keep focus in the search field');
+  const panelBg = await page.locator(`${doc} .cm-panels`).evaluate((n) => getComputedStyle(n).backgroundColor);
+  assert.equal(panelBg, await page.evaluate(() => { const probe = document.createElement('i'); probe.style.backgroundColor = 'var(--surface-2)'; document.body.append(probe); const c = getComputedStyle(probe).backgroundColor; probe.remove(); return c; }), 'the panel uses the app surface token');
+  await page.keyboard.press('Escape');
+  await page.locator(`${doc} .cm-search`).waitFor({ state: 'detached' });
+  await page.locator('.cv-edit').click();
+  await page.locator(`${doc} .cv-note`, { hasText: /^Editing/ }).waitFor();
+  await page.keyboard.press('Control+h');
+  const replaceField = page.locator(`${doc} .cm-search input[name=replace]`);
+  await replaceField.waitFor();
+  assert.equal(await page.locator(`${doc} .cm-search button[name=replaceAll]`).count(), 1, 'Replace All button present');
+  await page.locator(`${doc} .cm-search input[name=search]`).fill('foo');
+  await page.locator(`${doc} .cm-search input[name=case]`).check();
+  await replaceField.fill('qux');
+  await page.locator(`${doc} .cm-search button[name=replaceAll]`).click();
+  await tab('find.py').locator('.cd-tab-dirty').waitFor();
+  assert.equal(readFileSync(findPath, 'utf8'), 'foo = 1\nbar = foo + foo\nbaz = Foo\n', 'not written until saved');
+  await page.keyboard.press('Escape');
+  await page.locator(`${doc} .cm-content`).click();
+  await page.keyboard.press('Control+s');
+  await tab('find.py').locator('.cd-tab-dirty').waitFor({ state: 'detached' });
+  assert.equal(readFileSync(findPath, 'utf8'), 'qux = 1\nbar = qux + qux\nbaz = Foo\n', 'Replace All (match case) replaced every occurrence; Ctrl+S persisted it');
+
+  // 10. Line wrapping: off by default (a long line scrolls sideways), on = no horizontal scroll; remembered.
+  const longPath = join(work, 'long.py');
+  writeFileSync(longPath, 'x = "' + 'word '.repeat(80) + '"\ny = 1\n');
+  await show('long.py');
+  await tab('long.py').waitFor();
+  await page.locator(`${doc} .cm-line`).first().waitFor();
+  const scroller = page.locator(`${doc} .cm-scroller`);
+  const overflows = () => scroller.evaluate((n) => n.scrollWidth > n.clientWidth + 1);
+  assert.equal(await overflows(), true, 'wrap off: the long line scrolls horizontally');
+  await page.locator('.cv-wrap').click();
+  assert.equal(await page.locator('.cv-wrap').getAttribute('aria-pressed'), 'true');
+  assert.equal(await overflows(), false, 'wrap on: no horizontal scroll');
+  assert.equal(await page.evaluate(() => localStorage.getItem('clideck.codeWrap')), '1', 'remembered');
+  await page.locator('.cv-wrap').click();
+  assert.equal(await overflows(), true, 'wrap off again');
 
   assert.deepEqual(page.errors, [], 'no browser runtime errors');
   console.log('PASS: code view highlights, themes via CSS variables, keeps Ctrl+F, copes with large files, and falls back without its bundle');

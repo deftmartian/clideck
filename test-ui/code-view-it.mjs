@@ -29,7 +29,8 @@ const stub = {
   openView: async ({ parent, doc, name }) => {
     opened.push(name);
     const body = document.createElement("div"); body.className = "cm-editor"; parent.appendChild(body);
-    return { language: /\.py$/.test(name) ? "Python" : "TypeScript", lines: () => doc.split("\n").length, text: () => doc, destroy: () => { destroyed++; }, mark() {} };
+    return { language: /\.py$/.test(name) ? "Python" : "TypeScript", lines: () => doc.split("\n").length, text: () => doc, destroy: () => { destroyed++; }, mark() {},
+      isDirty: () => false, setWrap() {}, markSaved() {}, setText() {}, setEditable() {}, focus() {} };
   },
 };
 const show = async (id, name, text) => {

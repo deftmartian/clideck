@@ -333,9 +333,11 @@ helper must exit 0. Stale prompt IDs and subagent events are ignored. Set
 `[ui] page_flip_on_send = false` in Grok's `config.toml` by hand.
 
 **Code view and editing.** Previews of source files are syntax-highlighted
-with CodeMirror 6 (line numbers, active line, in-editor `Ctrl+F` search,
-read-only). Files: `public/js/fork-code-view.js` (the viewer and its
+with CodeMirror 6 (line numbers, active line, find, an optional line-wrap
+toggle remembered in `localStorage` `clideck.codeWrap`; read-only until Edit is
+turned on). Files: `public/js/fork-code-view.js` (the viewer and its
 fallbacks), `tools/code-editor-entry.js` (the bundle entry),
+`tools/code-highlight.js` (the tag -> variable mapping),
 `public/css/fork-code-view.css` (the `--syn-*` token colours for dark and
 light; the editor's own chrome reads the app's CSS variables, so a theme switch
 repaints with no re-render). `tools/build-client.js` builds the entry as a
@@ -370,6 +372,34 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
   `EditorState.readOnly`), so the global hotkey handler (`isInput`) skips it and
   the terminal search only acts inside the terminal; `Ctrl+F` opens the
   editor's own search.
+- *Editing.* Read-only by default; the Edit toggle in the tab toolbar reads the
+  file through `GET /api/content/<id>/source?sessionId=` and turns on
+  editing (history, Tab indents, `Ctrl+S` saves, `Ctrl+F` find, `Ctrl+H`
+  find and replace with Replace All). Replace is only offered while editing.
+  Inline (stdin) previews, files over 1 MiB, non-UTF-8 files and files that
+  mix line endings stay read-only with a note; a single line-ending style
+  (CRLF included) is kept on save, as in Files. The tab shows an unsaved dot;
+  closing it or the Reload button asks first, `beforeunload` warns, and a tab
+  dropped any other way (an agent re-shows the file, the session ends) offers
+  the text back in Files' recovery window.
+- *Save route.* `src/fork/content-edit.js`: `POST /api/content/<id>/save
+  {sessionId, text, revision}` plus the read above. The server takes the path
+  from the content entry (never the client), refuses entries that are not
+  file-backed `text` (stdin payloads, markdown, ...), re-resolves through
+  `ContentStore.servable()` (the `getServable` confinement, throwing the reason:
+  agent-shown files stay inside the session cwd, user-opened files keep their
+  rules) and refuses a path that now resolves somewhere other than the file
+  that was shown (a link swapped in). The write is `saveText` in
+  `src/files.js`, shared with the Files editor: SHA-256 revision check
+  (again before the rename), `O_NOFOLLOW`, hard-link refusal, atomic
+  temp-and-rename keeping mode and owner, one mutation at a time (`Files.save`
+  queues behind the other mutations), UTF-8 up to 1 MiB. Requests need a
+  loopback peer, a same-origin `Origin`, no cross-site or same-site
+  `Sec-Fetch-Site`, a loopback `Host` and a known session that owns the content.
+- *Conflicts.* The page re-reads the revision on window or tab focus and before
+  every save. A clean buffer reloads silently; a dirty one shows a
+  "Reload / Keep mine" banner (Keep mine makes the next Save overwrite the
+  file). A server `conflict` shows the same banner.
 - *Offline CSP.* Same-origin scripts only; the browser lane replays the
   `CLIDECK_OFFLINE` CSP over the page to prove nothing is blocked.
 
@@ -466,11 +496,13 @@ conflict but must follow upstream API changes.
 | `public/js/ws.js` | `fork-v6`, connection status, attachment input, offline queue; the inventory event goes to `resumeTerminal` (slot features); `setEventInterceptor` hook (side shells) |
 | `public/js/ui/{terminal,drop}.js` | renderer, stream, reply filter, fit before subscribe (reports an unmeasurable pane and forgets its last size); drops to the tray, never from a side shell |
 | `src/backup.js` | side shells left out of backups and restores |
-| `public/js/ui/content-dock.js` | code view: `documentIndex` reads `node._readText`, `codeReadAlong`; reset keeps Files (per-group `pruneEntry`); tab groups: `import * as groups from "../fork-groups.js"`, `renderDock` loops groups, `newEntry()` with `activeId` accessor, `placeTab` in `presentInDock`, `visibleItem` for read-along and viewer text, per-strip toolbars and reveal, group menu rows and group-scoped close, neighbour per group in `dropLocally`, drop over several strips (`armDropStrips`/`hitDropStrip`), `#pane-tabs` reorder routed through `groups.reorder` with `escape: escapeTabDrag`; `openWorkspaceTab` honours `background` (placed on arrival) and `beforeClose`, `dropWorkspaceTab`, the side-shell icon, `afterRender` |
+| `public/js/ui/content-dock.js` | code view: `documentIndex` reads `node._readText`, `codeReadAlong`; `node._viewerTools` in the toolbar, `node._beforeClose` in `closeItem`/`reloadPreview`, the tab's unsaved dot, `repaintDock()`; reset keeps Files (per-group `pruneEntry`); tab groups: `import * as groups from "../fork-groups.js"`, `renderDock` loops groups, `newEntry()` with `activeId` accessor, `placeTab` in `presentInDock`, `visibleItem` for read-along and viewer text, per-strip toolbars and reveal, group menu rows and group-scoped close, neighbour per group in `dropLocally`, drop over several strips (`armDropStrips`/`hitDropStrip`), `#pane-tabs` reorder routed through `groups.reorder` with `escape: escapeTabDrag`; `openWorkspaceTab` honours `background` (placed on arrival) and `beforeClose`, `dropWorkspaceTab`, the side-shell icon, `afterRender` |
 | `src/session-agents.js` | side shells left out of `clideck agents` |
 | `public/js/ui/tab-drag.js` | ~90 changed lines vs upstream: `escape` callback (24 px side/up, 8 px down on downward pulls, 24 px during horizontal reorders), vertical start for mouse/pen only (never touch), lone-tab start for mouse/pen, window-level pointer/blur + `lostpointercapture` cleanup and detached-tab `edgeScroll` guard |
 | `public/js/ui/plugin-composition.js` | `registerShowTerminal` |
 | `public/js/app.js` | `initFork()` only |
+| `src/files.js`, `src/fork/http-routes.js`, `src/content-store.js` | code view: `saveText`/`Files.save`/`serialise` split out of `Files.mutate`; the `content-edit` route call; `ContentStore.servable()` |
+| `public/js/ui/files.js` | `recoverEditor` is exported |
 | `tools/build-client.js`, `public/index.html`, `public/js/fork-init.js` | code view: the second (code-split) esbuild bundle into `vendor/code/`; the `fork-code-view.css` link; `initCodeView()` |
 | `public/js/notify.js`, `ui/session-menu.js` | `canAlertSession()` suppresses idle sound/browser alerts (and hides Mute) for plain shells and non-agent custom commands |
 | `public/js/ui/settings.js` | the "Agent previews" row (`placementSettingRow` from `fork-groups.js`) |
