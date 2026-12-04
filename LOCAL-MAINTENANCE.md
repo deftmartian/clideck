@@ -50,8 +50,10 @@ no upstream PRs. The binding table is in "Fork features" > Shortcuts.
   `terminal-draft.js`, the plugin host's active-session call), so routing it into
   a shell needs a second composer surface and several upstream files. Rather
   than let the text land in the wrong place, no plugin hotkey fires from a
-  side shell (nor from its search field); the chord goes to the shell like
-  any other key. Dictate from the agent terminal or the code editor.
+  side shell (nor from its search field). The dictation chord is swallowed
+  there, not sent to the shell, with a short toast ("Dictation works in the
+  agent terminal."); every other key goes to the shell. Dictate from the
+  agent terminal or the code editor.
 - **Ctrl+F** still opens search, but a second Ctrl+F while the search field has
   focus closes it and sends `^F` to the program (readline forward-char, vim
   page-down, fzf). A held Ctrl+F opens the bar once and does nothing more.
@@ -85,10 +87,10 @@ no upstream PRs. The binding table is in "Fork features" > Shortcuts.
   CliDeck; Ctrl+Alt+F-keys were avoided because Linux uses them to switch
   virtual terminals, and Ctrl+Alt+T because many desktops open a terminal
   there. X, M and R read as scissors, mic and read. Terminal programs rarely
-  bind them, but not never: readline's emacs keymap has `M-C-r` (revert-line)
-  and `M-C-m` (vi-editing-mode), and Emacs uses C-M-r for regexp search and
-  C-M-x for eval-defun; all three are lost in the agent terminal while the
-  default stands. Firefox's Reader View on Linux is Ctrl+Alt+R; the page
+  bind them, but not never: readline's emacs keymap has `M-C-r` (revert-line),
+  and Emacs uses C-M-r for regexp search and C-M-x for eval-defun; those are
+  lost in the agent terminal while the default stands (Ctrl+Alt+M reaches a
+  shell as ESC CR and bash only rings the bell). Firefox's Reader View on Linux is Ctrl+Alt+R; the page
   cancels it first.
 - **Middle-click closes a document tab** (dock tabs and group tabs, including
   side shells and the app workspace tab). The Terminal tab and the terminal
@@ -442,7 +444,7 @@ only to the shell and stop at its host, so the agent's hotkeys, draft tray,
 attachments, Trim & Copy and mobile composer never see them. Two things are
 shared on purpose: Ctrl+F search (its own `mountTerminalSearch` bar over the
 shell's scrollback) and Ctrl/Ctrl+Shift+C copy; no plugin hotkey fires there
-(dictation targets the agent's draft). Closing a
+(dictation targets the agent's draft; its chord is swallowed with a hint). Closing a
 busy one asks first. A file dropped on a side shell is not attached anywhere
 (`drop.js`, one guard). An engine stop keeps its tab (`resumable` on the dormant
 snapshot); an exit removes it. A dormant side shell otherwise has no tab yet
@@ -601,7 +603,7 @@ pipeline), `public/js/fork-keys.js` (chords, copy helper, labels).
 | `Ctrl+F` | Search scrollback; a second press in the field closes it and sends `^F` | agent terminal, side shell (own bar) |
 | `Enter` / `Shift+Enter` / `Esc` | Next / previous match / close, in the search field | search bar |
 | `Ctrl+Alt+X` | Trim & Copy the terminal selection; remappable, default only | page, agent terminal |
-| `Ctrl+Alt+M` | Dictation toggle (plugin setting, default only); types into the agent terminal's draft | page, code editor, composer, search field, agent terminal; not side shells |
+| `Ctrl+Alt+M` | Dictation toggle (plugin setting, default only); types into the agent terminal's draft | page, code editor, composer, search field, agent terminal; swallowed with a hint in side shells |
 | `Ctrl+Alt+R` | Read selection aloud (plugin setting, default only) | page, code editor, composer, search field, agent terminal |
 | any plugin shortcut | Plugin action (e.g. emoji picker, unset by default) | page, text fields (modifier chords and function keys only), agent terminal |
 | `Ctrl+Alt+\` | Move the focused tab to a new group | whole window |

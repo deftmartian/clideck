@@ -117,8 +117,15 @@ let dictations = 0, readAloud = 0;
 hotkeys.registerHotkey("smart-dictation", "Ctrl+Alt+KeyM", () => { dictations++; });
 hotkeys.registerHotkey("supertonic", "Ctrl+Alt+KeyR", () => { readAloud++; });
 // Dictation types into the agent terminal's draft, so from a side shell it would land in the wrong place: no plugin
-// hotkey fires here, and the chord goes to the shell like any other key.
-ok("no plugin hotkey fires from a side shell, and its chord is not swallowed", sideKey({ ctrlKey: true, altKey: true, code: "KeyM", key: "m" }).accepted === true && dictations === 0 && sideKey({ ctrlKey: true, altKey: true, code: "KeyR", key: "r" }).accepted === true && readAloud === 0);
+// hotkey fires here. The dictation chord is swallowed with a hint toast (once per press, not per repeat); any other
+// plugin chord goes to the shell like any other key.
+const dictationKey = sideKey({ ctrlKey: true, altKey: true, code: "KeyM", key: "m" });
+await tick();
+const hints = () => document.body.textContent.split("Dictation works in the agent terminal.").length - 1;
+ok("the dictation chord is swallowed in a side shell, fires nothing, and says where dictation works", dictationKey.accepted === false && dictationKey.prevented === true && dictations === 0 && hints() === 1);
+sideKey({ ctrlKey: true, altKey: true, code: "KeyM", key: "m", repeat: true }); await tick();
+ok("a held dictation chord does not pile up toasts", hints() === 1);
+ok("another plugin's chord is not swallowed and does not fire", sideKey({ ctrlKey: true, altKey: true, code: "KeyR", key: "r" }).accepted === true && readAloud === 0);
 ok("plain typing is left to the shell", sideKey({ key: "m", code: "KeyM" }).accepted === true);
 const sideBar = shellNode._walk().find((n) => n._cls.has("term-search"));
 ok("the shell has its own search bar, hidden at first", !!sideBar && sideBar.hidden === true);

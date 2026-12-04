@@ -169,6 +169,7 @@ try {
   await page.keyboard.press('Control+Alt+m');
   await settle(1000);
   assert.equal(await toasts(), before, 'the dictation key fires nothing from a side shell');
+  assert.equal(await page.locator('.toast', { hasText: 'Dictation works in the agent terminal' }).count() >= 1, true, 'and says where dictation works');
   assert.deepEqual(await draftOf(), ['dictated words 1'], 'and the agent draft is untouched');
   await page.keyboard.press('Control+f');
   await page.locator('.side-term .term-search').waitFor({ state: 'visible' });

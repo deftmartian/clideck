@@ -106,6 +106,9 @@ if (typeof document !== "undefined" && document.addEventListener) {
   }, true);
 }
 
+// Fork: which plugin, if any, a keydown is registered to (a side shell uses it to answer the dictation chord).
+export function hotkeyOwner(e) { const entry = registry.get(normalizeEvent(e)); return entry ? entry.pluginId : null; }
+
 export function registerHotkey(pluginId, combo, callback) {
   const norm = normalizeCombo(combo);
   const existing = registry.get(norm);
