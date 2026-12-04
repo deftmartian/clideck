@@ -2,7 +2,7 @@
 
 The maintenance record for the fork: what it changes and why, what to check when
 rebasing onto the next upstream release, how to verify, and the deployment
-boundary. The fork is `2.7.0-fork.12` on upstream `6bf390a` (CliDeck 2.7.0, tag
+boundary. The fork is `2.7.0-fork.14` on upstream `6bf390a` (CliDeck 2.7.0, tag
 `v2.7.0`). The v2 engine and plugin SDK replace v1; Autopilot is retired.
 
 ## Rebasing onto a new upstream release
@@ -23,6 +23,32 @@ Always commit `public/`: a package cannot restore client sources or tests.
    and packaging", then add a release entry here and update the hotspots.
 
 ## Releases
+
+### 2.7.0-fork.14
+
+A security release. No features; upgrade when convenient.
+
+- **Markdown preview XSS.** `esc` now escapes quotes, and the inline renderer
+  turns code spans, images and links into placeholders before its emphasis and
+  autolink passes, so generated markup can no longer land inside an attribute
+  (a quote, backticks, `*` or a URL in an image alt or link href could add
+  event handlers). Alt text and captions are no longer escaped twice, and a
+  code span holding `*` renders as code. Covered by a fake-DOM suite and a
+  Chromium/Firefox lane (`test-ui/markdown-xss-browser.mjs`, part of
+  `test:browser:fork`).
+- **Folder picker.** The list error quotes the requested path and was written
+  with `innerHTML`; a directory named like an HTML tag ran script. It is set
+  as text now.
+- **Engine crash.** A WebSocket upgrade with request line `GET //` made
+  `new URL()` throw outside any catch and stopped the engine. The protocol is
+  read through a helper that tolerates a bad target.
+- **DNS rebinding.** `/api/tasks`, `/api/monitors` and `/api/notifications`
+  answered any `Host`. `handleHttp` now refuses every route whose Host is not
+  loopback or listed in `CLIDECK_ALLOWED_ORIGINS` with 403 `host_forbidden`.
+  Deployments behind a proxy must list the proxy origin there.
+- **Known issue.** The served mermaid bundle still embeds DOMPurify 3.4.12
+  (see the fork.13 note). To be fixed in a later release by bundling mermaid
+  through esbuild so the lockfile's DOMPurify is the one that ships.
 
 ### 2.7.0-fork.13
 
@@ -49,10 +75,14 @@ Always commit `public/`: a package cannot restore client sources or tests.
   5 MiB.
 - **Unknown-extension text files** shown by an agent (`clideck show tool.py`
   without `--kind text`) now preview as text when they pass the UTF-8 sniff.
-- **DOMPurify 3.5.1.** `npm audit --omit=dev` flagged high-severity IN_PLACE
-  advisories in mermaid's transitive dompurify 3.4.15 (also in fork.12). The
-  lockfile now pins 3.5.1, inside mermaid's range. KaTeX's low-severity
-  advisory needs mermaid 12 (semver major) and is left for its own change.
+- **DOMPurify lockfile bump (node_modules only).** `npm audit --omit=dev`
+  flagged high-severity IN_PLACE advisories in mermaid's transitive dompurify
+  3.4.15 (also in fork.12). The lockfile now pins 3.5.1, inside mermaid's
+  range, which clears the audit. The served `vendor/mermaid.js` is mermaid's
+  prebuilt `dist/mermaid.min.js`, which embeds its own DOMPurify 3.4.12, so
+  this bump did not change what the browser runs. See the fork.14 known
+  issue. KaTeX's low-severity advisory needs mermaid 12 (semver major) and is
+  left for its own change.
 - **Open risks.** The terminal WebSocket is unauthenticated, so the save
   routes' same-origin and loopback checks do not stop another local process;
   The maintainer decided to skip whole-client auth because CliDeck runs on localhost
