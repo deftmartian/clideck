@@ -117,6 +117,8 @@ try {
     return [p.querySelector('button[name=next]'), p.querySelector('label'), p.querySelector('input[name=case]'), p.querySelector('.cm-searchCount'), p.querySelector('input[name=search]')].map(mid);
   });
   assert.ok(Math.max(...centres) - Math.min(...centres) <= 1.5, 'find row shares one centre line: ' + centres.join(','));
+  const closeMid = await page.evaluate(() => { const r = document.querySelector('.cd-code:not([hidden]) .cm-search [name=close]').getBoundingClientRect(); return r.top + r.height / 2; });
+  assert.ok(Math.abs(closeMid - centres[0]) <= 1.5, `the close button is centred on the first row: ${closeMid} vs ${centres[0]}`);
   await page.locator(`${panel} input[name=case]`).check();
   const box = await page.locator(`${panel} input[name=case]`).evaluate((el) => { const s = getComputedStyle(el); return { w: s.width, bg: s.backgroundColor, a: s.appearance }; });
   assert.equal(box.w, '13px'); assert.equal(box.a, 'none');
@@ -224,6 +226,8 @@ try {
   // Ctrl+H opens find and replace.
   await page.keyboard.press('Control+h');
   await page.locator(`${doc} .cm-search input[name=replace]`).waitFor();
+  const rowTops = await page.evaluate(() => { const p = document.querySelector(".cd-code:not([hidden]) .cm-search"); const mid = (el) => { const r = el.getBoundingClientRect(); return r.top + r.height / 2; }; return [mid(p.querySelector("input[name=replace]")), mid(p.querySelector("button[name=replace]")), mid(p.querySelector("button[name=replaceAll]"))]; });
+  assert.ok(Math.max(...rowTops) - Math.min(...rowTops) <= 1.5, "Replace and Replace all stay on the replace row: " + rowTops.join(","));
   await page.keyboard.press('Escape');
   // An outside change with a clean buffer reloads silently.
   writeFileSync(editPath, 'a = 1\nb = 2\nc = 3\nd = 4 # outside\n');

@@ -22,10 +22,9 @@ export const tokenTable = {
 // Keywords that start a new command after them.
 const OPENERS = new Set(["if", "then", "else", "elif", "while", "until", "do", "time", "!"]);
 const CLOSERS = new Set(["fi", "done", "esac"]);
-const FLOW = new Set(["return", "exit", "break", "continue"]);
 
-export const shellLanguage = StreamLanguage.define({
-  name: "shell",
+// The tokenizer itself, shared with the Dockerfile mode (shell-form RUN / CMD / ENTRYPOINT bodies).
+export const shellMode = {
   startState: () => ({ stack: [], expect: true, cont: false, wait: null, fn: false, heredoc: null, pending: null, assign: false, depth: 0, pat: false, caseIn: false }),
   copyState: (s) => ({ ...s, stack: s.stack.slice() }),
   token(stream, state) {
@@ -108,13 +107,18 @@ export const shellLanguage = StreamLanguage.define({
       if (text === "for" || text === "select") { state.wait = "forvar"; state.expect = false; return "kw"; }
       if (text === "case") { state.wait = "in"; state.caseIn = true; state.depth++; state.expect = false; return "kw"; }
       if (text === "esac") { state.depth = Math.max(0, state.depth - 1); state.pat = false; }
-      if (CLOSERS.has(text) || FLOW.has(text)) { state.expect = false; return "kw"; }
+      if (CLOSERS.has(text)) { state.expect = false; return "kw"; }
       state.expect = false;
       if (stream.match(/^\s*\(\s*\)/, false)) return "fndef";
       return "command";
     }
     return null;
   },
+};
+
+export const shellLanguage = StreamLanguage.define({
+  name: "shell",
+  ...shellMode,
   languageData: { commentTokens: { line: "#" }, closeBrackets: { brackets: ["(", "[", "{", "'", '"', "`"] } },
   tokenTable,
 });

@@ -107,6 +107,9 @@ export const codeTheme = EditorView.theme({
   ".cm-panel.cm-search": { display: "flex", flexWrap: "wrap", alignItems: "center", rowGap: "6px", padding: "8px 34px 8px 12px", fontFamily: "var(--sans)", fontSize: "12px", lineHeight: "1.4" },
   ".cm-panel.cm-search br": { flexBasis: "100%", height: "0" },
   ".cm-panel.cm-search .cm-button, .cm-panel.cm-search .cm-textfield": { margin: "0 6px 0 0", verticalAlign: "middle" },
+  ".cm-panel.cm-search .cm-button": { whiteSpace: "nowrap", flex: "none" },
+  // the fields shrink before any button wraps, so Replace / Replace all stay on the replace row
+  ".cm-panel.cm-search .cm-textfield": { flex: "1 1 110px", minWidth: "0", maxWidth: "240px" },
   ".cm-panel.cm-search label": { display: "inline-flex", alignItems: "center", gap: "4px", margin: "0 8px 0 2px", color: "var(--dim)", fontSize: "11.5px" },
   ".cm-panel.cm-search input[type=checkbox]": { appearance: "none", WebkitAppearance: "none", width: "13px", height: "13px", margin: "0", flex: "none",
     border: "1px solid var(--border-strong, var(--border))", borderRadius: "3px", backgroundColor: "var(--surface-2)", cursor: "pointer", display: "inline-block", position: "relative" },
@@ -124,7 +127,7 @@ export const codeTheme = EditorView.theme({
   ".cm-button:hover": { backgroundColor: "var(--surface-2)", color: "var(--text)" },
   ".cm-button:active": { backgroundImage: "none", backgroundColor: "var(--surface-3)" },
   ".cm-button:focus-visible": { outline: "2px solid var(--accent)", outlineOffset: "-2px" },
-  ".cm-panel.cm-search [name=close]": { top: "6px", right: "8px", width: "22px", height: "22px", padding: "0", borderRadius: "5px",
+  ".cm-panel.cm-search [name=close]": { top: "10px", right: "8px", width: "22px", height: "22px", padding: "0", borderRadius: "5px",
     backgroundColor: "transparent", color: "var(--dim)", fontSize: "16px", lineHeight: "1", cursor: "pointer" },
   ".cm-panel.cm-search [name=close]:hover": { backgroundColor: "var(--surface-3)", color: "var(--text)" },
 

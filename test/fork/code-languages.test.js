@@ -146,8 +146,8 @@ test('Dockerfile: instructions, flags, stages, variables, keys, ports, strings a
   assert.equal(of('8080'), 'constant');
   assert.equal(of('8080/tcp'), 'constant');
   assert.equal(of('"x y"'), 'string');
-  assert.equal(of('$HOME'), 'constant');   // special(variableName) shares the constant label in the test highlighter
-  assert.equal(of('${VERSION}'), 'constant');
+  assert.equal(of('$HOME'), 'def-var');   // inside a RUN body: shell variable colour, like the shell view
+  assert.equal(of('${VERSION}'), 'def-var');
   assert.equal(of('"node"'), 'string');
   assert.equal(of('RUN'), 'keyword');
 });
@@ -207,4 +207,18 @@ test('CSS: custom properties are property colour, in declarations and inside var
 test('Go: the pointer star is an operator', async () => {
   const { list } = await roles('a.go', 'package m\nfunc (s *S) F(p *T) *U { return nil }\n');
   assert.ok(list.filter(([s]) => s === '*').length >= 3 && list.filter(([s]) => s === '*').every(([, c]) => c === 'operator'));
+});
+
+// Round 3.
+test('Dockerfile: a trailing bare flag does not swallow the next line', async () => {
+  const { list } = await roles('Dockerfile', 'RUN npm cache clean --force\nARG VERSION=dev\n');
+  assert.equal(list.find(([s]) => s === 'VERSION')[1], 'def-prop');
+});
+
+test('Dockerfile: shell-form RUN bodies colour their commands, exec form stays as it is', async () => {
+  const { list } = await roles('Dockerfile', 'RUN npm ci && wget -qO- x || exit 1\nRUN --mount=type=cache,target=/c apt-get update \\\n  && apt-get install -y git\nCMD ["node", "x.js"]\n');
+  const fn = list.filter(([, c]) => c === 'function').map(([s]) => s);
+  assert.deepEqual(fn, ['npm', 'wget', 'exit', 'apt-get', 'apt-get']);
+  assert.ok(!list.some(([s]) => s === 'node' && s !== '"node"'), 'the exec-form array is not tokenized as a command');
+  assert.equal(list.find(([s]) => s === '"node"')[1], 'string');
 });
