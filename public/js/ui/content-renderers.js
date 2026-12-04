@@ -173,24 +173,34 @@ function slugId(text, seen) {
   return id;
 }
 
+// Inline markdown. Code spans, images and links become placeholders (\u0001n\u0001) before the emphasis
+// and autolink passes run, so generated markup can never land inside an attribute value: backticks in an
+// image's alt text or `*` in a link's href used to inject tags there and break out of the attribute.
 function inlineMd(t) {
-  let s = esc(t);
-  s = s.replace(/`([^`]+)`/g, (_m, c) => "<code>" + c + "</code>");
-  s = s.replace(/\*\*([^*]+)\*\*/g, (_m, b) => "<strong>" + b + "</strong>");
-  s = s.replace(/(^|[^*])\*(?!\s)([^*]+?)\*/g, (_m, p, i) => p + "<em>" + i + "</em>");
+  const slots = [];
+  const keep = (html) => "\u0001" + (slots.push(html) - 1) + "\u0001";
+  const restore = (x) => { let y = x, prev; do { prev = y; y = y.replace(/\u0001(\d+)\u0001/g, (_m, n) => slots[n]); } while (y !== prev); return y; };
+  // Text-only form, for attribute values and captions: placeholders become their tag-free text.
+  const plain = (x) => restore(x).replace(/<[^>]*>/g, "");
+  const emph = (x) => x
+    .replace(/\*\*([^*]+)\*\*/g, (_m, b) => "<strong>" + b + "</strong>")
+    .replace(/(^|[^*])\*(?!\s)([^*]+?)\*/g, (_m, p, i) => p + "<em>" + i + "</em>");
+  let s = esc(String(t == null ? "" : t).replace(/\u0001/g, ""));
+  s = s.replace(/`([^`]+)`/g, (_m, c) => keep("<code>" + c + "</code>"));
   // images BEFORE links, or ![alt](src) would match the link rule and lose its bang
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt, src) => {
-    const clean = src.replace(/"/g, "%22");
-    if (!SAFE_HREF.test(src)) return esc(alt);
-    const img = `<img class="md-img" src="${clean}" alt="${alt}" loading="lazy">`;
-    return alt ? `<figure class="md-figure">${img}<figcaption>${esc(alt)}</figcaption></figure>` : img;
+    const text = plain(alt), url = plain(src);
+    if (!SAFE_HREF.test(url)) return text;
+    const img = `<img class="md-img" src="${url.replace(/"/g, "%22")}" alt="${text}" loading="lazy">`;
+    return keep(text ? `<figure class="md-figure">${img}<figcaption>${text}</figcaption></figure>` : img);
   });
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, txt, href) => {
-    const clean = href.replace(/"/g, "%22");
-    return SAFE_HREF.test(href) ? `<a href="${clean}" target="_blank" rel="noopener noreferrer">${txt}</a>` : txt;
+    const url = plain(href);
+    return SAFE_HREF.test(url) ? keep(`<a href="${url.replace(/"/g, "%22")}" target="_blank" rel="noopener noreferrer">${emph(txt)}</a>`) : txt;
   });
-  // Link plain web addresses, leaving generated tags, explicit links and code untouched.
-  return s.replace(/<a\b[^>]*>[\s\S]*?<\/a>|<code>[\s\S]*?<\/code>|<[^>]*>|https?:\/\/(?:(?!&(?:lt|gt|quot|#39);)[^\s<>"'])+/gi, (match) => {
+  s = emph(s);
+  // Link plain web addresses. Only <strong>/<em> tags and placeholders remain in s, and neither can hold a URL.
+  s = s.replace(/<[^>]*>|https?:\/\/(?:(?!&(?:lt|gt|quot|#39);)[^\s<>"'\u0000\u0001])+/gi, (match) => {
     if (!/^https?:\/\//i.test(match)) return match;
     let url = match;
     // Sentence punctuation and enclosing parentheses are prose; balanced URL parentheses stay.
@@ -204,6 +214,7 @@ function inlineMd(t) {
     if (!/^https?:\/\/.+/i.test(url)) return match;
     return `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>` + match.slice(url.length);
   });
+  return restore(s);
 }
 export function renderMarkdown(src) {
   const root = h("div", "md");
