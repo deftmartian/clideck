@@ -9,6 +9,7 @@ import { LanguageDescription, LanguageSupport, StreamLanguage } from "@codemirro
 import { languages as stock } from "@codemirror/language-data";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { sql, StandardSQL, PostgreSQL, MySQL, SQLDialect } from "@codemirror/lang-sql";
+import { shell } from "./code-shell.js";
 import { dockerfile } from "./code-dockerfile.js";
 import { diff } from "@codemirror/legacy-modes/mode/diff";
 import { styleTags, tags as t } from "@lezer/highlight";
@@ -17,8 +18,13 @@ export const GO_TAGS = {
   "CallExpr/SelectorExpr/FieldName": t.function(t.propertyName),
   "MethodDecl/FieldName": t.function(t.definition(t.variableName)),
   "Case/default": t.controlKeyword,
+  'PointerType/"*"': t.operator,   // like the `*` in 2*time.Second
 };
 export const RS_TAGS = {
+  "StructItem/TypeIdentifier": t.definition(t.typeName),
+  "EnumItem/TypeIdentifier": t.definition(t.typeName),
+  "TraitItem/TypeIdentifier": t.definition(t.typeName),
+  "TypeItem/TypeIdentifier": t.definition(t.typeName),
   "CallExpression/ScopedIdentifier/Identifier": t.function(t.variableName),
   // The leaf of a `use` path reads like the same name elsewhere (`HashMap::new`, `HashMap<K, V>`): orchid, not sky.
   "UseDeclaration/BoundIdentifier": t.namespace,
@@ -27,6 +33,9 @@ export const RS_TAGS = {
   "UseList/ScopedIdentifier/BoundIdentifier": t.namespace,
 };
 export const CSS_TAGS = {
+  // Custom properties: `--accent: red` and `var(--accent)` read like any other property name.
+  "Declaration/VariableName": t.propertyName,
+  "ArgList/VariableName": t.propertyName,
   "CallExpression/Callee": t.function(t.variableName),
   "CallLiteral/CallTag": t.function(t.variableName),
 };
@@ -50,14 +59,18 @@ export const YAML_TAGS = { "Literal": t.string, "Key/Literal": t.definition(t.pr
 // SQL: common functions are "builtin" words, which the stock tag table leaves as plain names; render them as calls.
 export const SQL_BUILTINS = "sum round now avg min max coalesce count upper lower length substring cast date_trunc extract string_agg array_agg row_number rank dense_rank lag lead nullif concat trim replace abs ceil floor greatest least";
 const SQL_TAGS = { Builtin: t.function(t.variableName) };
+// Window and frame clauses are plain identifiers in the stock word table.
+export const SQL_KEYWORDS = "over partition window rows range between unbounded preceding following current row filter within";
 // The stock dialects keep their word table in `dialect.words` (token ids); a dialect with `keywords` rebuilds it
 // from `keywords` + `builtin`, one without keeps `words`. Setting both covers either. MySQL's "charset" is a
 // known builtin word, which gives us the Builtin token id without hard-coding it.
 const BUILTIN_ID = MySQL.dialect.words.charset;
+const KEYWORD_ID = StandardSQL.dialect.words.select;
 const withBuiltins = (base) => {
   const words = { ...base.dialect.words };
   for (const fn of SQL_BUILTINS.split(" ")) words[fn] = BUILTIN_ID;
-  return SQLDialect.define({ ...base.spec, words, builtin: ((base.spec.builtin || "") + " " + SQL_BUILTINS).trim() });
+  for (const kw of SQL_KEYWORDS.split(" ")) words[kw] = KEYWORD_ID;
+  return SQLDialect.define({ ...base.spec, words, builtin: ((base.spec.builtin || "") + " " + SQL_BUILTINS).trim(), keywords: undefined === base.spec.keywords ? undefined : base.spec.keywords + " " + SQL_KEYWORDS });
 };
 const sqlSupport = (base) => { const support = sql({ dialect: withBuiltins(base) }); return patched(support, SQL_TAGS); };
 const PATCHES = { YAML: YAML_TAGS, Python: PY_TAGS, Rust: RS_TAGS, CSS: CSS_TAGS, Go: GO_TAGS, JavaScript: JS_TAGS, TypeScript: JS_TAGS, JSX: JS_TAGS, TSX: JS_TAGS };
@@ -71,6 +84,7 @@ export const languages = stock.map((description) => {
   const load = name === "Markdown" ? async () => markdown({ base: markdownLanguage, codeLanguages: languages })
     : name === "SQL" ? async () => sqlSupport(StandardSQL)
     : name === "PostgreSQL" ? async () => sqlSupport(PostgreSQL)
+    : name === "Shell" ? async () => shell()
     : name === "Dockerfile" ? async () => dockerfile()
     : name === "diff" ? async () => new LanguageSupport(StreamLanguage.define({ ...diff, tokenTable: { error: t.invalid } }))
     : PATCHES[name] ? async () => patched(await description.load(), PATCHES[name])

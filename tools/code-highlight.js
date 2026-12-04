@@ -69,7 +69,7 @@ export const codeTheme = EditorView.theme({
 
   // gutter: same surface as the code, no rule; the number of the active line steps up, nothing else
   ".cm-gutters": { backgroundColor: c("bg"), color: c("gutter"), border: "none" },
-  ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px 0 14px", minWidth: "3ch", fontVariantNumeric: "tabular-nums" },
+  ".cm-lineNumbers .cm-gutterElement": { padding: "0 8px 0 14px", minWidth: "calc(2ch + 22px)", fontVariantNumeric: "tabular-nums" },
   ".cm-activeLineGutter": { backgroundColor: "transparent", color: c("gutter-active") },
   "&.cm-focused .cm-activeLineGutter": { backgroundColor: c("active-line") },
 
@@ -103,7 +103,10 @@ export const codeTheme = EditorView.theme({
   ".cm-panels": { backgroundColor: "var(--bg-side)", color: "var(--text)" },
   ".cm-panels.cm-panels-top": { borderBottom: "1px solid var(--border)" },
   ".cm-panels.cm-panels-bottom": { borderTop: "1px solid var(--border)" },
-  ".cm-panel.cm-search": { padding: "8px 34px 8px 12px", fontFamily: "var(--sans)", fontSize: "12px", lineHeight: "1.4" },
+  // each row is a flex line (the <br> between rows breaks it), so labels, check boxes, buttons, fields and the counter share one centre line
+  ".cm-panel.cm-search": { display: "flex", flexWrap: "wrap", alignItems: "center", rowGap: "6px", padding: "8px 34px 8px 12px", fontFamily: "var(--sans)", fontSize: "12px", lineHeight: "1.4" },
+  ".cm-panel.cm-search br": { flexBasis: "100%", height: "0" },
+  ".cm-panel.cm-search .cm-button, .cm-panel.cm-search .cm-textfield": { margin: "0 6px 0 0", verticalAlign: "middle" },
   ".cm-panel.cm-search label": { display: "inline-flex", alignItems: "center", gap: "4px", margin: "0 8px 0 2px", color: "var(--dim)", fontSize: "11.5px" },
   ".cm-panel.cm-search input[type=checkbox]": { appearance: "none", WebkitAppearance: "none", width: "13px", height: "13px", margin: "0", flex: "none",
     border: "1px solid var(--border-strong, var(--border))", borderRadius: "3px", backgroundColor: "var(--surface-2)", cursor: "pointer", display: "inline-block", position: "relative" },

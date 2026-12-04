@@ -108,7 +108,15 @@ try {
   assert.equal(await page.locator(`${panel} button[name=next]`).textContent(), 'Next');
   assert.equal(await page.locator(`${panel} button[name=select]`).textContent(), 'All');
   assert.match(await page.locator(`${panel} label`).first().textContent(), /^Match case$/);
-  await page.waitForFunction(() => /^\d+ (of \d+\+?|matches)$/.test(document.querySelector('.cd-code:not([hidden]) .cm-searchCount')?.textContent || ''));
+  await page.waitForFunction(() => /^1 of \d+\+?$/.test(document.querySelector('.cd-code:not([hidden]) .cm-searchCount')?.textContent || ''));   // the first match is selected
+  const gutter = await page.evaluate(() => { const el = document.querySelector('.cd-code:not([hidden]) .cm-lineNumbers .cm-gutterElement'); const s = getComputedStyle(el); return { w: el.getBoundingClientRect().width, pad: parseFloat(s.paddingLeft) + parseFloat(s.paddingRight), fs: parseFloat(s.fontSize) }; });
+  assert.ok(gutter.w - gutter.pad >= gutter.fs * 0.55 * 2 - 0.5, 'line numbers reserve at least two digits: ' + JSON.stringify(gutter));
+  const centres = await page.evaluate(() => {
+    const p = document.querySelector('.cd-code:not([hidden]) .cm-search');
+    const mid = (el) => { const r = el.getBoundingClientRect(); return r.top + r.height / 2; };
+    return [p.querySelector('button[name=next]'), p.querySelector('label'), p.querySelector('input[name=case]'), p.querySelector('.cm-searchCount'), p.querySelector('input[name=search]')].map(mid);
+  });
+  assert.ok(Math.max(...centres) - Math.min(...centres) <= 1.5, 'find row shares one centre line: ' + centres.join(','));
   await page.locator(`${panel} input[name=case]`).check();
   const box = await page.locator(`${panel} input[name=case]`).evaluate((el) => { const s = getComputedStyle(el); return { w: s.width, bg: s.backgroundColor, a: s.appearance }; });
   assert.equal(box.w, '13px'); assert.equal(box.a, 'none');

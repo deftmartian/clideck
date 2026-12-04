@@ -342,7 +342,8 @@ fallbacks), `tools/code-editor-entry.js` (the bundle entry),
 fences, per-language tag patches for Go, JS/TS, Python, Rust, CSS and YAML, SQL
 builtin functions, a diff warning fix; checked against the real parsers in
 `test/fork/code-languages.test.js`), `tools/code-dockerfile.js` (our own
-Dockerfile tokenizer), `tools/code-yaml.js` (YAML true/null/number colouring),
+Dockerfile tokenizer), `tools/code-shell.js` (our own sh/bash tokenizer, replacing the
+legacy mode), `tools/code-yaml.js` (YAML true/null/number colouring),
 `tools/code-search-ui.js` (find-panel labels and the match counter), `public/css/fork-code-view.css` (the
 `--code-*` colours for dark and light; the editor's own chrome reads the app's CSS variables, so a theme switch
 repaints with no re-render). Follow-up: the pre-existing "Auto layout" select

@@ -151,3 +151,60 @@ test('Dockerfile: instructions, flags, stages, variables, keys, ports, strings a
   assert.equal(of('"node"'), 'string');
   assert.equal(of('RUN'), 'keyword');
 });
+
+// Round 2.
+test('Shell: the first word of every simple command is a function, definitions are bold function definitions', async () => {
+  const { list } = await roles('deploy.sh', '#!/usr/bin/env bash\nbackup() {\n  tar -czf "out-$(date +%F).tgz" /data | tee log.txt\n  echo "done $HOME" && docker run --rm -e FOO=bar img\n}\nfunction other { ls; }\nX=1 make all\nif [ -f x ]; then cp a b; fi\ncat <<EOF2\ntar here\nEOF2\ncase $1 in\n  start) svc up ;;\nesac\n');
+  const of = (text, n = 0) => list.filter(([s]) => s === text)[n][1];
+  assert.equal(of('#!/usr/bin/env bash'), 'meta');
+  assert.equal(of('backup'), 'def-function');
+  assert.equal(of('other'), 'def-function');
+  for (const cmd of ['tar', 'tee', 'echo', 'docker', 'date', 'ls', 'make', 'cp', 'cat', 'svc']) assert.equal(of(cmd), 'function', cmd);
+  assert.equal(list.filter(([s]) => s === 'tar').length, 1, 'tar in a heredoc body is a string, not a command');
+  assert.equal(of('-czf'), 'attr');
+  assert.equal(of('--rm'), 'attr');
+  assert.equal(of('FOO'), 'def-var');
+  assert.equal(of('$HOME'), 'def-var');
+  assert.equal(of('if'), 'control');
+  assert.equal(of('then'), 'control');
+  assert.equal(of('esac'), 'control');
+  assert.ok(!list.some(([s]) => s === 'start'), 'a case pattern is plain');
+  assert.ok(!list.some(([s]) => s === 'run' || s === 'img' || s === 'all'), 'arguments are plain');
+});
+
+test('Dockerfile: bare ARG names, CMD after HEALTHCHECK and short flags', async () => {
+  const { list } = await roles('Dockerfile', 'FROM node:22 AS build\nARG VERSION=dev\nARG BARE\nENV NODE_ENV=production\nRUN wget -qO- http://x | tar -xz\nHEALTHCHECK --interval=30s CMD wget -f http://localhost\nCMD ["node"]\n');
+  const of = (text, n = 0) => list.filter(([s]) => s === text)[n][1];
+  assert.equal(of('VERSION'), 'def-prop');
+  assert.equal(of('BARE'), 'def-prop');
+  assert.equal(of('NODE_ENV'), 'def-prop');
+  assert.equal(of('CMD', 0), 'keyword');
+  assert.equal(of('CMD', 1), 'keyword');
+  assert.equal(of('-qO-'), 'attr');
+  assert.equal(of('-f'), 'attr');
+  assert.equal(of('--interval'), 'attr');
+});
+
+test('SQL: window and frame words are keywords', async () => {
+  const { list } = await roles('q.sql', 'SELECT rank() OVER (PARTITION BY a ORDER BY b ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t WINDOW w AS (x);\n');
+  for (const kw of ['OVER', 'PARTITION', 'WINDOW', 'ROWS', 'BETWEEN', 'UNBOUNDED', 'PRECEDING', 'CURRENT', 'ROW']) assert.equal(list.find(([s]) => s === kw)[1], 'keyword', kw);
+  const pg = await roles('q.sql', 'select 1');
+  assert.equal(pg.list[0][1], 'keyword');
+});
+
+test('Rust: struct, enum, trait and type alias names are bold type definitions', async () => {
+  const { found } = await roles('a.rs', 'struct Limiter { n: u32 }\nenum Mode { A }\ntrait Run { fn go(&self); }\ntype Id = u8;\nimpl Limiter {}\n');
+  for (const name of ['Limiter', 'Mode', 'Run', 'Id']) assert.ok(['def-type', 'type'].includes(found[name]), name);
+  const defs = (await roles('a.rs', 'struct Limiter { n: u32 }\nenum Mode { A }\ntrait Run {}\n')).list.filter(([, c]) => c === 'def-type').map(([s]) => s);
+  assert.deepEqual(defs, ['Limiter', 'Mode', 'Run']);
+});
+
+test('CSS: custom properties are property colour, in declarations and inside var()', async () => {
+  const { list } = await roles('a.css', ':root { --accent: red; color: var(--accent); }\n');
+  assert.deepEqual(list.filter(([s]) => s === '--accent').map(([, c]) => c), ['property', 'property']);
+});
+
+test('Go: the pointer star is an operator', async () => {
+  const { list } = await roles('a.go', 'package m\nfunc (s *S) F(p *T) *U { return nil }\n');
+  assert.ok(list.filter(([s]) => s === '*').length >= 3 && list.filter(([s]) => s === '*').every(([, c]) => c === 'operator'));
+});

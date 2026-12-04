@@ -23,7 +23,7 @@ export const tokenTable = {
 
 export const dockerLanguage = StreamLanguage.define({
   name: "dockerfile",
-  startState: () => ({ instr: null, cont: false, arg: 0, afterAs: false, exec: false, flag: false }),
+  startState: () => ({ instr: null, cont: false, arg: 0, afterAs: false, exec: false, flag: false, keys: 0 }),
   copyState: (s) => ({ ...s }),
   token(stream, state) {
     if (stream.sol()) {
@@ -37,6 +37,7 @@ export const dockerLanguage = StreamLanguage.define({
       }
       if (!state.instr && stream.match(INSTRUCTIONS)) {
         state.instr = stream.current().toUpperCase();
+        state.keys = 0;
         return "instruction";
       }
     }
@@ -53,7 +54,9 @@ export const dockerLanguage = StreamLanguage.define({
     if (stream.match(/^\$(?:\{[^}\s]*\}|[A-Za-z_][A-Za-z0-9_]*)/)) return "envvar";
     if (stream.match(/^\\\s*$/)) { state.cont = true; return "punct"; }
     if (stream.match(/^[[\],]/)) { if (stream.current() === "[") state.exec = true; return "punct"; }
+    if (instr === "HEALTHCHECK" && stream.match(/^(?:CMD|NONE)\b/i)) return "instruction";   // HEALTHCHECK [options] CMD ...
     if (stream.match(/^--[A-Za-z][\w-]*/)) { state.flag = true; return "flag"; }
+    if (stream.match(/^-[A-Za-z0-9][\w-]*/)) return "flag";   // short flags in RUN lines: -f, -qO-
     if (state.flag) {   // `=value` after a flag: the value stays plain (--platform=linux/amd64, --chown=1000:1000)
       if (stream.match(/^=/)) return "operator";
       state.flag = false;
@@ -64,7 +67,7 @@ export const dockerLanguage = StreamLanguage.define({
       if (stream.match(/^as\b/i)) { state.afterAs = true; return "instruction"; }
       if (stream.match(/^[^\s$]+/)) return "image";
     }
-    if (KEYED.test(instr || "") && !state.exec && stream.match(/^[A-Za-z_][\w.-]*(?==)/)) return "key";
+    if (KEYED.test(instr || "") && !state.exec && stream.match(state.keys === 0 ? /^[A-Za-z_][\w.-]*/ : /^[A-Za-z_][\w.-]*(?==)/)) { state.keys++; return "key"; }   // ARG NAME, ENV NAME value, NAME=value
     if (instr === "COPY" && /^--from=$/.test(stream.string.slice(Math.max(0, stream.pos - 7), stream.pos)) && stream.match(/^[\w.-]+/)) return "stage";
     if (stream.match(/^=/)) return "operator";
     if (stream.match(/^\d+(?:-\d+)?(?:\/(?:tcp|udp))?(?![\w.-])/)) return "numeric";
