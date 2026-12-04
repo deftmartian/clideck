@@ -11,6 +11,8 @@ import { store } from "./store.js";
 import { openWorkspaceTab } from "./ui/content-dock.js";
 import { registerRestorer } from "./fork-groups.js";
 import { registerAction, setActionFilter } from "./ui/action-registry.js";
+import { registerCoreViewer, viewerFor } from "./ui/viewer-registry.js";
+import { renderDiff } from "./ui/content-renderers.js";
 import { t, parsePatch, buildPatchBody, paintPatchTokens, fileCard, noteCard, counts, bytesLabel } from "./fork-diff-ui.js";
 
 const POLL_MS = 3000;
@@ -527,11 +529,43 @@ const open = (sessionId, options = {}) => {
   return openWorkspaceTab("$core", { id: "changes", title: "Changes", build: () => buildChanges(session) }, { sessionId, ...options });
 };
 
+// ── `clideck show --kind diff`: the same file sections over a pasted patch ────────────────────────────────────
+function buildDiffKind(item, report) {
+  const host = t("div", "cd-render chg-diffkind"); host.append(t("div", "cd-loading", "Loading…"));
+  fetch(item.url).then((r) => { if (r.ok === false) throw new Error("HTTP " + r.status); return r.text(); }).then((text) => {
+    const files = parsePatch(text);
+    if (!files.length) { host.replaceChildren(renderDiff(text)); return; }
+    const additions = files.reduce((n, f) => n + f.additions, 0), deletions = files.reduce((n, f) => n + f.deletions, 0);
+    const summary = t("div", "chg-totals chg-diff-summary");
+    summary.append(t("b", "", String(files.length)), document.createTextNode(files.length === 1 ? " file " : " files "), counts(additions, deletions));
+    const wrap = t("div", "chg-sections");
+    for (const file of files) {
+      const meta = { path: file.name || "(patch)", oldPath: file.status === "R" || file.status === "C" ? file.oldPath : "", status: file.status, additions: file.additions, deletions: file.deletions,
+        mode: file.oldMode && file.newMode && file.oldMode !== file.newMode ? [file.oldMode, file.newMode] : undefined };
+      const card = fileCard(meta, { open: true });
+      if (file.binary) card.body.append(noteCard("Binary file", ["No text diff is shown for binary files."]));
+      else if (!file.hunks.length) card.body.append(noteCard(file.status === "R" ? "Renamed" + (file.similarity ? " (" + file.similarity + "% similar)" : "") : file.status === "D" ? "Deleted" : file.status === "A" ? "Added (empty)" : "No content change", file.oldMode && file.newMode ? ["Mode " + file.oldMode + " → " + file.newMode] : []));
+      else card.body.append(buildPatchBody(file));
+      wrap.append(card.el);
+      if (file.hunks.length) file.paint = true;
+    }
+    host.replaceChildren(summary, wrap);
+    // Colours where the language is known; the plain rows stay if the bundle is unavailable.
+    loadBundle().then((b) => Promise.all(files.filter((f) => f.paint && b.highlightSnippets).map((f) => paintPatchTokens(f, b.highlightSnippets)))).catch(() => {});
+  }).catch((error) => {
+    const box = t("div", "cd-error"); box.setAttribute("role", "alert"); box.textContent = "Couldn’t load this content" + (error && error.message ? " — " + error.message : ".");
+    host.replaceChildren(box); report("Couldn’t load this diff preview" + (error && error.message ? ": " + error.message : "."));
+  });
+  return host;
+}
+
 export function initChangesView() {
   // The plugin's terminal-header button gives way to this view (the plugin itself stays installed as a fallback).
   setActionFilter((action, placement) => !(placement === "terminal.header" && action.pluginId === "git-diff" && action.id === "open"));
   registerAction("fork-changes", { id: "open", label: "Git changes", icon: "⑂", description: "See what has changed in this session’s folder.", placements: ["terminal.header"] },
     async (kind, id, context) => { if (kind === "run-action") open(context && context.session && context.session.id); });
   registerRestorer("workspace:$core/changes", (sessionId) => { open(sessionId, { background: true }); });
+  const original = viewerFor("diff");
+  if (original && typeof original.build === "function") registerCoreViewer({ kind: "diff", icon: original.icon, build: (item, report) => buildDiffKind(item, report) });
 }
-export { buildChanges };
+export { buildChanges, buildDiffKind };

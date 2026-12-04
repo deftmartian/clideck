@@ -174,9 +174,16 @@ root._dispose();
   __clearActionsForTest();
   registerAction("git-diff", { id: "open", label: "Git changes", placements: ["terminal.header"] }, async () => {});
   registerAction("telegram", { id: "pair", label: "Pair", placements: ["terminal.header"] }, async () => {});
+  const { registerCoreViewer } = await import("../public/js/ui/viewer-registry.js");
+  registerCoreViewer({ kind: "diff", icon: "", build: () => document.createElement("div") });
   view.initChangesView();
   const header = resolveImmediateActions("terminal.header", {}).map((a) => a.pluginId + "/" + a.id).sort();
   ok("the plugin's header button is hidden, the new one shown, others untouched", header.join() === "fork-changes/open,telegram/pair");
+  const { viewerFor } = await import("../public/js/ui/viewer-registry.js");
+  globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => ["diff --git a/q.sql b/q.sql", "--- a/q.sql", "+++ b/q.sql", "@@ -1,2 +1,2 @@", "--- gone", "+-- new", " tail", "diff --git a/p.bin b/p.bin", "Binary files a/p.bin and b/p.bin differ"].join("\n") });
+  const node = viewerFor("diff").build({ url: "/c/1", name: "x.diff" }, () => {}); document.body.appendChild(node); await tick(12);
+  ok("a diff shown by an agent gets per-file sections with counts", node.querySelectorAll(".chg-file").length === 2 && /2 files/.test(node.querySelector(".chg-diff-summary").textContent));
+  ok("its removed `-- gone` line is kept and its binary file is a card", node.querySelectorAll(".chg-p-del").length === 1 && /Binary file/.test(node.textContent));
 }
 // Untrusted names are text, never markup
 {
