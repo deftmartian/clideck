@@ -84,7 +84,7 @@ export function initMobile() {
   editor.addEventListener('input',()=>{if(store.activeId)setDraft(store.activeId,editor.value);resizeEditor();});
   editor.addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing&&event.keyCode!==229){event.preventDefault();commit();}});
   panel.addEventListener('touchmove',()=>{if(enabled&&document.activeElement===editor)editor.blur();},{passive:true});
-  function gitAction(){return resolveImmediateActions('terminal.header',pluginActionContext('terminal','')).find(a=>a.pluginId==='git-diff'&&a.id==='open');}
+  function gitAction(){return resolveImmediateActions('terminal.header',pluginActionContext('terminal','')).find(a=>(a.pluginId==='fork-changes'||a.pluginId==='git-diff')&&a.id==='open');}
   git.onclick=async()=>{editor.blur();closeMenu();setTools(false);await runAction(gitAction());};
   function refresh(){
     const s=store.active(),live=!!s&&s.live!==false,composition=pluginCompositionState(),voice=!!composition&&composition.pluginId!=='$terminal-draft';

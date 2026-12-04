@@ -22,9 +22,11 @@ async function buildClient(output = resolve(__dirname, '../dist/public')) {
   // Fork: the code view (CodeMirror) is a separate, lazily imported, code-split bundle: core.js plus one chunk per
   // language pack. Nothing in the main bundle references it by specifier (public/js/fork-code-view.js imports its URL).
   await build({
-    entryPoints:[resolve(__dirname,'code-editor-entry.js')],
+    // Fork: the Changes view's @codemirror/merge entry is a second entry of the same code-split build (merge.js), so the
+    // language chunks, highlight style and theme are shared with core.js rather than duplicated.
+    entryPoints:{core:resolve(__dirname,'code-editor-entry.js'),merge:resolve(__dirname,'code-merge-entry.js')},
     bundle:true, format:'esm', splitting:true, target:'es2020', minify:true,
-    outdir:join(output,'vendor','code'), entryNames:'core', chunkNames:'chunk-[hash]', write:true,
+    outdir:join(output,'vendor','code'), entryNames:'[name]', chunkNames:'chunk-[hash]', write:true,
   });
   const script = Object.keys(result.metafile.outputs).find(path=>path.endsWith('.js'));
   let html=readFileSync(join(output,'index.html'),'utf8');

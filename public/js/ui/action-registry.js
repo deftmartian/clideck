@@ -7,6 +7,7 @@ const PLACEMENTS = new Set([
   "plugin.settings",                 // buttons on the plugin's own card in Settings → Plugins (e.g. Configure)
   "terminal.primary",                // visible, labelled actions beside the terminal's voice controls
 ]);
+let visibleFilter = null;                   // fork: hides an action (the Changes view replaces the Git Changes plugin's header button)
 const actions = new Map();                 // pluginId/actionId -> normalized action
 const listeners = new Set();
 let onError = () => {};
@@ -55,7 +56,7 @@ export function hasActions(placement) {
 
 export async function resolveActions(placement, context) {
   const snapshot = contextSnapshot(context);
-  const candidates = [...actions.values()].filter((action) => action.placements.includes(placement));
+  const candidates = [...actions.values()].filter((action) => shown(action, placement));
   const visible = await Promise.all(candidates.map(async (action) => {
     if (!action.hasWhen) return action;
     try { return (await action.invoke("match-action", action.id, snapshot)) ? action : null; }
@@ -69,7 +70,7 @@ export async function resolveActions(placement, context) {
 export function resolveImmediateActions(placement, context) {
   const snapshot = contextSnapshot(context);
   return [...actions.values()]
-    .filter((action) => action.placements.includes(placement) && !action.hasWhen)
+    .filter((action) => shown(action, placement) && !action.hasWhen)
     .map((action) => ({ ...action, context: snapshot }));
 }
 
@@ -78,6 +79,9 @@ export async function runAction(action, context) {
   try { await action.invoke("run-action", action.id, contextSnapshot(context || action.context)); return true; }
   catch (error) { onError(action.pluginId, error); return false; }
 }
+
+export function setActionFilter(fn) { visibleFilter = typeof fn === "function" ? fn : null; changed(); }
+const shown = (action, placement) => action.placements.includes(placement) && (!visibleFilter || visibleFilter(action, placement));
 
 export function onActionsChange(fn) { listeners.add(fn); return () => listeners.delete(fn); }
 export function setActionErrorHandler(fn) { onError = typeof fn === "function" ? fn : () => {}; }

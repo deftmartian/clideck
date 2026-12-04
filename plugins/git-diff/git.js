@@ -211,6 +211,12 @@ function makeGit(drivers = []) {
   return (args, cwd) => runGit([...prefix, ...args], cwd);
 }
 
+// The same prefix and environment makeGit uses, for the one caller that needs a child process with
+// stdin (src/fork/changes.js, `git cat-file --batch`). It adds no git call of its own.
+function gitPrefix(drivers = []) {
+  return [...BASE_ARGS, ...filterOverrideArgs(drivers)];
+}
+
 // What a `git config --list --includes -z` result means, kept apart from the call so the rule can be
 // tested without a config file that makes git fail.
 //
@@ -408,6 +414,9 @@ module.exports = {
   filterOverrideArgs,
   isValidRefName,
   makeGit,
+  gitPrefix,
+  GIT_ENV,
+  GIT_TIMEOUT,
   probeFilterDrivers,
   resolveRepo,
   resolveBase,

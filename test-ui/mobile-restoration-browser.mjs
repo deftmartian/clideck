@@ -56,25 +56,17 @@ try {
  await check('image picker uses session draft',async()=>{const response=page.waitForResponse(r=>r.url().includes('/clipboard-image'));await page.locator('#mobile-composer-file').setInputFiles({name:'image.png',mimeType:'image/png',buffer:Buffer.from([137,80,78,71,13,10,26,10])});const uploaded=await (await response).json();await page.waitForFunction(path=>[...document.querySelectorAll('#mobile-composer .attachment-item[data-state="ready"]')].some(el=>el.title===path),uploaded.path);assert.equal(input.get(a.id).some(x=>x.includes('.png')),false);});
  await check('offline send keeps text',async()=>{const text=await draft().inputValue();await context.setOffline(true);for(const socket of server.clients)socket.close();await disconnected();await page.getByRole('button',{name:'Send',exact:true}).tap();assert.equal(await draft().inputValue(),text);await context.setOffline(false);await connected(15000);});
  await check('Git phone workspace and read-only state',async()=>{
+  const beforeIndex=git('diff','--cached').toString(),beforeWork=git('diff').toString();
   await page.getByRole('button',{name:'Git changes',exact:true}).waitFor();await page.waitForFunction(()=>!document.querySelector('.mobile-git').disabled,{},{timeout:5000});await page.getByRole('button',{name:'Git changes',exact:true}).tap();
-  const frame=page.frameLocator('iframe.plugin-workspace');await frame.locator('summary').filter({hasText:'sample.txt'}).first().waitFor();assert.equal(await draft().isVisible(),false);
-  for(const theme of ['dark','light']){
-   await page.locator('iframe.plugin-workspace').evaluate((el,theme)=>el.contentWindow.postMessage({type:'clideck.theme',data:{theme}},'*'),theme);
-   await frame.locator(`html[data-theme="${theme}"]`).waitFor();
-   // Wait for the iframe's paint after the cross-frame theme message.
-   await frame.locator('body').evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-   const style=await frame.locator('body').evaluate(el=>{const css=getComputedStyle(el),grid=getComputedStyle(document.querySelector('.diff-row')),code=getComputedStyle(document.querySelector('.diff'));
-    const luminance=value=>{const rgb=value.match(/[\d.]+/g).slice(0,3).map(Number).map(n=>{const v=n/255;return v<=.04045?v/12.92:((v+.055)/1.055)**2.4;});return rgb[0]*.2126+rgb[1]*.7152+rgb[2]*.0722;};
-    const a=luminance(css.color),b=luminance(css.backgroundColor);return {background:css.backgroundColor,contrast:(Math.max(a,b)+.05)/(Math.min(a,b)+.05),grid:grid.display,font:code.fontFamily};
-   });assert.notEqual(style.background,'rgba(0, 0, 0, 0)','Git has an opaque theme even when the gateway denies external CSS');assert.ok(style.contrast>=4.5,`${theme} Git text contrast ${style.contrast}`);assert.equal(style.grid,'grid');assert.ok(style.font.includes('monospace'));
-   if(evidence)await page.screenshot({path:join(evidence,`${name}-git-${theme}-no-external-css.png`)});
-  }
-  await page.locator('iframe.plugin-workspace').evaluate(el=>el.contentWindow.postMessage({type:'clideck.theme',data:{theme:'dark'}},'*'));
-  await frame.getByRole('combobox',{name:'Changed files'}).selectOption({label:'long-name-for-phone-review.txt'});await frame.locator('summary').filter({hasText:'long-name-for-phone-review.txt'}).tap();
-  const initial=await frame.locator('#scroll').evaluate(el=>el.scrollTop);await page.waitForTimeout(3200);assert.equal(await frame.locator('#scroll').evaluate(el=>el.scrollTop),initial);
-  await frame.getByRole('button',{name:'Since base',exact:true}).tap();await frame.getByRole('button',{name:'Uncommitted',exact:true}).tap();await frame.getByRole('button',{name:'Wrap lines'}).tap();await frame.getByRole('button',{name:'Wrap lines'}).tap();
-  assert.equal(await frame.locator('#folder option').count(),2);assert.equal(git('diff','--cached').toString(),beforeIndex);assert.equal(git('diff').toString(),beforeWork);
-  if(evidence)await page.screenshot({path:join(evidence,`${name}-git-phone.png`)});await page.getByRole('tab',{name:'Terminal',exact:true}).tap();await draft().waitFor();assert.equal(await draft().evaluate(el=>document.activeElement===el),false);
+  // The Changes view (fork) replaces the plugin's workspace: unified only, the file list is a drawer.
+  await page.locator('.chg-root .chg-file').first().waitFor({timeout:15000});assert.equal(await draft().isVisible(),false);
+  await page.locator('.chg-files-btn').tap();await page.locator('.chg-row').filter({hasText:'sample.txt'}).first().waitFor();
+  await page.locator('.chg-row').filter({hasText:'sample.txt'}).first().tap();
+  assert.equal(await page.locator('.chg-mode-seg').isVisible(),false);
+  assert.ok(await page.locator('.chg-root').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'no horizontal overflow in the view');
+  if(evidence)await page.screenshot({path:join(evidence,`${name}-git-phone.png`)});
+  assert.equal(git('diff','--cached').toString(),beforeIndex);assert.equal(git('diff').toString(),beforeWork);
+  await page.getByRole('tab',{name:'Terminal',exact:true}).tap();await draft().waitFor();assert.equal(await draft().evaluate(el=>document.activeElement===el),false);
  });
  await check('drawer dismissal',async()=>{await page.getByRole('button',{name:'Sessions',exact:true}).tap();await page.getByRole('button',{name:'Close sessions',exact:true}).tap({position:{x:385,y:300}});assert.equal(await page.locator('body').evaluate(el=>el.classList.contains('fork-sidebar-open')),false);});
  for(const [label,width,height] of [['small',320,568],['android',360,740],['phone',390,844],['large',430,932],['tablet',768,1024],['landscape',844,390],['keyboard',390,330],['small-keyboard',320,270],['landscape-keyboard',844,240],['tiny-keyboard',320,210]])await check('layout-'+label,async()=>{
