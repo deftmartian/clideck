@@ -37,6 +37,7 @@ const MAX_FILES = 3000;
 const MAX_BASES = 200;
 const MAX_COUNT_BYTES = 512 * 1024;              // untracked files larger than this are listed without a line count
 const SNIFF = 8000;
+const MAX_UNTRACKED = 2000;                      // untracked files listed (the plugin's cap): a repository with an un-ignored node_modules must still open
 const MAX_RUNNING = 6;
 const CONTEXT_TTL_MS = 5000;
 
@@ -57,17 +58,21 @@ function allowed(server, req) {
 
 // ── parsers (pure; exported for the tests) ─────────────────────────────────────────────────────────────
 // `git status --porcelain=v2 -z`: "1 XY sub mH mI mW hH hI path", "2 XY sub mH mI mW hH hI Xscore path" + NUL +
-// "origPath", "u XY sub m1 m2 m3 mW h1 h2 h3 path", "? path". Returns Map(path -> { x, y, untracked, conflict }).
+// "origPath", "u XY sub m1 m2 m3 mW h1 h2 h3 path", "? path". Returns Map(path -> { x, y, untracked, conflict, ours? }); a
+// conflicted entry carries stage 2 (our side: HEAD) as ours = { mode, oid }. `map.dirs` lists untracked directories
+// (reported by --untracked-files=normal as "dir/"), which are not files and are not in the map.
 function parseStatus(out) {
   const fields = String(out || '').split('\0');
   const map = new Map();
+  map.dirs = [];
   for (let i = 0; i < fields.length; i++) {
     const record = fields[i];
     if (!record) continue;
     const kind = record[0];
     if (kind === '?') {
       const path = record.slice(2);
-      if (path && !path.endsWith('/')) map.set(path, { x: '.', y: '.', untracked: true, conflict: false });
+      if (path && path.endsWith('/')) map.dirs.push(path);
+      else if (path) map.set(path, { x: '.', y: '.', untracked: true, conflict: false });
     } else if (kind === '1' || kind === '2' || kind === 'u') {
       const count = kind === '1' ? 8 : kind === '2' ? 9 : 10;
       const parts = record.split(' ');
@@ -75,7 +80,9 @@ function parseStatus(out) {
       if (kind === '2') i++;                       // the original path follows as its own record
       if (!path) continue;
       const xy = parts[1] || '..';
-      map.set(path, { x: xy[0], y: xy[1], untracked: false, conflict: kind === 'u' });
+      const entry = { x: xy[0], y: xy[1], untracked: false, conflict: kind === 'u' };
+      if (kind === 'u') entry.ours = { mode: parts[4], oid: parts[8] };
+      map.set(path, entry);
     }
   }
   return map;
@@ -101,7 +108,8 @@ function parseRaw(out) {
   return records;
 }
 
-const BADGE = { M: 'M', A: 'A', D: 'D', R: 'R', C: 'C', T: 'T', U: 'C' };
+// U is git's own letter for an unmerged (conflicted) path; an untracked file is '?'.
+const BADGE = { M: 'M', A: 'A', D: 'D', R: 'R', C: 'C', T: 'T', U: 'U' };
 
 // ── git plumbing ───────────────────────────────────────────────────────────────────────────────────────
 function diffSpec(scope, baseSha, committed) {
@@ -115,7 +123,7 @@ const DIFF_FLAGS = ['--no-color', '--no-ext-diff', '--no-textconv', git.SUBMODUL
 
 // `cat-file --batch[-check]` with object ids on stdin. Specs are validated object ids, so nothing a path or
 // a ref name says reaches stdin. Returns Map(oid -> { missing } | { size } | { size, data }).
-function catFile(prefix, cwd, mode, oids, { maxBytes = MAX_TEXT_BYTES + 1024 * 1024 } = {}) {
+function catFile(prefix, cwd, mode, oids, { maxBytes = 2 * MAX_TEXT_BYTES + 1024 * 1024 } = {}) {
   const wanted = [...new Set(oids)].filter((oid) => OID.test(oid));
   if (!wanted.length) return Promise.resolve(new Map());
   return new Promise((resolve, reject) => {
@@ -228,6 +236,7 @@ class Changes {
     this.server = server;
     this.contexts = new Map();   // cwd -> { at, value }: the worktree list and filter drivers change rarely
     this.inflight = new Map();
+    this.listings = new Map();
     this.running = 0;
     this.counts = new Map();     // untracked file signature -> line count (survives between polls)
   }
@@ -259,9 +268,18 @@ class Changes {
       const listed = (await git.listWorktrees(plain, home.repoRoot).catch(() => [{ path: home.repoRoot, branch: '', detached: false }])).slice(0, 100);
       const trees = [];
       const homeReal = await fsp.realpath(home.repoRoot);
+      const commonOf = async (dir) => {
+        const out = await plain(['rev-parse', '--path-format=absolute', '--git-common-dir'], dir);
+        if (!out.ok || !out.stdout.trim()) return '';
+        try { return await fsp.realpath(out.stdout.trim()); } catch { return ''; }
+      };
+      const homeCommon = await commonOf(home.repoRoot);
       for (const tree of listed) {
         let real;
         try { real = await fsp.realpath(tree.path); } catch { continue; }
+        // `.git/worktrees/<x>/gitdir` is a plain file anyone can edit: keep a listed worktree only if it really
+        // belongs to this repository (its common git dir is ours).
+        if (real !== homeReal && (!homeCommon || await commonOf(real) !== homeCommon)) continue;
         trees.push({ ...tree, real, id: hash(real) });
       }
       if (!trees.some((tree) => tree.real === homeReal)) trees.unshift({ path: home.repoRoot, branch: home.branch, detached: false, real: homeReal, id: hash(homeReal) });
@@ -302,27 +320,54 @@ class Changes {
 
   // The complete file list for a scope: raw (what changed and how), numstat (how much), status (staged /
   // unstaged / untracked), plus one lstat per worktree-side file for a content signature.
-  async list(ctx, scope, baseName) {
+  // Twelve sections asking for their file at once share one listing instead of each running three git commands.
+  list(ctx, scope, baseName) {
+    const key = [ctx.root, scope, baseName || ''].join('\0');
+    let pending = this.listings.get(key);
+    if (!pending) {
+      pending = this.listNow(ctx, scope, baseName).finally(() => this.listings.delete(key));
+      this.listings.set(key, pending);
+    }
+    return pending;
+  }
+
+  async listNow(ctx, scope, baseName) {
     const info = await this.scopeInfo(ctx, scope, baseName);
     const spec = diffSpec(scope, info.baseSha, info.committed);
-    const [raw, numstat, status] = await Promise.all([
+    const statusWith = (mode) => ctx.run(['status', '--porcelain=v2', '-z', `--untracked-files=${mode}`, git.SUBMODULE_ARG], ctx.root);
+    let [raw, numstat, status] = await Promise.all([
       ctx.run(['diff', ...DIFF_FLAGS, '-z', '--raw', '--no-abbrev', ...spec], ctx.root),
       ctx.run(['diff', ...DIFF_FLAGS, '-z', '--numstat', ...spec], ctx.root),
-      ctx.run(['status', '--porcelain=v2', '-z', '--untracked-files=all', git.SUBMODULE_ARG], ctx.root),
+      statusWith('all'),
     ]);
+    // Tens of thousands of untracked files (an un-ignored node_modules) overflow git's output buffer. Fall back to
+    // one row per untracked directory, then to none, so the tracked changes still open.
+    let untrackedMode = 'all';
+    if (!status.ok && !status.timedOut) { untrackedMode = 'normal'; status = await statusWith('normal'); }
+    if (!status.ok && !status.timedOut) { untrackedMode = 'none'; status = await statusWith('no'); }
     if (!raw.ok) throw new ChangesError(raw.timedOut ? 'timeout' : 'git_failed', raw.timedOut ? 'Git took too long. Try refreshing.' : 'The changes could not be read.', raw.timedOut ? 504 : 500);
     if (!numstat.ok || !status.ok) throw new ChangesError('git_failed', 'The changes could not be read.', 500);
     const counts = new Map(git.parseNumstat(numstat.stdout).map((entry) => [entry.path, entry]));
     const marks = parseStatus(status.stdout);
     const files = [];
-    for (const record of parseRaw(raw.stdout)) {
+    // A conflicted path appears in raw output twice (as U and as M) or as an unmerged record; show it once, with our
+    // side (stage 2, which is HEAD's) as the old side and the worktree, conflict markers included, as the new.
+    const records = [];
+    const conflicted = new Set();
+    for (const [path, mark] of marks) {
+      if (!mark.conflict) continue;
+      conflicted.add(path);
+      records.push({ letter: 'U', score: 0, oldMode: mark.ours.mode, newMode: scope === 'staged' ? '000000' : mark.ours.mode, oldOid: mark.ours.oid, newOid: '0'.repeat(40), path, oldPath: '' });
+    }
+    for (const record of parseRaw(raw.stdout)) if (!conflicted.has(record.path)) records.push(record);
+    for (const record of records) {
       const mark = marks.get(record.path);
       const count = counts.get(record.path);
       // Every scope but Staged has the worktree on its new side. (The raw record's new object id is not a reliable
       // "differs from the worktree" signal: a renamed file reports the index blob even when the worktree has moved on.)
       const worktreeSide = scope !== 'staged' && record.letter !== 'D';
       files.push({
-        path: record.path, oldPath: record.oldPath, status: record.letter === 'U' ? 'C' : (BADGE[record.letter] || 'M'),
+        path: record.path, oldPath: record.oldPath, status: BADGE[record.letter] || 'M',
         additions: count ? count.additions : 0, deletions: count ? count.deletions : 0, binary: !!(count && count.isBinary),
         oldMode: record.oldMode, newMode: record.newMode, oldOid: record.oldOid, newOid: record.newOid, score: record.score,
         flags: {
@@ -334,12 +379,16 @@ class Changes {
         worktreeSide,
       });
     }
+    let untrackedMore = 0;
     if (scope !== 'staged') {
       const known = new Set(files.map((file) => file.path));
+      let shown = 0;
       for (const [path, mark] of marks) {
         if (!mark.untracked || known.has(path)) continue;
+        if (shown >= MAX_UNTRACKED) { untrackedMore++; continue; }
+        shown++;
         files.push({
-          path, oldPath: '', status: 'U', additions: 0, deletions: 0, binary: false, oldMode: '000000', newMode: '100644',
+          path, oldPath: '', status: '?', additions: 0, deletions: 0, binary: false, oldMode: '000000', newMode: '100644',
           oldOid: '0'.repeat(40), newOid: '0'.repeat(40), score: 0,
           flags: { staged: false, unstaged: false, untracked: true, conflict: false, committed: false }, worktreeSide: true,
         });
@@ -349,7 +398,8 @@ class Changes {
     const truncated = Math.max(0, files.length - MAX_FILES);
     if (truncated) files.length = MAX_FILES;
     await this.signatures(ctx, files);
-    return { ...info, scope, files, truncated };
+    const untrackedDirs = scope !== 'staged' ? marks.dirs.length : 0;
+    return { ...info, scope, files, truncated, untracked: { more: untrackedMore, directories: untrackedDirs, unknown: untrackedMode === 'none' && scope !== 'staged' } };
   }
 
   async signatures(ctx, files) {
@@ -361,7 +411,7 @@ class Changes {
         if (file.worktreeSide) {
           const st = await statWorktree(ctx.root, file.path);
           sig += st ? ':' + statSig(st) : ':gone';
-          if (st && file.status === 'U') await this.countUntracked(ctx.root, file, st, sig);
+          if (st && file.status === '?') await this.countUntracked(ctx.root, file, st, sig);
         }
         file.sig = hash(sig);
       }
@@ -428,8 +478,9 @@ class Changes {
       const additions = files.reduce((sum, file) => sum + file.additions, 0), deletions = files.reduce((sum, file) => sum + file.deletions, 0);
       return {
         ok: true, scope, branch: ctx.branch, head: listing.head, base: listing.base, files, truncated: listing.truncated,
+        untracked: listing.untracked,
         totals: { files: files.length, additions, deletions },
-        revision: hash(scope, listing.base.sha, JSON.stringify(files)),
+        revision: hash(scope, listing.base.sha, JSON.stringify(files), JSON.stringify(listing.untracked)),
       };
     });
   }
@@ -451,7 +502,7 @@ class Changes {
   async content(ctx, listing, file, forcePatch = false) {
     const result = { ...this.publicFile(file), scope: listing.scope };
     if (file.newMode === '160000' || file.oldMode === '160000') return { ...result, kind: 'submodule', oldOid: ZERO_OID.test(file.oldOid) ? '' : file.oldOid, newOid: ZERO_OID.test(file.newOid) ? '' : file.newOid };
-    const oldExists = !ZERO_OID.test(file.oldOid) && file.status !== 'A' && file.status !== 'U';
+    const oldExists = !ZERO_OID.test(file.oldOid) && file.status !== 'A' && file.status !== '?';
     const newExists = file.status !== 'D';
     const sizes = { old: null, new: null };
     // Sizes first (cheap): a side over the cap is never read.
@@ -464,10 +515,13 @@ class Changes {
       sizes.new = worktree.missing ? null : worktree.size;
     } else if (newExists) { const c = checks.get(file.newOid); sizes.new = c && c.size != null ? c.size : null; }
     result.sizes = sizes;
+    if (file.status === 'U' && listing.scope === 'staged') return { ...result, kind: 'card', reason: 'conflict', note: 'This file has an unresolved merge conflict, so it has no staged version yet.' };
     if (file.binary) return { ...result, kind: 'binary' };
     if ((sizes.old || 0) > MAX_TEXT_BYTES || (sizes.new || 0) > MAX_TEXT_BYTES || (worktree && worktree.oversized)) return { ...result, kind: 'card', reason: 'large' };
 
-    const blobs = await catFile(ctx.prefix, ctx.root, '--batch', [oldExists ? file.oldOid : '', !file.worktreeSide && newExists ? file.newOid : '']);
+    let blobs;
+    try { blobs = await catFile(ctx.prefix, ctx.root, '--batch', [oldExists ? file.oldOid : '', !file.worktreeSide && newExists ? file.newOid : '']); }
+    catch (error) { if (error && error.code === 'too_large') return { ...result, kind: 'card', reason: 'large' }; throw error; }
     const oldData = oldExists ? (blobs.get(file.oldOid) || {}).data || null : null;
     let newData = null;
     if (newExists) newData = file.worktreeSide ? (worktree && worktree.data) || null : (blobs.get(file.newOid) || {}).data || null;
@@ -489,7 +543,7 @@ class Changes {
 
   // The fallback body for a file the editor should not diff: git's own patch (or one made up for an untracked file).
   async patch(ctx, listing, file, newText) {
-    if (file.status === 'U') {
+    if (file.status === '?') {
       const lines = newText.split('\n'); if (lines.at(-1) === '') lines.pop();
       const text = `diff --git a/${file.path} b/${file.path}\nnew file mode 100644\n--- /dev/null\n+++ b/${file.path}\n@@ -0,0 +1,${lines.length} @@\n` + lines.map((line) => '+' + line).join('\n') + '\n';
       return Buffer.byteLength(text) > MAX_PATCH_BYTES ? { kind: 'card', reason: 'large' } : { kind: 'patch', patch: text };
@@ -517,7 +571,7 @@ async function handle(server, req, res, pathname, { sendJson }) {
     sendJson(res, 200, await serviceFor(server)[match[1]](query));
   } catch (error) {
     if (!(error instanceof ChangesError)) console.error('[changes]', error && error.message);
-    sendJson(res, error.status || 500, { ok: false, error: error.code || 'changes_failed', message: error instanceof ChangesError ? error.message : 'The changes could not be read.' });
+    sendJson(res, error.status || 500, { ok: false, error: error.code || 'changes_failed', message: error instanceof ChangesError ? error.message : 'The changes could not be read.', ...(error.code === 'busy' ? { retry: true } : {}) });
   }
   return true;
 }

@@ -74,8 +74,8 @@ test('summary: every scope, with statuses, counts and staged / unstaged / untrac
   assert.equal(files['gone.txt'].status, 'D');
   assert.deepEqual(files['run.sh'].mode, ['100644', '100755']);
   assert.equal(files['img.bin'].binary, true);
-  assert.equal(files['dir/u.txt'].status, 'U'); assert.equal(files['dir/u.txt'].additions, 2); assert.equal(files['dir/u.txt'].flags.untracked, true);
-  assert.equal(files.link.symlink, undefined); assert.equal(files.link.status, 'U');
+  assert.equal(files['dir/u.txt'].status, '?'); assert.equal(files['dir/u.txt'].additions, 2); assert.equal(files['dir/u.txt'].flags.untracked, true);
+  assert.equal(files.link.symlink, undefined); assert.equal(files.link.status, '?');
   assert.equal(all.totals.files, 8); assert.ok(all.revision);
 
   const staged = byPath(await svc.summary(q({ scope: 'staged' })));
@@ -121,7 +121,7 @@ test('file: two sides for text, renames, deletions, mode and line-ending changes
   const link = await file('ln');
   assert.equal(link.symlink, true); assert.equal(link.old, 'a.txt'); assert.equal(link.new, 'crlf.txt');
   const fresh = await file('fresh.txt');
-  assert.equal(fresh.status, 'U'); assert.equal(fresh.old, null); assert.equal(fresh.new, 'new\n');
+  assert.equal(fresh.status, '?'); assert.equal(fresh.old, null); assert.equal(fresh.new, 'new\n');
   const stagedOnly = await file('a.txt', 'staged').catch((error) => error);
   assert.ok(stagedOnly instanceof ChangesError && stagedOnly.code === 'not_changed');
 });
@@ -298,4 +298,107 @@ test('requests: loopback checks apply and errors carry a code', async () => {
   assert.deepEqual(sent.pop(), [404, { ok: false, error: 'unknown_session', message: 'Unknown session.' }]);
   assert.equal(await changes.handle(crossSite, { method: 'POST', url: '/api/changes/info', headers: {} }, res, '/api/changes/info', { sendJson }), false);
   assert.equal(await changes.handle(crossSite, { method: 'GET', url: '/api/changes/other', headers: {} }, res, '/api/changes/other', { sendJson }), false);
+});
+
+// ── round 2 ────────────────────────────────────────────────────────────────────────────────────────────
+function conflicted(t) {
+  const root = repo(t);
+  writeFileSync(join(root, 'c.txt'), 'a\nb\nc\n'); sh(root, 'add', '.'); sh(root, 'commit', '-qm', 'c');
+  sh(root, 'checkout', '-q', '-b', 'theirs'); writeFileSync(join(root, 'c.txt'), 'a\nX\nc\n'); sh(root, 'commit', '-qam', 'theirs');
+  sh(root, 'checkout', '-q', 'main'); writeFileSync(join(root, 'c.txt'), 'a\nY\nc\n'); sh(root, 'commit', '-qam', 'ours');
+  try { sh(root, 'merge', 'theirs'); } catch { /* the conflict is the point */ }
+  return root;
+}
+
+test('a merge conflict lists the file once, as U, with our side old and the markers new; Staged says it is unmerged', async (t) => {
+  const root = conflicted(t);
+  const svc = service(root);
+  for (const scope of ['uncommitted', 'unstaged', 'branch']) {
+    const summary = await svc.summary(q({ scope, base: scope === 'branch' ? 'theirs' : '' }));
+    const rows = summary.files.filter((file) => file.path === 'c.txt');
+    assert.equal(rows.length, 1, scope + ': one row'); assert.equal(rows[0].status, 'U', scope); assert.equal(rows[0].flags.conflict, true, scope);
+    const file = await svc.file(q({ scope, base: scope === 'branch' ? 'theirs' : '', path: 'c.txt' }));
+    assert.equal(file.kind, 'text', scope); assert.equal(file.old, 'a\nY\nc\n', scope);
+    assert.match(file.new, /<<<<<<< /, scope); assert.match(file.new, />>>>>>> theirs/, scope);
+  }
+  const staged = await svc.summary(q({ scope: 'staged' }));
+  assert.deepEqual(staged.files.filter((file) => file.path === 'c.txt').map((file) => file.status), ['U']);
+  const card = await svc.file(q({ scope: 'staged', path: 'c.txt' }));
+  assert.equal(card.kind, 'card'); assert.equal(card.reason, 'conflict'); assert.match(card.note, /unresolved merge conflict/);
+  // resolved: the file is an ordinary change again
+  writeFileSync(join(root, 'c.txt'), 'a\nZ\nc\n'); sh(root, 'add', 'c.txt');
+  const after = await service(root).summary(q({}));
+  assert.deepEqual(after.files.filter((file) => file.path === 'c.txt').map((file) => [file.status, file.flags.conflict]), [['M', false]]);
+});
+
+test('untracked files are capped at 2000 with a count of the rest, and a flood of them still opens the repository', async (t) => {
+  const root = repo(t);
+  mkdirSync(join(root, 'many'));
+  for (let i = 0; i < 2300; i++) writeFileSync(join(root, 'many', `f${String(i).padStart(4, '0')}.txt`), 'x\n');
+  writeFileSync(join(root, 'a.txt'), 'changed\n');
+  const summary = await service(root).summary(q({}));
+  assert.equal(summary.files.filter((file) => file.status === '?').length, 2000);
+  assert.equal(summary.untracked.more, 300); assert.equal(summary.untracked.directories, 0);
+  assert.equal(summary.files.find((file) => file.path === 'a.txt').status, 'M');       // tracked changes are never crowded out
+  assert.ok(summary.files.every((file) => file.path !== 'many/f2299.txt'));
+});
+
+test('so many untracked files that git status overflows still returns the tracked changes and says what is not shown', async (t) => {
+  const root = repo(t);
+  writeFileSync(join(root, 'a.txt'), 'changed\n');
+  const long = 'd'.repeat(120);
+  for (let d = 0; d < 6; d++) {
+    const dir = join(root, `${long}${d}`); mkdirSync(dir);
+    for (let i = 0; i < 6000; i++) writeFileSync(join(dir, `${'f'.repeat(30)}${i}.txt`), '');
+  }
+  const summary = await service(root).summary(q({}));
+  assert.deepEqual(summary.files.map((file) => [file.path, file.status]), [['a.txt', 'M']]);
+  assert.equal(summary.untracked.directories, 6);                                       // one note per directory, not one failure
+});
+
+test('a hand-edited worktree entry that points at another repository is not offered', async (t) => {
+  const root = repo(t);
+  const other = repo(t); writeFileSync(join(other, 'secret.txt'), 'other repo\n');
+  const tree = join(mkdtempSync(join(tmpdir(), 'clideck-changes-wt-')), 'w'); t.after(() => rmSync(join(tree, '..'), { recursive: true, force: true }));
+  sh(root, 'worktree', 'add', '-q', '-b', 'feature', tree, 'HEAD');
+  const svc = service(root);
+  assert.equal((await svc.info(q({}))).worktrees.length, 2);
+  const entry = join(root, '.git', 'worktrees');
+  const name = require('node:fs').readdirSync(entry)[0];
+  writeFileSync(join(entry, name, 'gitdir'), join(other, '.git') + '\n');                // what a hand edit would do
+  const forged = service(root);
+  const info = await forged.info(q({}));
+  assert.deepEqual(info.worktrees.map((w) => w.path), [require('node:fs').realpathSync(root)]);
+  await rejects(forged.summary(q({ wt: 'not-a-listed-id' })), 'bad_worktree');
+});
+
+test('two large staged sides give a card, not an error', async (t) => {
+  const root = repo(t);
+  const big = (tag) => Array.from({ length: 90000 }, (_, i) => `${tag} line ${i} ........................`).join('\n') + '\n';
+  writeFileSync(join(root, 'big.txt'), big('old')); sh(root, 'add', '.'); sh(root, 'commit', '-qm', 'big');
+  writeFileSync(join(root, 'big.txt'), big('new')); sh(root, 'add', 'big.txt');
+  const svc = service(root);
+  const file = await svc.file(q({ scope: 'staged', path: 'big.txt' }));
+  assert.ok(Buffer.byteLength(big('old')) > 3 * 1024 * 1024 && Buffer.byteLength(big('old')) < LIMITS.chars);
+  assert.equal(file.kind, 'card'); assert.equal(file.reason, 'large');
+});
+
+test('concurrent file requests share one listing, and the busy answer says to retry', async (t) => {
+  const root = repo(t);
+  for (let i = 0; i < 5; i++) writeFileSync(join(root, `n${i}.txt`), `n${i}\n`);
+  const svc = service(root);
+  let runs = 0; const original = svc.listNow.bind(svc);
+  svc.listNow = (...args) => { runs++; return original(...args); };
+  const results = await Promise.all(['n0', 'n1', 'n2', 'n3', 'n4', 'a'].map((name) => svc.file(q({ path: name + '.txt' })).catch((error) => error)));
+  const ok = results.filter((r) => r && r.ok);
+  assert.ok(ok.length >= 5, 'most requests were served');
+  assert.ok(runs <= 2, 'listed once for the burst (got ' + runs + ')');
+  assert.equal(svc.listings.size, 0);
+  const sent = [];
+  const busy = { allowLocalApi: () => true, allowLocalHost: () => true, persistence: { get: () => ({ id: 'S', cwd: root }) } };
+  const jam = service(root); jam.running = 6;
+  const original2 = changes.__service;
+  void original2;
+  await jam.file(q({ path: 'n0.txt' })).then(() => assert.fail('expected busy'), (error) => { assert.equal(error.code, 'busy'); assert.equal(error.status, 503); });
+  void sent; void busy;
 });
