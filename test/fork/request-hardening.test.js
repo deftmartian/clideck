@@ -1,4 +1,5 @@
-// Fork: request-level hardening. A malformed upgrade or request line must not take the engine down.
+// Fork: request-level hardening. A malformed upgrade or request line must not take the engine down, and the
+// server-wide Host gate must refuse DNS-rebound hosts on every route while loopback and allowed hosts still work.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
@@ -73,4 +74,37 @@ test('a raw HTTP "GET //" leaves the engine running', async () => {
     assert.match(answer, /^HTTP\/1\.1 \d{3}/, 'the server answers the malformed path');
     assert.equal((await get(port, '/', `127.0.0.1:${port}`)).status, 200);
   });
+});
+
+test('a rebound Host is refused on every route; loopback hosts still work', async () => {
+  await withServer({}, async ({ port }) => {
+    for (const path of ['/api/tasks', '/api/monitors', '/api/notifications', '/']) {
+      const rebound = await get(port, path, `evil.example:${port}`);
+      assert.equal(rebound.status, 403, `${path} with a foreign Host`);
+      assert.equal(rebound.json?.error, 'host_forbidden', path);
+      for (const host of [`127.0.0.1:${port}`, `localhost:${port}`]) {
+        const local = await get(port, path, host);
+        assert.notEqual(local.status, 403, `${path} with Host ${host}`);
+        assert.ok(local.status < 500, `${path} with Host ${host} answers (${local.status})`);
+        assert.notEqual(local.json?.error, 'host_forbidden', `${path} with Host ${host}`);
+      }
+    }
+  });
+});
+
+test('a Host listed in CLIDECK_ALLOWED_ORIGINS passes the gate', async () => {
+  const saved = process.env.CLIDECK_ALLOWED_ORIGINS;
+  process.env.CLIDECK_ALLOWED_ORIGINS = 'http://allowed.example';
+  try {
+    await withServer({}, async ({ port }) => {
+      for (const path of ['/api/tasks', '/api/monitors', '/api/notifications', '/']) {
+        const allowed = await get(port, path, 'allowed.example');
+        assert.notEqual(allowed.json?.error, 'host_forbidden', `${path} with an allowed Host`);
+        assert.ok(allowed.status < 500, path);
+        assert.equal((await get(port, path, `evil.example:${port}`)).json?.error, 'host_forbidden', `${path}: other hosts stay refused`);
+      }
+    });
+  } finally {
+    if (saved === undefined) delete process.env.CLIDECK_ALLOWED_ORIGINS; else process.env.CLIDECK_ALLOWED_ORIGINS = saved;
+  }
 });

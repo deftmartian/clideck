@@ -204,7 +204,8 @@ test('requests must be same-origin, loopback-hosted and name the owning session'
     for (const headers of refused) {
       for (const result of [await source(id, 'editor-session', headers), await save(id, 'pwned\n', json.revision, 'editor-session', headers)]) {
         assert.equal(result.status, 403, JSON.stringify(headers));
-        assert.equal(result.json.error, 'local_only');
+        // A foreign Host is refused by the server-wide gate before the route's own check.
+        assert.equal(result.json.error, headers.Host ? 'host_forbidden' : 'local_only');
       }
     }
     assert.equal(readFileSync(path, 'utf8'), 'guard\n');

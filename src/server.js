@@ -1643,6 +1643,13 @@ class HeadlessServer {
   }
 
   async handleHttp(req, res) {
+    // One Host gate for every route. Without it, routes that forgot their own check (tasks, monitors,
+    // notifications) answered DNS-rebound pages. Allowed proxy origins still pass (isAllowedLocalHost).
+    if (!this.allowLocalHost(req)) {
+      req.resume?.();
+      sendJson(res, 403, { ok: false, error: 'host_forbidden' });
+      return;
+    }
     const pathname = String(req.url || '').split('?')[0];
     if (await handleMonitorHttp(this, req, res, readJson, sendJson)) return;
     if (await handleAgentErrorHttp(this, req, res, readJson, sendJson)) return;
