@@ -155,6 +155,7 @@
 .chg-root.narrow .chg-bar > * { flex:0 0 auto; }
 .chg-root.narrow .chg-bar .chg-btn, .chg-root.narrow .chg-bar .chg-select { min-height:40px; min-width:40px; justify-content:center; }
 .chg-root.narrow .chg-nav { gap:0; }
+.chg-root.narrow .chg-files-btn .chg-btn-text { display:none; }   /* the count is in the drawer's header; the icon keeps the bar to one row */
 .chg-root.narrow .chg-nav .chg-btn { border-color:var(--border); }
 .chg-root.narrow .chg-scope-select { display:inline-block; max-width:150px; }
 .chg-root.narrow .chg-seg:not(.chg-mode-seg) { display:none; }
