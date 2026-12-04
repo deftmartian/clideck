@@ -400,6 +400,15 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
   every save. A clean buffer reloads silently; a dirty one shows a
   "Reload / Keep mine" banner (Keep mine makes the next Save overwrite the
   file). A server `conflict` shows the same banner.
+- *No write token (follow-up).* The save route uses the same request checks as
+  `/api/files` and adds no secret. A token on file routes alone would add
+  nothing, because the terminal WebSocket is itself unauthenticated: its
+  upgrade check (`verifyClient`, `src/security.js`) looks only at `Origin`, and
+  a request with no `Origin` passes. The real fix is authentication for the
+  whole client (a credential on the WebSocket upgrade and on `/api`,
+  `/content`, `/upload`, `/clipboard-image`, `/show` and the agents routes,
+  with a CLI and hook credential). That is a separate change for the maintainer to
+  decide on, not part of the code view.
 - *Offline CSP.* Same-origin scripts only; the browser lane replays the
   `CLIDECK_OFFLINE` CSP over the page to prove nothing is blocked.
 
