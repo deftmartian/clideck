@@ -50,13 +50,31 @@ export async function openDiff({ parent, name, oldText, newText, mode = "unified
   const wrapping = new Compartment();
   let wrapOn = !!wrap, current = { old: oldText, new: newText }, view = null, unified = null, split = null, kind = null;
   const common = () => [
-    lineNumbers(), highlightSpecialChars(), drawSelection(), EditorState.readOnly.of(true),
+    lineNumbers(), highlightSpecialChars(), drawSelection(), EditorState.readOnly.of(true), EditorView.editable.of(false),
     syntaxHighlighting(codeHighlight), codeTheme, PHRASES,
     ...(loaded ? [loaded.support, ...(loaded.description.name === "YAML" ? [yamlConstants] : [])] : []),
     wrapping.of(wrapOn ? EditorView.lineWrapping : []),
     EditorView.contentAttributes.of({ "aria-label": String(name || "Changes"), "aria-readonly": "true" }),
-    EditorView.updateListener.of((update) => { if (onHeight && update.heightChanged) onHeight(); }),
+    EditorView.updateListener.of((update) => {
+      if (split && !realigning && (update.heightChanged || update.viewportChanged || update.geometryChanged)) realign();
+      if (onHeight && update.heightChanged) onHeight();
+    }),
   ];
+  // The merge view aligns the two panes with spacers and re-measures when an editor's height changes, but it drops a
+  // height change that arrives while an earlier measure is still queued, so the spacers can be left sized from
+  // heights that have since settled (the panes then sit up to ~40 px apart). Measure once more after every settle.
+  let realigning = false, realignQueued = false;
+  const realign = () => {
+    if (realigning || realignQueued || !split || typeof requestAnimationFrame !== "function") return;
+    realignQueued = true;
+    const target = split;
+    requestAnimationFrame(() => {
+      realignQueued = false;
+      if (split !== target) return;
+      realigning = true;
+      try { target.measure(); } finally { realigning = false; }
+    });
+  };
   const mount = (next) => {
     destroyViews();
     kind = next;
@@ -66,6 +84,7 @@ export async function openDiff({ parent, name, oldText, newText, mode = "unified
         gutter: true, highlightChanges: true, collapseUnchanged: COLLAPSE, diffConfig: DIFF_CONFIG,
       });
       view = split.b;
+      realign();
     } else {
       unified = new EditorView({
         parent, doc: current.new,

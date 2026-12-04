@@ -2,15 +2,15 @@
    (--code-inserted / --code-deleted ... in fork-code-view.css) and the app tokens, so a theme switch repaints through CSS. */
 .chg-root, .chg-diffkind {
   --chg-add:var(--code-inserted); --chg-del:var(--code-deleted); --chg-mod:var(--code-changed);
-  --chg-add-bg:color-mix(in srgb, var(--chg-add) 11%, transparent);
-  --chg-del-bg:color-mix(in srgb, var(--chg-del) 12%, transparent);
-  --chg-add-word:color-mix(in srgb, var(--chg-add) 30%, transparent);
-  --chg-del-word:color-mix(in srgb, var(--chg-del) 32%, transparent);
+  --chg-add-bg:color-mix(in srgb, var(--chg-add) 8%, transparent);
+  --chg-del-bg:color-mix(in srgb, var(--chg-del) 8%, transparent);
+  --chg-add-word:color-mix(in srgb, var(--chg-add) 11%, transparent);
+  --chg-del-word:color-mix(in srgb, var(--chg-del) 11%, transparent);
   --chg-line:1.62;
 }
 :root[data-theme="light"] .chg-root, :root[data-theme="light"] .chg-diffkind {
-  --chg-add-bg:color-mix(in srgb, var(--chg-add) 13%, transparent); --chg-del-bg:color-mix(in srgb, var(--chg-del) 11%, transparent);
-  --chg-add-word:color-mix(in srgb, var(--chg-add) 20%, transparent); --chg-del-word:color-mix(in srgb, var(--chg-del) 19%, transparent);
+  --chg-add-bg:color-mix(in srgb, var(--chg-add) 8%, transparent); --chg-del-bg:color-mix(in srgb, var(--chg-del) 7%, transparent);
+  --chg-add-word:color-mix(in srgb, var(--chg-add) 11%, transparent); --chg-del-word:color-mix(in srgb, var(--chg-del) 10%, transparent);
 }
 
 .chg-root { display:flex; flex-direction:column; height:100%; min-height:0; background:var(--code-bg); color:var(--text); outline:none; font:13px/1.4 var(--sans); position:relative; }
@@ -84,8 +84,8 @@
 .chg-updated { padding:1px 8px; border-radius:999px; background:var(--accent-soft); color:var(--accent); font:650 11px var(--sans); }
 .chg-badge { display:inline-flex; align-items:center; justify-content:center; width:19px; height:19px; flex:0 0 auto; border-radius:5px; font:700 11px var(--mono); }
 .chg-s-M { color:var(--chg-mod); background:color-mix(in srgb, var(--chg-mod) 16%, transparent); }
-.chg-s-A, .chg-s-U { color:var(--chg-add); background:color-mix(in srgb, var(--chg-add) 16%, transparent); }
-.chg-s-D { color:var(--chg-del); background:color-mix(in srgb, var(--chg-del) 16%, transparent); }
+.chg-s-A, .chg-s-new { color:var(--chg-add); background:color-mix(in srgb, var(--chg-add) 16%, transparent); }
+.chg-s-D, .chg-s-U { color:var(--chg-del); background:color-mix(in srgb, var(--chg-del) 16%, transparent); }
 .chg-s-R, .chg-s-C, .chg-s-T { color:var(--code-function); background:color-mix(in srgb, var(--code-function) 16%, transparent); }
 .chg-marks { display:inline-flex; align-items:center; gap:5px; }
 .chg-mark { font:600 10.5px var(--sans); padding:1px 7px; border-radius:999px; border:1px solid var(--border-strong); color:var(--dim); }
@@ -111,8 +111,10 @@
 .chg-cm .cm-merge-a .cm-changedLine { background-color:var(--chg-del-bg); }
 .chg-cm .cm-editor .cm-deletedChunk { background-color:var(--chg-del-bg); padding-left:0; }
 .chg-cm .cm-editor .cm-deletedChunk .cm-deletedLine { padding:0 16px 0 10px; }
-.chg-cm .cm-merge-b .cm-changedText, .chg-cm .cm-editor .cm-insertedLine { background:var(--chg-add-word); border-radius:2px; }
-.chg-cm .cm-merge-a .cm-changedText, .chg-cm .cm-editor .cm-deletedChunk .cm-deletedText, .chg-cm .cm-merge-b .cm-deletedText { background:var(--chg-del-word); border-radius:2px; }
+/* the line tint marks an added line; only the words that changed carry the stronger tint (unified mode wraps whole added lines in .cm-insertedLine, which must stay plain) */
+.chg-cm .cm-editor .cm-insertedLine { background:transparent; }
+.chg-cm .cm-editor .cm-changedText { background:var(--chg-add-word); box-shadow:inset 0 -2px color-mix(in srgb, var(--chg-add) 60%, transparent); border-radius:2px; }
+.chg-cm .cm-merge-a .cm-changedText, .chg-cm .cm-editor .cm-deletedChunk .cm-deletedText, .chg-cm .cm-merge-b .cm-deletedText { background:var(--chg-del-word); box-shadow:inset 0 -2px color-mix(in srgb, var(--chg-del) 60%, transparent); border-radius:2px; }
 .chg-cm .cm-editor .cm-changeGutter { width:3px; padding-left:0; }
 .chg-cm .cm-editor .cm-changedLineGutter { background:var(--chg-add); }
 .chg-cm .cm-merge-a .cm-changedLineGutter, .chg-cm .cm-editor .cm-deletedLineGutter { background:var(--chg-del); }
@@ -139,7 +141,6 @@
 .chg-diffkind { padding-bottom:24px; }
 .chg-diffkind .chg-sections { padding-bottom:16px; }
 .chg-diffkind .chg-fhead { position:static; }
-.chg-error-note { color:var(--danger); }
 
 /* phones and narrow panes: unified only, the file list becomes a drawer */
 .chg-root.narrow .chg-files-btn { display:inline-flex; }
@@ -148,10 +149,20 @@
 .chg-root.narrow .chg-list.open { transform:none; }
 .chg-root.narrow .chg-scrim.open { display:block; position:absolute; inset:0; z-index:15; background:var(--tour-dim); }
 .chg-root.narrow .chg-sections { padding:10px 8px 72px; gap:10px; }
-.chg-root.narrow .chg-bar { gap:6px; padding:6px 8px; }
-.chg-root.narrow .chg-scope-seg, .chg-root.narrow .chg-seg { max-width:100%; overflow-x:auto; }
-.chg-root.narrow .chg-seg-btn { padding:5px 9px; }
+.chg-scope-select { display:none; }
+/* one row, 40 px touch targets */
+.chg-root.narrow .chg-bar { flex-wrap:nowrap; gap:6px; padding:6px 8px; overflow-x:auto; }
+.chg-root.narrow .chg-bar > * { flex:0 0 auto; }
+.chg-root.narrow .chg-bar .chg-btn, .chg-root.narrow .chg-bar .chg-select { min-height:40px; min-width:40px; justify-content:center; }
+.chg-root.narrow .chg-nav { gap:0; }
+.chg-root.narrow .chg-nav .chg-btn { border-color:var(--border); }
+.chg-root.narrow .chg-scope-select { display:inline-block; max-width:150px; }
+.chg-root.narrow .chg-seg:not(.chg-mode-seg) { display:none; }
+.chg-root.narrow .chg-base { max-width:120px; min-width:0; flex:0 1 auto; }
+.chg-root.narrow .chg-wt { max-width:110px; }
 .chg-root.narrow .chg-fhead { padding:7px 8px; gap:7px; }
-.chg-root.narrow .chg-fright .chg-marks, .chg-root.narrow .chg-mode { display:none; }
-.chg-root.narrow .chg-spacer { flex-basis:100%; height:0; }
+.chg-root.narrow .chg-mode { display:none; }
+/* the staged / unstaged / new chips shrink to dots in a section header on a phone, as in the list */
+.chg-root.narrow .chg-fright .chg-mark { font-size:0; width:8px; height:8px; padding:0; border:0; border-radius:50%; background:currentColor; }
+.chg-root.narrow .chg-spacer { display:none; }
 @media (prefers-reduced-motion: reduce) { .chg-list, .chg-toggle { transition:none; } }
