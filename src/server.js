@@ -133,6 +133,12 @@ function sendPromptResult(res, result) {
   });
 }
 
+// Upgrade requests are parsed synchronously, outside handleHttp's catch: a request line
+// such as `GET //` makes `new URL` throw, and an uncaught throw there kills the engine.
+function requestProtocol(req) {
+  try { return new URL(req?.url || '/', 'http://localhost').searchParams.get('protocol'); } catch { return null; }
+}
+
 class HeadlessServer {
   constructor(options = {}) {
     this.host = options.host || '127.0.0.1';
@@ -263,7 +269,7 @@ class HeadlessServer {
         concurrencyLimit: 2, zlibDeflateOptions: { level: 3 } },
       verifyClient: ({ origin, req }) => (
         isAllowedWebSocketOrigin(origin, req.headers.host, this.host)
-        && (!this.requireProtocol || new URL(req.url, 'http://localhost').searchParams.get('protocol') === FORK_PROTOCOL)
+        && (!this.requireProtocol || requestProtocol(req) === FORK_PROTOCOL)
       ),
     });
     this.webSocketServer.on('connection', (socket, request) => this.handleConnection(socket, request));
@@ -1247,7 +1253,7 @@ class HeadlessServer {
   }
 
   handleConnection(socket, request) {
-    socket.forkTransport = new URL(request?.url || '/', 'http://localhost').searchParams.get('protocol') === FORK_PROTOCOL;
+    socket.forkTransport = requestProtocol(request) === FORK_PROTOCOL;
     if (this.closing) {
       socket.close();
       return;
