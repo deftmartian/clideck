@@ -1,7 +1,8 @@
 // Small shared helpers. No deps.
 
+// Escapes quotes too: callers put the result in attribute values as well as text.
 export function esc(s) {
-  return String(s == null ? "" : s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+  return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
 export function firstLine(s) {
