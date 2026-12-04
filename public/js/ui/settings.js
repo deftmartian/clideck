@@ -20,7 +20,7 @@ import { actionIcon, isNamedIcon } from "./action-icon.js";
 import { realtimeMediaOwner } from "./plugin-media.js";
 import { backupControls, isRestoreOpen, isBackupBusy } from "./backup-restore.js";
 import { isDesktop, desktop, desktopState } from "./desktop.js";
-import { setTrimCopyShortcut, trimCopyShortcut, TRIM_COPY_DEFAULT } from "../fork-keys.js";   // fork
+import { setTrimCopyShortcut, trimCopyShortcut, TRIM_COPY_DEFAULT, FIXED_CHORDS } from "../fork-keys.js";   // fork
 import { hotkeyComboFromEvent, hotkeyConflict, hotkeyCodeFromEvent, isFunctionKey, ctrlVPasteEnabled } from "./hotkeys.js";
 import { placementSettingRow } from "../fork-groups.js";
 
@@ -1083,6 +1083,7 @@ function shortcutControl(plugin, definition, initial, save) {
     // registry on — a recorder with its own idea of either would save a shortcut that never fires.
     if (!hasModifier && !isFunctionKey(hotkeyCodeFromEvent(event))) { paint("Add Control, Command, or Alt", true); return; }
     const next = hotkeyComboFromEvent(event), conflict = hotkeyConflict(next, plugin.id);
+    if (Object.values(FIXED_CHORDS).includes(next)) { paint("Already used by CliDeck", true); return; }   // fork: the window-level chords always win
     if (conflict) { paint("Already used by " + conflict.pluginId, true); return; }
     value = next; recording = false; paint(); save(value);
   });

@@ -8,8 +8,10 @@
 //
 // Plain by design. Keys typed in a side shell go to that shell only and stop at its host element, so the agent
 // terminal's hotkeys, draft tray, attachments, // prompts, Trim & Copy and the mobile composer never see them.
-// Three things are shared on purpose: the window-level group shortcuts (Ctrl+Alt+\ . `, which listen before
-// anything else), Ctrl+F search over the shell's own scrollback, and the dictation key.
+// Shared on purpose: the window-level group shortcuts (Ctrl+Alt+\ . `, which listen before anything else),
+// Ctrl+F search over the shell's own scrollback, and copy. No plugin hotkey fires here: dictation types into the
+// agent terminal's draft (its composer is anchored to the agent terminal), so from a side shell it would land in the
+// wrong place. Its chord goes to the shell like any other key.
 import { store } from "./store.js";
 import { send, setEventInterceptor } from "./ws.js";
 import { copyText, debounce } from "./util.js";
@@ -23,7 +25,6 @@ import { subscribe as subscribeSlot, slotsSupported, onSlotsReady, SIDE_SLOTS } 
 import { registerTabMenuRows, onAfterRender } from "./fork-groups.js";
 import { registerAction } from "./ui/action-registry.js";
 import { mountTerminalSearch } from "./ui/terminal-search.js";
-import { dispatchHotkeyFor } from "./ui/hotkeys.js";
 import { handleCopyKey, FIXED_CHORDS, chordLabel } from "./fork-keys.js";
 
 export const MAX_SIDE_SHELLS = 4;              // per agent session; the engine enforces the same cap
@@ -36,8 +37,6 @@ const gone = new Set();                        // closed side shells whose last 
 const tabId = (shell) => "workspace:$core/shell:" + shell.id;
 const liveShellsOf = (parentId) => [...shells.values()].filter((shell) => shell.parent === parentId && shell.live);
 const SHORTCUT = chordLabel(FIXED_CHORDS.sideShell);
-// The only plugin hotkeys a side shell honours: the dictation key. Every other plugin hotkey stays with the agent terminal.
-const SIDE_SHELL_HOTKEY_PLUGINS = ["smart-dictation"];
 let headerButton = null;
 
 // Whether `parentId` can take another side shell now. Every entry point (button, menus, shortcut) asks this.
@@ -223,9 +222,8 @@ function createTerm(shell) {
   shell.search = shell.node ? mountTerminalSearch(term, shell.node) : null;   // Ctrl+F searches this shell's own scrollback
   term.attachCustomKeyEventHandler?.((e) => {
     if (e.type !== "keydown") return true;
-    // Ctrl+C with a selection (or Ctrl+Shift+C) copies; the dictation key fires; everything else goes to the shell.
-    if (handleCopyKey(e, term, copyText)) return false;
-    return dispatchHotkeyFor(e, SIDE_SHELL_HOTKEY_PLUGINS);
+    // Ctrl+C with a selection (or Ctrl+Shift+C) copies; everything else (F-keys and plugin hotkeys included) goes to the shell.
+    return !handleCopyKey(e, term, copyText);
   });
   term.onData((data) => {
     if (FOCUS_REPORTS.test(data) || isTerminalReply(data)) return;

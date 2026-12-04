@@ -2,8 +2,10 @@
 //  - Ctrl+Shift+C copies the terminal selection and is cancelled; Ctrl+C copies once, then is ^C
 //  - a second Ctrl+F in the search bar closes it and sends ^F to the program
 //  - the remappable Trim & Copy chord (the old bare F8 no longer does it)
-//  - the dictation key (a stub plugin under the real plugin id) fires from the code editor and from a side shell,
-//    and typing keys never reach it
+//  - a held Ctrl+F opens the search bar once and sends nothing
+//  - the dictation key (a stub plugin under the real plugin id, committing through the real draft API) fires from
+//    the code editor and its text lands in the agent session's draft; from a side shell it fires nothing and the
+//    draft is untouched; typing keys never reach it
 //  - middle-click closes a document tab and leaves the terminal alone
 //  - the page asks before it unloads while a session is live
 import assert from 'node:assert/strict';
@@ -19,14 +21,20 @@ const { HeadlessServer } = require(join(root, 'src/server'));
 const dir = mkdtempSync(join(tmpdir(), 'clideck-keys-'));
 const work = join(dir, 'work'), stub = join(dir, 'stub-plugins', 'smart-dictation');
 mkdirSync(work); mkdirSync(stub, { recursive: true });
-// A stand-in for the dictation plugin, under its real id so the side shell's allow-list applies. It only counts presses.
+// A stand-in for the dictation plugin, under its real id. It asks for the active session and commits a fixed phrase
+// into that session's draft through the same host call the real plugin uses, then says where it went.
 writeFileSync(join(stub, 'clideck-plugin.json'), JSON.stringify({
   id: 'smart-dictation', name: 'Dictation stub', version: '1.0.0', apiVersion: 1, enabledByDefault: true, description: 'Test stub.',
   settings: [{ key: 'shortcut', label: 'Activation shortcut', type: 'shortcut', default: 'Ctrl+Alt+KeyM' }],
 }));
 writeFileSync(join(stub, 'client.js'), `let presses = 0;
 export async function activate(api) {
-  api.registerHotkey(api.getSettings().values.shortcut, () => { presses += 1; api.toast('info', { title: 'Dictation stub', body: 'press ' + presses }); });
+  api.registerHotkey(api.getSettings().values.shortcut, async () => {
+    presses += 1;
+    const session = await api.getActiveSession();
+    const accepted = await api.commitTerminalDraft('dictated words ' + presses, { sessionId: session.id });
+    api.toast('info', { title: 'Dictation stub', body: 'press ' + presses + ' into ' + session.name + ': ' + accepted });
+  });
 }
 `);
 writeFileSync(join(work, 'app.py'), 'print("hello")\n');
@@ -118,6 +126,19 @@ try {
   await bar.waitFor({ state: 'hidden' });
   await waitScreen(/GOT:6\b/);   // ^F reached the program
 
+  // ── a held Ctrl+F opens the bar once: no flapping, no stray ^F ─────────────────────────
+  const carets = async () => ((await screen()).match(/GOT:6\b/g) || []).length;
+  const caretsBefore = await carets();
+  await focusTerminal();
+  await page.keyboard.down('Control');
+  for (let i = 0; i < 6; i++) await page.keyboard.down('f');   // the first press opens the bar, the rest are auto-repeats
+  await page.keyboard.up('f'); await page.keyboard.up('Control');
+  await settle(500);
+  assert.equal(await bar.isVisible(), true, 'a held Ctrl+F leaves the bar open');
+  assert.equal(await carets(), caretsBefore, 'and sends no ^F');
+  await page.keyboard.press('Escape');
+  await bar.waitFor({ state: 'hidden' });
+
   // ── dictation key: editor, then side shell ─────────────────────────────────────
   await show('app.py');
   await page.locator('.cd-tab', { hasText: 'app.py' }).waitFor();
@@ -127,6 +148,9 @@ try {
   await page.keyboard.press('Control+Alt+m');
   await page.waitForFunction(() => [...document.querySelectorAll('.toast')].some((t) => /Dictation stub/.test(t.textContent)), null, { timeout: 8000 });
   assert.equal(await toasts(), 1, 'the dictation key fires from the code editor');
+  const draftOf = () => page.evaluate((id) => { const raw = localStorage.getItem('clideck.draft.v2:' + id); return raw ? [JSON.parse(raw).text] : []; }, session.id);
+  assert.deepEqual(await draftOf(), ['dictated words 1'], "and its text lands in the agent session's draft");
+  assert.match(await page.locator('.toast', { hasText: 'Dictation stub' }).first().textContent(), /into Keys: true/);
   assert.equal(await page.locator('.cd-code:not([hidden]) .cm-content').evaluate((n) => n.textContent.includes('m')), false, 'and types nothing into it');
   await page.keyboard.press('m');
   await settle(200);
@@ -143,7 +167,9 @@ try {
   await page.mouse.click(sideBox.x + 30, sideBox.y + 10);
   const before = await toasts();
   await page.keyboard.press('Control+Alt+m');
-  await page.waitForFunction((n) => [...document.querySelectorAll('.toast')].filter((t) => /Dictation stub/.test(t.textContent)).length > n, before, { timeout: 8000 });
+  await settle(1000);
+  assert.equal(await toasts(), before, 'the dictation key fires nothing from a side shell');
+  assert.deepEqual(await draftOf(), ['dictated words 1'], 'and the agent draft is untouched');
   await page.keyboard.press('Control+f');
   await page.locator('.side-term .term-search').waitFor({ state: 'visible' });
   await page.keyboard.press('Escape');
@@ -169,7 +195,7 @@ try {
   for (let i = 0; i < 30 && !dialogs.length; i++) await settle(100);
   assert.ok(dialogs.includes('beforeunload'), 'closing the page with a live session asks first');
   assert.deepEqual(errors, [], 'no page errors');
-  console.log(`PASS ${process.env.BROWSER === 'firefox' ? 'firefox' : 'chromium'}: Ctrl+Shift+C and Ctrl+C copy once, Trim & Copy remapped off F8, Ctrl+F twice, dictation from the editor and a side shell, middle-click close, unload guard`);
+  console.log(`PASS ${process.env.BROWSER === 'firefox' ? 'firefox' : 'chromium'}: Ctrl+Shift+C and Ctrl+C copy once, Trim & Copy remapped off F8, Ctrl+F twice and held, dictation text landing in the agent draft from the editor and nowhere from a side shell, middle-click close, unload guard`);
 } finally {
   await browser?.close().catch(() => {});
   await server.close?.().catch?.(() => {});

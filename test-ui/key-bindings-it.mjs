@@ -61,16 +61,12 @@ check('the shortcut recorder is never a source of hotkeys', () => { const before
 check('the terminals run their own pipeline, so the page-level dispatcher skips them', () => { const before = fired.dict; press({ ...chord, target: xtermArea }); assert.equal(fired.dict, before); });
 check('a chord outside any field still behaves as before', () => { press({ ctrlKey: true, code: 'KeyS', key: 's' }); assert.equal(fired.save, 1); });
 
-// ── restricted dispatch (side shells) ────────────────────────────────────────────
-check('a side shell fires only the named plugin hotkeys', () => {
-  const stop = (e) => hk.dispatchHotkeyFor(e, ['smart-dictation']);
-  const dictBefore = fired.dict, readBefore = fired.read;
-  assert.equal(stop(ev({ ...chord, target: xtermArea })), false);
-  assert.equal(stop(ev({ ctrlKey: true, altKey: true, code: 'KeyR', target: xtermArea })), true);
-  assert.equal(fired.dict, dictBefore + 1); assert.equal(fired.read, readBefore);
-  assert.equal(stop(ev({ ...chord, repeat: true })), false);
-  assert.equal(fired.dict, dictBefore + 1);
-  assert.equal(stop(ev({ key: 'a', code: 'KeyA' })), true);
+// ── side shells ─────────────────────────────────────────────────────────────────
+check('no plugin hotkey fires from a side shell, including from its own search field', () => {
+  const shell = mk('div', 'side-term'); const shellBar = mk('div', 'term-search', shell); const shellInput = mk('input', 'term-search-input', shellBar);
+  const before = fired.dict;
+  press({ ...chord, target: shellInput });
+  assert.equal(fired.dict, before);
 });
 
 // ── terminal pipeline ────────────────────────────────────────────────────────────
@@ -141,7 +137,14 @@ Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { pl
   check('the search field carries its shortcut in a tooltip', () => assert.equal(input.title, 'Find in terminal (Ctrl+F)'));
   check('a second Ctrl+F in the bar closes it and sends ^F to the terminal', () => { assert.equal(f(input), 1); assert.equal(bar.hidden, true); assert.deepEqual(st.inputs, ['\x06']); });
   check('Ctrl+F matches the physical key', () => { f(area, { key: 'а' }); assert.equal(bar.hidden, false); f(input, { key: 'а' }); assert.deepEqual(st.inputs, ['\x06', '\x06']); });
-  check('Cmd+F second press only closes the bar', () => { f(area); f(input, { ctrlKey: false, metaKey: true }); assert.equal(bar.hidden, true); assert.equal(st.inputs.length, 2); });
+  check('a held Ctrl+F does nothing: no flapping, no stray ^F', () => {
+    f(area); assert.equal(bar.hidden, false); const sent = st.inputs.length;
+    assert.equal(f(area, { repeat: true }), 1); assert.equal(f(input, { repeat: true }), 1);
+    assert.equal(bar.hidden, false); assert.equal(st.inputs.length, sent);
+    f(input); assert.equal(bar.hidden, true); st.inputs.pop();
+  });
+  check('Super+F is not the find key on Linux', () => { assert.equal(f(area, { ctrlKey: false, metaKey: true }), 0); assert.equal(bar.hidden, true); });
+  check('Ctrl+Alt+F is not the find key', () => { f(area); f(input, { altKey: true }); assert.equal(st.inputs.length, 2); f(input); st.inputs.pop(); });
   search.dispose();
   check('a disposed search no longer answers', () => { f(area); assert.equal(panel._kids.includes(bar), false); });
 }
@@ -156,6 +159,11 @@ check('a saved Trim & Copy chord wins, "" clears it, and listeners hear the chan
   assert.deepEqual(heard, ['F8', '']);
   localStorage.removeItem('clideck.trimCopyShortcut'); assert.equal(keys.trimCopyShortcut(), 'Ctrl+Alt+KeyX');
 });
+check('a stored chord that could swallow typing falls back to the default', () => {
+  for (const bad of ['KeyA', 'Shift+KeyA', 'Meta+KeyX', 'Ctrl+', 'junk key', 'Ctrl+Alt+']) { localStorage.setItem('clideck.trimCopyShortcut', bad); assert.equal(keys.trimCopyShortcut(), keys.TRIM_COPY_DEFAULT, bad); }
+  for (const good of ['F8', 'F24', 'Ctrl+KeyJ', 'Alt+Digit1', 'Ctrl+Alt+Backslash']) { localStorage.setItem('clideck.trimCopyShortcut', good); assert.equal(keys.trimCopyShortcut(), good, good); }
+  localStorage.removeItem('clideck.trimCopyShortcut');
+});
 check('labels are generated from the binding', () => {
   assert.equal(keys.chordLabel('Ctrl+Alt+KeyX'), 'Ctrl+Alt+X'); assert.equal(keys.chordLabel(keys.FIXED_CHORDS.sideShell), 'Ctrl+Alt+`');
   assert.equal(keys.withChord('Trim & Copy', 'F8'), 'Trim & Copy (F8)'); assert.equal(keys.withChord('Trim & Copy', ''), 'Trim & Copy');
@@ -165,6 +173,7 @@ check('labels are generated from the binding', () => {
 // ── unload guard ─────────────────────────────────────────────────────────────────
 {
   const { initUnloadGuard, hasLiveSessions } = await import('../public/js/fork-unload-guard.js');
+  const { reloadApp } = await import('../public/js/fork-reload.js');
   const { store } = await import('../public/js/store.js');
   store.sessions.clear();
   initUnloadGuard();
@@ -174,5 +183,12 @@ check('labels are generated from the binding', () => {
   check('a dormant session does not hold the page', () => assert.equal(unload().prevented, false));
   store.sessions.set('b', { id: 'b', live: true });
   check('a live session asks before the page unloads', () => { const e = unload(); assert.equal(e.prevented, true); assert.equal(e.returnValue, ''); });
+  check("the app's own reload skips the prompt once, and only once", () => {
+    const real = globalThis.location; let reloads = 0;
+    globalThis.location = { reload() { reloads++; }, assign() { reloads++; } };
+    reloadApp();
+    assert.equal(reloads, 1); assert.equal(unload().prevented, false);
+    globalThis.location = real;
+  });
 }
 console.log(`${checks}/${checks} passed`);

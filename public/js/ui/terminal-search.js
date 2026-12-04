@@ -1,7 +1,7 @@
 import { SearchAddon } from "../../vendor/addon-search.mjs";
 import { store } from "../store.js";
 import { h } from "../util.js";
-import { FIXED_CHORDS, withChord } from "../fork-keys.js";   // fork
+import { FIXED_CHORDS, IS_MAC, withChord } from "../fork-keys.js";   // fork
 
 const LIMIT = 1000;
 const decorations = {
@@ -86,7 +86,9 @@ export function mountTerminalSearch(term, panel, { app = false } = {}) {
     if (event.isComposing || event.keyCode === 229 || composing || panel.hidden || (app && !store.active())) return;
     const inBar = bar.contains(event.target);
     const inTerminal = term.element?.contains(event.target);
-    const findKey = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === "KeyF";   // fork: physical key
+    const findKey = (event.ctrlKey || (IS_MAC && event.metaKey)) && !event.altKey && !event.shiftKey && event.code === "KeyF";   // fork: physical key
+    // Fork: a held Ctrl+F must not flap the bar and flood the program with ^F. A repeat does nothing.
+    if (findKey && event.repeat && (inTerminal || inBar)) { event.preventDefault(); event.stopImmediatePropagation(); return; }
     if (findKey && inBar && !bar.hidden) {
       // Fork: a second Ctrl+F in the bar closes it and gives the terminal its ^F (forward-char, vim page-down).
       event.preventDefault(); event.stopImmediatePropagation(); dismiss(true);

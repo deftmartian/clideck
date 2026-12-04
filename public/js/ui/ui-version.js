@@ -5,6 +5,7 @@
 // update, and without the meta tag (older engine) the whole feature stays off.
 import { store } from "../store.js";
 import { toast } from "./toast.js";
+import { reloadApp } from "../fork-reload.js";   // fork: reload without the unload prompt
 
 let baseline = "", notice = null, noticeVersion = "", pending = null, lastCheck = -Infinity, timer = null, wasBusy = false;
 let everyMs = 5 * 60 * 1000, gapMs = 30 * 1000, timeoutMs = 5000;
@@ -23,7 +24,7 @@ function show(version) {
   notice = toast.info({
     id: "ui-refresh", title: "Updated CliDeck is ready", body: "Refresh to load it. Your sessions keep running.", duration: 0,
     onDismiss: () => { dismissed.add(version); notice = null; noticeVersion = ""; },
-    action: { label: "Refresh", onClick: () => location.reload() },
+    action: { label: "Refresh", onClick: () => reloadApp() },
   });
 }
 

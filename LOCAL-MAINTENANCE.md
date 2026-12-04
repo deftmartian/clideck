@@ -43,40 +43,60 @@ no upstream PRs. The binding table is in "Fork features" > Shortcuts.
   everywhere. Only a chord with Ctrl, Alt or Meta, or a function key, fires
   from a field; plain typing keys never do, and neither do the editing chords
   Ctrl+A/C/V/X/Z/Y/S/F/H/G/D. The shortcut recorder stays exempt.
-- **Side shells** gain Ctrl+F search over their own scrollback, the dictation
-  key (only that plugin's hotkey; the others stay with the agent terminal) and
-  `mouseEventsRequireAlt`, like the main terminal.
+- **Side shells** gain Ctrl+F search over their own scrollback and
+  `mouseEventsRequireAlt`, like the main terminal. They do **not** get the
+  dictation key. Dictation commits into the agent session's draft and its
+  listening composer is anchored to the agent terminal (`plugin-composition.js`,
+  `terminal-draft.js`, the plugin host's active-session call), so routing it into
+  a shell needs a second composer surface and several upstream files. Rather
+  than let the text land in the wrong place, no plugin hotkey fires from a
+  side shell (nor from its search field); the chord goes to the shell like
+  any other key. Dictate from the agent terminal or the code editor.
 - **Ctrl+F** still opens search, but a second Ctrl+F while the search field has
   focus closes it and sends `^F` to the program (readline forward-char, vim
-  page-down, fzf).
+  page-down, fzf). A held Ctrl+F opens the bar once and does nothing more.
 - **Ctrl+W** is reserved by the browser and cannot be intercepted. The page now
   asks before it unloads while any session is live (`beforeunload`;
   `fork-unload-guard.js`). Sessions keep running either way. Not applied in
-  the desktop shell, which owns its close handling. The code view's unsaved
-  edits guard is separate and unchanged.
+  the desktop shell, which owns its close handling. The app's own reloads (the
+  stale-UI Refresh, a finished restore, the phone reload button and PWA
+  update, the connection banner) skip it through `reloadApp()` in
+  `fork-reload.js`, a one-shot flag. The code view's unsaved edits guard is
+  separate and unchanged.
 - **Defaults moved off bare function keys.** Trim & Copy (was F8) is now
   remappable (Settings > Behavior, stored per browser as
   `clideck.trimCopyShortcut`, part of a browser backup) and defaults to
   `Ctrl+Alt+X`. Dictation (was F4) defaults to `Ctrl+Alt+M`; read selection
-  (was F5) to `Ctrl+Alt+R`. A saved plugin shortcut, including F4 and F5,
-  keeps working: only an untouched setting follows the new default. Trim &
-  Copy had no saved value, so its old F8 needs re-recording once (or set it
-  to F8 in Settings). Why these chords: they sit on the Ctrl+Alt layer the
+  (was F5) to `Ctrl+Alt+R`. The plugin manager saves a plugin's whole settings
+  on any change, so an install that ever changed another setting of either
+  plugin has the old default stored as if chosen. A one-time migration
+  (`src/fork/plugin-shortcut-migration.js`, run at plugin-manager start,
+  marker file `.fork-shortcut-defaults-v1` in the data directory, not a config key, so a restore cannot clear it and the broadcast config stays unchanged) replaces a
+  stored value that is exactly F4 (dictation) or F5 (read aloud) with the new
+  default; any other stored value, including a cleared one, stays, and it
+  runs once. A deliberate F4 or F5 is reset by this and can be re-recorded
+  in the plugin's settings (it then sticks). Trim & Copy had no saved value,
+  so its old F8 needs re-recording once (or set it to F8 in Settings); a
+  stored Trim & Copy chord that is not a function key or a Ctrl/Alt chord is
+  ignored in favour of the default. Why these chords: they sit on the Ctrl+Alt layer the
   fork already uses; none is bound by GNOME (checked in the `wm`, `shell`,
   `media-keys` and `mutter` keybinding schemas: only the arrows, Tab, Esc and
   Delete are taken with Ctrl+Alt), by Firefox or Chromium on Linux, or by
   CliDeck; Ctrl+Alt+F-keys were avoided because Linux uses them to switch
   virtual terminals, and Ctrl+Alt+T because many desktops open a terminal
   there. X, M and R read as scissors, mic and read. Terminal programs rarely
-  bind them (readline has none by default; Emacs uses C-M-x/r only for
-  evaluating and regexp search).
+  bind them, but not never: readline's emacs keymap has `M-C-r` (revert-line)
+  and `M-C-m` (vi-editing-mode), and Emacs uses C-M-r for regexp search and
+  C-M-x for eval-defun; all three are lost in the agent terminal while the
+  default stands. Firefox's Reader View on Linux is Ctrl+Alt+R; the page
+  cancels it first.
 - **Middle-click closes a document tab** (dock tabs and group tabs, including
   side shells and the app workspace tab). The Terminal tab and the terminal
   itself are untouched, so Linux middle-click paste still works.
 - **Tooltips** name the binding, generated from it: Trim & Copy follows a
   remap; the search field, "Move to new group", "Open a side shell" and a new
   "Focus next group" tab-menu row show theirs.
-- Behaviour changes to expect: F8, F4 and F5 stop being claimed from terminal
+- Behaviour changes to expect: dictation does nothing from a side shell; F8, F4 and F5 stop being claimed from terminal
   programs unless re-recorded; Ctrl+C after a copy is `^C`; a held hotkey acts
   once; Ctrl+W asks before closing the tab.
 - Not in this change: a central keymap registry, a help overlay, session
@@ -419,10 +439,10 @@ it is a client-built tab (`workspace:$core/shell:<id>`) beside the terminal
 when the pane has room, else a tab. Its body is its own xterm on a transport
 side slot, held while the tab is visible and released when hidden. Its keys go
 only to the shell and stop at its host, so the agent's hotkeys, draft tray,
-attachments, Trim & Copy and mobile composer never see them. Three things are
+attachments, Trim & Copy and mobile composer never see them. Two things are
 shared on purpose: Ctrl+F search (its own `mountTerminalSearch` bar over the
-shell's scrollback), the dictation plugin's hotkey (`dispatchHotkeyFor`, an
-allow-list of one plugin id) and Ctrl/Ctrl+Shift+C copy. Closing a
+shell's scrollback) and Ctrl/Ctrl+Shift+C copy; no plugin hotkey fires there
+(dictation targets the agent's draft). Closing a
 busy one asks first. A file dropped on a side shell is not attached anywhere
 (`drop.js`, one guard). An engine stop keeps its tab (`resumable` on the dormant
 snapshot); an exit removes it. A dormant side shell otherwise has no tab yet
@@ -581,7 +601,7 @@ pipeline), `public/js/fork-keys.js` (chords, copy helper, labels).
 | `Ctrl+F` | Search scrollback; a second press in the field closes it and sends `^F` | agent terminal, side shell (own bar) |
 | `Enter` / `Shift+Enter` / `Esc` | Next / previous match / close, in the search field | search bar |
 | `Ctrl+Alt+X` | Trim & Copy the terminal selection; remappable, default only | page, agent terminal |
-| `Ctrl+Alt+M` | Dictation toggle (plugin setting, default only) | page, code editor, composer, search field, agent terminal, side shell |
+| `Ctrl+Alt+M` | Dictation toggle (plugin setting, default only); types into the agent terminal's draft | page, code editor, composer, search field, agent terminal; not side shells |
 | `Ctrl+Alt+R` | Read selection aloud (plugin setting, default only) | page, code editor, composer, search field, agent terminal |
 | any plugin shortcut | Plugin action (e.g. emoji picker, unset by default) | page, text fields (modifier chords and function keys only), agent terminal |
 | `Ctrl+Alt+\` | Move the focused tab to a new group | whole window |
@@ -593,7 +613,7 @@ pipeline), `public/js/fork-keys.js` (chords, copy helper, labels).
 | Middle-click on a tab | Close the tab | document, group, side shell and app tabs |
 | `Alt` + drag | Select text under a mouse-tracking program | agent terminal, side shell |
 | Right-click / `Shift`+right-click | CliDeck menu / the browser's | terminals |
-| `Ctrl+W` | Browser-reserved; the page asks before unloading while a session is live | whole window |
+| `Ctrl+W` | Browser-reserved; the page asks before unloading while a session is live (not for the app's own reloads) | whole window |
 
 Remapping: plugin shortcuts in the plugin's settings; Trim & Copy in Settings >
 Behavior (`clideck.trimCopyShortcut`; absent means the default, empty means
@@ -706,9 +726,11 @@ conflict but must follow upstream API changes.
 | `tools/build-client.js`, `public/index.html`, `public/js/fork-init.js` | code view: the second (code-split) esbuild bundle into `vendor/code/`; the `fork-code-view.css` link; `initCodeView()` |
 | `public/js/notify.js`, `ui/session-menu.js` | `canAlertSession()` suppresses idle sound/browser alerts (and hides Mute) for plain shells and non-agent custom commands |
 | `public/js/ui/settings.js` | the "Agent previews" row (`placementSettingRow` from `fork-groups.js`); the Trim & Copy shortcut row; the recorder refuses Super off a Mac |
-| `public/js/ui/hotkeys.js` | marked fork lines: Meta folds into Ctrl on a Mac only; `dispatch` guards (repeat, composition, AltGr, optional plugin allow-list); `firesFromInput` and `inTerminal` in the global listener; `dispatchHotkeyFor`; copy via `handleCopyKey`; Shift+Enter composition guard; clear by `e.code` |
+| `public/js/ui/hotkeys.js` | marked fork lines: Meta folds into Ctrl on a Mac only; `dispatch` guards (repeat, composition, AltGr); `inTerminal` and `firesFromTextField` (in `fork-keys.js`) in the global listener; copy via `handleCopyKey`; Shift+Enter composition guard; clear by `e.code` |
 | `public/js/ui/terminal-search.js` | `mountTerminalSearch` (also used by side shells), second Ctrl+F, `e.code` match, tooltip |
 | `public/js/ui/{menu,backup-restore}.js` | `menu.js` row `title`; `backup-restore.js` carries `clideck.trimCopyShortcut` |
+| `src/plugin-manager.js` | `start()` calls `migrateShortcutDefaults` (`src/fork/plugin-shortcut-migration.js`) |
+| `public/js/{connection-status,pwa}.js`, `ui/{ui-version,backup-restore}.js` | `reloadApp()` (from `fork-reload.js`) in place of `location.reload()` / `assign`, so the unload prompt skips the app's own reloads |
 | `plugins/{smart-dictation,supertonic}` | default shortcut `Ctrl+Alt+M` / `Ctrl+Alt+R` (manifest, client fallback, README) |
 
 ## Antigravity resume

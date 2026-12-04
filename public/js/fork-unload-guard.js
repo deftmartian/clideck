@@ -4,6 +4,7 @@
 // separate and keeps working.
 import { store } from "./store.js";
 import { isDesktop } from "./ui/desktop.js";
+import { unloadGuardSkipped } from "./fork-reload.js";
 
 export function hasLiveSessions() {
   for (const session of store.sessions.values()) if (session && session.live !== false && !session.closed) return true;
@@ -13,7 +14,7 @@ export function hasLiveSessions() {
 export function initUnloadGuard() {
   if (typeof window === "undefined" || !window.addEventListener) return;
   window.addEventListener("beforeunload", (event) => {
-    if (isDesktop() || !hasLiveSessions()) return;   // the desktop shell owns its own close handling
+    if (isDesktop() || unloadGuardSkipped() || !hasLiveSessions()) return;   // the desktop shell owns its close handling; the app's own reloads skip the prompt
     event.preventDefault();
     event.returnValue = "";
   });

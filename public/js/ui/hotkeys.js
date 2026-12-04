@@ -10,7 +10,7 @@ import { userInputFrame } from "./user-activity.js";
 import { toast } from "./toast.js";
 import { store } from "../store.js";
 import { handleTerminalKey } from "./prompts.js";
-import { handleCopyKey, isAltGraph, isComposingKey } from "../fork-keys.js";   // fork
+import { handleCopyKey, isAltGraph, isComposingKey, inTerminal, firesFromTextField } from "../fork-keys.js";   // fork
 
 const registry = new Map();                 // normalized combo → { pluginId, callback }
 const MAX_OSC52_BYTES = 512 * 1024;
@@ -83,45 +83,25 @@ function normalizeCombo(combo) {
   sorted.push(key);
   return sorted.join("+");
 }
-function isRecorder(t) { return !!t && !!(t.closest && t.closest("[data-hotkey-recorder]")); }
-function isInput(t) { return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable || isRecorder(t)); }
-// Fork: terminals (the main one and side shells) run their own key pipeline, which dispatches in its own order.
-function inTerminal(t) { return !!t && !!(t.closest && t.closest(".xterm")); }
-// Chords the code editor and text fields own. A registered hotkey never takes these, whatever the plugin asked for.
-const EDITING_LETTERS = new Set(["KeyA", "KeyC", "KeyV", "KeyX", "KeyZ", "KeyY", "KeyS", "KeyF", "KeyH", "KeyG", "KeyD"]);
-// Fork: from a text field only a chord with a modifier, or a function key, may fire; typing keys never do.
-function firesFromInput(e, norm) {
-  if (isRecorder(e.target)) return false;
-  const ctrl = e.ctrlKey || (IS_MAC && e.metaKey), meta = !IS_MAC && e.metaKey;
-  if (!ctrl && !e.altKey && !meta && !isFunctionKey(hotkeyCodeFromEvent(e))) return false;
-  if (IS_MAC && e.altKey && !ctrl && !isFunctionKey(hotkeyCodeFromEvent(e))) return false;   // Option+letter types a character
-  if (/^Ctrl(\+Shift)?\+/.test(norm) && !norm.includes("Alt") && EDITING_LETTERS.has(norm.split("+").pop())) return false;
-  return true;
-}
-// A held key must not fire again, a composition or AltGr keystroke is text, not a chord.
-function dispatch(e, allowed) {
+function isInput(t) { return !!t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable || (t.closest && t.closest("[data-hotkey-recorder]"))); }
+// A held key must not fire again, a composition or AltGr keystroke is text, not a chord (fork).
+function dispatch(e) {
   if (isComposingKey(e) || isAltGraph(e)) return true;
-  const norm = normalizeEvent(e), entry = registry.get(norm);
-  if (!entry || (allowed && !allowed.has(entry.pluginId))) return true;
-  if (e.repeat) { e.preventDefault(); e.stopPropagation(); return false; }   // swallowed (a held F5 must not reload), never re-fired
+  const entry = registry.get(normalizeEvent(e));
+  if (!entry) return true;
   e.preventDefault(); e.stopPropagation();
-  entry.callback(e);
+  if (!e.repeat) entry.callback(e);   // fork: a held key is swallowed (a held F5 must not reload), never re-fired
   return false;
-}
-// Fork: lets a side shell fire only the hotkeys of the named plugins (the dictation key), not the whole registry.
-// Returns false when the key was handled.
-export function dispatchHotkeyFor(e, pluginIds) {
-  if (!e || e.type !== "keydown" || !firesFromInput(e, normalizeEvent(e))) return true;
-  return dispatch(e, new Set(pluginIds));
 }
 
 // Catch registered combos OUTSIDE a terminal, always letting a bare Ctrl+K pass (shell). Fork: text fields are no
-// longer skipped outright, so the dictation key works in the code editor, the composer and the search bar.
+// longer skipped outright, so the dictation key works in the code editor, the composer and the search bar; the
+// terminals (main and side shells) run their own pipeline.
 if (typeof document !== "undefined" && document.addEventListener) {
   document.addEventListener("keydown", (e) => {
     if (inTerminal(e.target)) return;
     if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.code === "KeyK") return;
-    if (isInput(e.target) && !firesFromInput(e, normalizeEvent(e))) return;
+    if (isInput(e.target) && !firesFromTextField(e, normalizeEvent(e), hotkeyCodeFromEvent(e))) return;
     dispatch(e);
   }, true);
 }

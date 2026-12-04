@@ -116,10 +116,10 @@ ok("Ctrl+C copies, clears, and the second Ctrl+C is ^C", sideKey({ ctrlKey: true
 let dictations = 0, readAloud = 0;
 hotkeys.registerHotkey("smart-dictation", "Ctrl+Alt+KeyM", () => { dictations++; });
 hotkeys.registerHotkey("supertonic", "Ctrl+Alt+KeyR", () => { readAloud++; });
-ok("the dictation key fires from a side shell", sideKey({ ctrlKey: true, altKey: true, code: "KeyM", key: "m" }).accepted === false && dictations === 1);
-ok("a held dictation key does not toggle again", sideKey({ ctrlKey: true, altKey: true, code: "KeyM", key: "m", repeat: true }).accepted === false && dictations === 1);
-ok("another plugin's hotkey stays out of a side shell", sideKey({ ctrlKey: true, altKey: true, code: "KeyR", key: "r" }).accepted === true && readAloud === 0);
-ok("plain typing is left to the shell", sideKey({ key: "m", code: "KeyM" }).accepted === true && dictations === 1);
+// Dictation types into the agent terminal's draft, so from a side shell it would land in the wrong place: no plugin
+// hotkey fires here, and the chord goes to the shell like any other key.
+ok("no plugin hotkey fires from a side shell, and its chord is not swallowed", sideKey({ ctrlKey: true, altKey: true, code: "KeyM", key: "m" }).accepted === true && dictations === 0 && sideKey({ ctrlKey: true, altKey: true, code: "KeyR", key: "r" }).accepted === true && readAloud === 0);
+ok("plain typing is left to the shell", sideKey({ key: "m", code: "KeyM" }).accepted === true);
 const sideBar = shellNode._walk().find((n) => n._cls.has("term-search"));
 ok("the shell has its own search bar, hidden at first", !!sideBar && sideBar.hidden === true);
 dom.docFire("keydown", { type: "keydown", ctrlKey: true, code: "KeyF", key: "f", target: terms[0].textarea, preventDefault() {}, stopImmediatePropagation() {} });
