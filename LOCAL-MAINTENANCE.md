@@ -24,6 +24,44 @@ Always commit `public/`: a package cannot restore client sources or tests.
 
 ## Releases
 
+### 2.7.0-fork.13
+
+- **Code view: syntax-highlighted previews and in-place editing.** Previews of
+  source files (`clideck show foo.py`, files opened from Files) render with
+  CodeMirror 6 and a designed palette that follows the app theme through CSS
+  variables. Languages come from `@codemirror/language-data` with tag patches
+  (Go, JS/TS/TSX, Python, Rust, CSS, YAML, SQL) and our own tokenizers for
+  Dockerfile and shell (`tools/code-dockerfile.js`, `tools/code-shell.js`).
+  Edit turns on editing with `Ctrl+S` save, find (`Ctrl+F`) and find and
+  replace (`Ctrl+H`, Replace All) with a "3 of 7" counter, and a line-wrap
+  toggle. Saves go through `POST /api/content/<id>/save` with a SHA-256
+  revision check: an outside change shows a Reload / Keep mine banner, a
+  dirty tab asks before closing, and unsaved text is offered back in Files'
+  recovery window. Mixed line endings, non-UTF-8, over 1 MiB and inline
+  previews stay read-only. A toolbar click returns focus to the editor, and
+  `Ctrl/Cmd+S` saves from the toolbar too. See "Code view and editing".
+- **Bundle.** CodeMirror is a separate lazily loaded, code-split bundle
+  (`dist/public/vendor/code/`): `core.js` 80,562 B, 125 hashed language chunks
+  of 1.57 MB together (largest 330 KB, median about 4 KB), fetched only when a
+  file of that language is shown. The main app bundle is unchanged apart from
+  the small viewer module. Fallbacks to the old plain text view: the bundle
+  fails to load, no language matches, a line over 10,000 characters, or over
+  5 MiB.
+- **Unknown-extension text files** shown by an agent (`clideck show tool.py`
+  without `--kind text`) now preview as text when they pass the UTF-8 sniff.
+- **DOMPurify 3.5.1.** `npm audit --omit=dev` flagged high-severity IN_PLACE
+  advisories in mermaid's transitive dompurify 3.4.15 (also in fork.12). The
+  lockfile now pins 3.5.1, inside mermaid's range. KaTeX's low-severity
+  advisory needs mermaid 12 (semver major) and is left for its own change.
+- **Open risks.** The terminal WebSocket is unauthenticated, so the save
+  routes' same-origin and loopback checks do not stop another local process;
+  The maintainer decided to skip whole-client auth because CliDeck runs on localhost
+  only. The save routes carry no write token for the same reason. A
+  time-of-check/time-of-use window exists on directory components during a
+  save. The fixed "Auto layout" select overlaps the editor's bottom-right
+  corner (the editor pads 56px; moving the control is a follow-up). Phones
+  are untested.
+
 ### 2.7.0-fork.12
 
 - **Side shells you can find.** A session with nothing open beside its
@@ -378,6 +416,10 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
   so the viewer exposes the whole text as `node._readText`; `content-dock.js`
   `documentIndex` uses it (no DOM walk), and `codeReadAlong` marks the cue with
   a CodeMirror decoration and scrolls to it instead of a DOM range.
+- *Shortcuts.* `Ctrl+F` find, `Ctrl+H` find and replace (while editing),
+  `Ctrl/Cmd+S` save (anywhere in the viewer or its toolbar while editing),
+  `Tab` indents (editing), `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo, `Esc`
+  closes the find panel. The wrap toggle is remembered per browser.
 - *Keys.* The editor stays `contenteditable` (read-only through
   `EditorState.readOnly`), so the global hotkey handler (`isInput`) skips it and
   the terminal search only acts inside the terminal; `Ctrl+F` opens the
