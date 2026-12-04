@@ -153,6 +153,19 @@ async function resolveFilePath(filePath, kind) {
   return { path, name: basename(path), ...type };
 }
 
+// UTF-8 sniff for the text fallback: binary or oversized files are refused with the usual content errors.
+async function sniffText(path) {
+  try {
+    await readText(path);
+  } catch (readError) {
+    throw new ContentError(
+      readError.code || 'unsupported_type',
+      readError.message,
+      readError.code === 'too_large' ? 413 : 415,
+    );
+  }
+}
+
 async function resolveContentPath(cwd, filePath, kind) {
   validateFilePath(filePath);
   let root;
@@ -212,7 +225,15 @@ class ContentStore {
   }
 
   async addFile(sessionId, cwd, filePath, kind) {
-    const content = await resolveContentPath(cwd, filePath, kind);
+    let content;
+    try { content = await resolveContentPath(cwd, filePath, kind); }
+    catch (error) {
+      // Fork: an unknown extension shows as text when the file is UTF-8 (same check as addOpenFile), so
+      // `clideck show foo.py` works without --kind. An explicit --kind is never second-guessed.
+      if (error.code !== 'unsupported_type' || requestedKind(kind)) throw error;
+      content = await resolveContentPath(cwd, filePath, 'text');
+      await sniffText(content.path);
+    }
     return this.store(sessionId, { ...content, cwd, source: 'file' });
   }
 
@@ -223,15 +244,7 @@ class ContentStore {
       if (error.code !== 'unsupported_type') throw error;
       content = await resolveFilePath(filePath, 'text');
       // User-opened source/extensionless files may use the text viewer; reject binary/large fallbacks.
-      try {
-        await readText(content.path);
-      } catch (readError) {
-        throw new ContentError(
-          readError.code || 'unsupported_type',
-          readError.message,
-          readError.code === 'too_large' ? 413 : 415,
-        );
-      }
+      await sniffText(content.path);
     }
     return this.store(sessionId, { ...content, source: 'file', scope: 'user' });
   }

@@ -19,6 +19,13 @@ async function buildClient(output = resolve(__dirname, '../dist/public')) {
     bundle:true, format:'esm', target:'es2020', minify:true, metafile:true,
     outdir:join(output,'build'), entryNames:'app-[hash]', write:true,
   });
+  // Fork: the code view (CodeMirror) is a separate, lazily imported, code-split bundle: core.js plus one chunk per
+  // language pack. Nothing in the main bundle references it by specifier (public/js/fork-code-view.js imports its URL).
+  await build({
+    entryPoints:[resolve(__dirname,'code-editor-entry.js')],
+    bundle:true, format:'esm', splitting:true, target:'es2020', minify:true,
+    outdir:join(output,'vendor','code'), entryNames:'core', chunkNames:'chunk-[hash]', write:true,
+  });
   const script = Object.keys(result.metafile.outputs).find(path=>path.endsWith('.js'));
   let html=readFileSync(join(output,'index.html'),'utf8');
   html=html.replace('<script src="/vendor/xterm.js"></script>','').replace(/<script type="module" src="\/js\/app.js"><\/script>/,`<script type="module" src="/build/${script.split('/').at(-1)}"></script>`);

@@ -1,0 +1,16 @@
+/* Code view (public/js/fork-code-view.js): CodeMirror in a tab body. Syntax colours are variables so a light/dark
+   switch repaints through CSS alone; the editor's own chrome (tools/code-editor-entry.js) reads the app tokens. */
+:root {
+  --syn-keyword:#e8946f; --syn-string:#86c79a; --syn-number:#e6b85c; --syn-comment:#8a8e99; --syn-function:#7fb2ea;
+  --syn-type:#c9a5ea; --syn-attr:#e6b85c; --syn-tag:#e57f7f; --syn-punct:#a1a4ad;
+}
+:root[data-theme="light"] {
+  --syn-keyword:#a8421f; --syn-string:#2b7048; --syn-number:#85560a; --syn-comment:#686c75; --syn-function:#1f5fa8;
+  --syn-type:#7a3fa8; --syn-attr:#85560a; --syn-tag:#a82f2f; --syn-punct:#5c5f66;
+}
+.cd-code { display:flex; flex-direction:column; height:100%; min-height:0; overflow:hidden; background:var(--surface-1); }
+.cv-meta { flex:0 0 auto; display:flex; align-items:center; gap:10px; padding:7px 16px; border-bottom:1px solid var(--border);
+  color:var(--faint); background:var(--bg-side); font:600 9.5px/1.2 var(--mono); letter-spacing:.075em; text-transform:uppercase; }
+.cv-meta .cv-note { margin-left:auto; text-transform:none; letter-spacing:0; font:500 11.5px var(--sans); color:var(--dim); }
+.cv-editor { flex:1 1 auto; min-height:0; }
+.cv-editor .cm-editor { height:100%; }

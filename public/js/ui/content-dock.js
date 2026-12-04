@@ -172,6 +172,12 @@ function normalizeViewerText(value) {
     .replace(/\n{3,}/g, "\n\n").trim().slice(0, MAX_VIEWER_TEXT);
 }
 function documentIndex(item) {
+  // Fork: the code view (fork-code-view.js) renders only the lines on screen, so it hands over the whole text
+  // instead; there are no DOM nodes to map back to, hence no parts (and no read-along highlight, see below).
+  if (item && item.kind === "text" && item.node && typeof item.node._readText === "function") {
+    const { text, at, truncated } = normalizeWithMap(item.node._readText());
+    return { root: item.node, text, at, parts: [], truncated };
+  }
   return docTextIndex(item && item.node && item.kind === "markdown" ? item.node.querySelector?.(".md-view")
     : item && item.node && item.kind === "text" ? item.node.querySelector?.(".ct-text-body") : null);
 }
@@ -364,6 +370,30 @@ function previewReadAlong(item, meta) {
     dispose() { post({ ck: "clear" }); },
   };
 }
+// Fork: the code view's document is one string, and `index.at` maps the reduced text straight to offsets in it,
+// so the cue is marked by a CodeMirror decoration (and scrolled into view) instead of a DOM range.
+function codeReadAlong(item, meta, index, page, base, source) {
+  const view = item.node._codeView;
+  if (!view || typeof view.mark !== "function") return null;
+  const spans = meta.cues.map((cue) => {
+    let from = -1, to = -1;
+    for (let i = cue.textStart; i < cue.textEnd; i++) { const at = source.to[i]; if (at < 0) continue; if (from < 0) from = at; to = at; }
+    const start = from < 0 ? undefined : page.at[base + from], end = from < 0 ? undefined : page.at[base + to];
+    return start === undefined || end === undefined ? null : [index.at[start], index.at[end] + 1];
+  });
+  if (!spans.some(Boolean)) return null;
+  const clear = () => { try { view.mark(null); } catch {} };
+  return {
+    show(cue) {
+      clear();
+      const current = visibleItem(meta.contentId);
+      if (!current || current.id !== meta.contentId || store.activeId !== meta.sessionId) return;
+      const span = spans[cue];
+      if (span) { try { view.mark(span[0], span[1]); } catch {} }
+    },
+    clear, dispose: clear,
+  };
+}
 function viewerReadAlong(meta) {
   if (typeof Highlight !== "function" || typeof CSS === "undefined" || !CSS.highlights) return null;
   const item = visibleItem(meta.contentId);
@@ -391,6 +421,7 @@ function viewerReadAlong(meta) {
     if (first >= 0 && first === page.text.lastIndexOf(source.text)) base = first;   // unique, or nothing
   }
   if (base < 0) return null;
+  if (typeof item.node._readText === "function") return codeReadAlong(item, meta, index, page, base, source);   // fork
 
   // reduced page index -> the character it came from -> the node holding it
   const nodeAt = (reduced) => {

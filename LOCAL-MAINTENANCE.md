@@ -332,6 +332,47 @@ StopCancelled and the `idle_prompt` Notification) but not the port. The Stop
 helper must exit 0. Stale prompt IDs and subagent events are ignored. Set
 `[ui] page_flip_on_send = false` in Grok's `config.toml` by hand.
 
+**Code view and editing.** Previews of source files are syntax-highlighted
+with CodeMirror 6 (line numbers, active line, in-editor `Ctrl+F` search,
+read-only). Files: `public/js/fork-code-view.js` (the viewer and its
+fallbacks), `tools/code-editor-entry.js` (the bundle entry),
+`public/css/fork-code-view.css` (the `--syn-*` token colours for dark and
+light; the editor's own chrome reads the app's CSS variables, so a theme switch
+repaints with no re-render). `tools/build-client.js` builds the entry as a
+second, code-split esbuild bundle into `dist/public/vendor/code/` (`core.js`
+plus one hashed `chunk-*.js` per language pack, fetched only when a file of
+that language is shown; chunks are served `immutable`). The packages are
+`devDependencies`, bundled at build, so the package carries no `node_modules`
+for them, and `check:client` stays deterministic. Nothing under `public/js`
+imports them, so the fake-DOM tests run without the bundle; the viewer imports
+`/vendor/code/core.js` by URL, with a test seam (`__setCodeBundleLoader`).
+- *Which files.* `fork-code-view.js` re-registers the core `text` viewer
+  (`registerCoreViewer` replaces a kind). A name ending `.txt` or `.log`, and
+  every other kind (JSON, CSV, markdown, diff), keeps its existing viewer. Any
+  other name loads the bundle and uses the code view when
+  `LanguageDescription.matchFilename` knows it, so `--stdin --kind text --name
+  foo.py` highlights too.
+- *Server.* `clideck show foo.py` no longer needs `--kind text`: an agent-shown
+  file with an unknown extension is shown as `text` when it passes the UTF-8
+  sniff `addOpenFile` already used (`sniffText` in `src/content-store.js`);
+  binary content is still refused (415) and over 1 MiB too (413). An explicit
+  `--kind` is never second-guessed, and the session-cwd confinement is
+  unchanged.
+- *Fallbacks* to the core `renderText` (exactly the old view): the bundle or a
+  language chunk fails to load (offline, a 404, an engine without
+  `dist/public`), no language matches, any line is over 10,000 characters, or
+  the file is over 5 MiB (`LIMITS` in `fork-code-view.js`).
+- *Read-along and "read this tab".* CodeMirror renders only the visible lines,
+  so the viewer exposes the whole text as `node._readText`; `content-dock.js`
+  `documentIndex` uses it (no DOM walk), and `codeReadAlong` marks the cue with
+  a CodeMirror decoration and scrolls to it instead of a DOM range.
+- *Keys.* The editor stays `contenteditable` (read-only through
+  `EditorState.readOnly`), so the global hotkey handler (`isInput`) skips it and
+  the terminal search only acts inside the terminal; `Ctrl+F` opens the
+  editor's own search.
+- *Offline CSP.* Same-origin scripts only; the browser lane replays the
+  `CLIDECK_OFFLINE` CSP over the page to prove nothing is blocked.
+
 **Security.** Session backup/restore, Files download, content and the Ask agent
 listing check Host against DNS rebinding (`allowLocalHost`). Claude, Codex and
 Grok hooks must carry the session's launch token (`X-Clideck-Launch`), so hooks
@@ -420,16 +461,17 @@ conflict but must follow upstream API changes.
 | `src/control.js` | transport messages; 500×300 bounds; attachment `frames`/`paths` |
 | `src/cli.js`, `ask.js` | usage; `--interrupt-existing`; `show --split`; one-line dispatch to `src/fork/cli.js`; cancelled/failed turns end the ask |
 | `src/claude-{provider,settings,hook}.js` | `--session-id`, hook token, extra hooks, status line |
-| `src/pty.js`, `static.js`, `updates.js`, `update-install.js`, `content-store.js` | env stripping; `dist/public` and br/gzip; local update policy; offline state and CSP |
+| `src/pty.js`, `static.js`, `updates.js`, `update-install.js`, `content-store.js` | env stripping; `dist/public` and br/gzip; local update policy; offline state and CSP; `content-store.js` unknown-extension text fallback (`sniffText`); `static.js` immutable `vendor/code/chunk-*` |
 | `src/context-usage.js`, `agent-session-guide.js`, `security.js` | Codex model from transcript metadata; worker guidance and 7 KiB; `--split` sentence; allowed origins |
 | `public/js/ws.js` | `fork-v6`, connection status, attachment input, offline queue; the inventory event goes to `resumeTerminal` (slot features); `setEventInterceptor` hook (side shells) |
 | `public/js/ui/{terminal,drop}.js` | renderer, stream, reply filter, fit before subscribe (reports an unmeasurable pane and forgets its last size); drops to the tray, never from a side shell |
 | `src/backup.js` | side shells left out of backups and restores |
-| `public/js/ui/content-dock.js` | reset keeps Files (per-group `pruneEntry`); tab groups: `import * as groups from "../fork-groups.js"`, `renderDock` loops groups, `newEntry()` with `activeId` accessor, `placeTab` in `presentInDock`, `visibleItem` for read-along and viewer text, per-strip toolbars and reveal, group menu rows and group-scoped close, neighbour per group in `dropLocally`, drop over several strips (`armDropStrips`/`hitDropStrip`), `#pane-tabs` reorder routed through `groups.reorder` with `escape: escapeTabDrag`; `openWorkspaceTab` honours `background` (placed on arrival) and `beforeClose`, `dropWorkspaceTab`, the side-shell icon, `afterRender` |
+| `public/js/ui/content-dock.js` | code view: `documentIndex` reads `node._readText`, `codeReadAlong`; reset keeps Files (per-group `pruneEntry`); tab groups: `import * as groups from "../fork-groups.js"`, `renderDock` loops groups, `newEntry()` with `activeId` accessor, `placeTab` in `presentInDock`, `visibleItem` for read-along and viewer text, per-strip toolbars and reveal, group menu rows and group-scoped close, neighbour per group in `dropLocally`, drop over several strips (`armDropStrips`/`hitDropStrip`), `#pane-tabs` reorder routed through `groups.reorder` with `escape: escapeTabDrag`; `openWorkspaceTab` honours `background` (placed on arrival) and `beforeClose`, `dropWorkspaceTab`, the side-shell icon, `afterRender` |
 | `src/session-agents.js` | side shells left out of `clideck agents` |
 | `public/js/ui/tab-drag.js` | ~90 changed lines vs upstream: `escape` callback (24 px side/up, 8 px down on downward pulls, 24 px during horizontal reorders), vertical start for mouse/pen only (never touch), lone-tab start for mouse/pen, window-level pointer/blur + `lostpointercapture` cleanup and detached-tab `edgeScroll` guard |
 | `public/js/ui/plugin-composition.js` | `registerShowTerminal` |
 | `public/js/app.js` | `initFork()` only |
+| `tools/build-client.js`, `public/index.html`, `public/js/fork-init.js` | code view: the second (code-split) esbuild bundle into `vendor/code/`; the `fork-code-view.css` link; `initCodeView()` |
 | `public/js/notify.js`, `ui/session-menu.js` | `canAlertSession()` suppresses idle sound/browser alerts (and hides Mute) for plain shells and non-agent custom commands |
 | `public/js/ui/settings.js` | the "Agent previews" row (`placementSettingRow` from `fork-groups.js`) |
 

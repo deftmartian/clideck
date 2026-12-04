@@ -38,15 +38,15 @@
     "test:backend": "node --test test/*.test.js test/fork/*.test.js",
     "build:client": "node tools/build-client.js",
     "prepack": "npm run build:client",
-    "test:browser:fork": "node test-ui/xterm-replies-browser.mjs && node test-ui/xterm-scroll-browser.mjs && node test-ui/fork-integration-browser.mjs && node test-ui/draft-integration-browser.mjs && node test-ui/terminal-cursor-browser.mjs && node test-ui/groups-browser.mjs && node test-ui/side-shells-browser.mjs",
+    "test:browser:fork": "node test-ui/xterm-replies-browser.mjs && node test-ui/xterm-scroll-browser.mjs && node test-ui/fork-integration-browser.mjs && node test-ui/code-view-browser.mjs && node test-ui/draft-integration-browser.mjs && node test-ui/terminal-cursor-browser.mjs && node test-ui/groups-browser.mjs && node test-ui/side-shells-browser.mjs",
     "check:client": "node tools/check-client.js",
     "test:browser:mobile": "node test-ui/mobile-restoration-browser.mjs",
     "test:ui": "node tools/run-ui-tests.js"
   },
   "dependencies": {
     "@xterm/addon-serialize": "0.15.0-beta.301",
-    "@xterm/addon-webgl": "0.20.0-beta.300",
     "@xterm/addon-unicode11": "0.10.0-beta.301",
+    "@xterm/addon-webgl": "0.20.0-beta.300",
     "@xterm/headless": "6.1.0-beta.303",
     "@xterm/xterm": "6.1.0-beta.304",
     "mermaid": "^11.16.0",
@@ -67,6 +67,13 @@
     "url": "https://github.com/rustykuntz/clideck/issues"
   },
   "devDependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/language-data": "6.5.2",
+    "@codemirror/search": "6.7.3",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.2",
+    "@lezer/highlight": "1.2.5",
     "esbuild": "0.28.2",
     "playwright-core": "1.61.1"
   },

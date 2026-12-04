@@ -158,3 +158,36 @@ test('oversized CSV files are refused on open and rechecked after growth', async
   await assert.rejects(content.addOpenFile('other-session', path), /CSV preview exceeds/);
   assert.equal(await content.getServable(file.contentId), null);
 });
+
+test('fork: agent-shown files with an unknown extension show as text only when they are UTF-8 text', async (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'clideck-text-fallback-'));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(join(cwd, 'tool.py'), 'print("hi")\n');
+  writeFileSync(join(cwd, 'Makefile'), 'all:\n\ttrue\n');
+  writeFileSync(join(cwd, 'blob.bin'), Buffer.from([0x50, 0x00, 0xff, 0x4b]));
+  writeFileSync(join(cwd, 'latin.dat'), Buffer.from([0x63, 0x61, 0x66, 0xe9]));
+  writeFileSync(join(cwd, 'big.src'), 'x'.repeat(1024 * 1024 + 1));
+  const outside = mkdtempSync(join(tmpdir(), 'clideck-text-outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  writeFileSync(join(outside, 'leak.py'), 'secret\n');
+  const content = new ContentStore({});
+
+  const py = await content.addFile('s', cwd, join(cwd, 'tool.py'));
+  assert.equal(py.kind, 'text');
+  assert.equal(py.name, 'tool.py');
+  assert.equal((await content.addFile('s', cwd, join(cwd, 'Makefile'))).kind, 'text');
+  const served = await content.getServable(py.contentId);
+  assert.equal(served.kind, 'text');
+  assert.equal(served.mime, 'text/plain');
+
+  await assert.rejects(content.addFile('s', cwd, join(cwd, 'blob.bin')), { code: 'not_text', status: 415 });
+  await assert.rejects(content.addFile('s', cwd, join(cwd, 'latin.dat')), { code: 'not_text', status: 415 });
+  await assert.rejects(content.addFile('s', cwd, join(cwd, 'big.src')), { code: 'too_large', status: 413 });
+  // Confinement is unchanged, and an explicit kind is never second-guessed.
+  await assert.rejects(content.addFile('s', cwd, join(outside, 'leak.py')), { code: 'outside_scope', status: 403 });
+  await assert.rejects(content.addFile('s', cwd, join(cwd, 'tool.py'), 'chart'), { code: 'unsupported_type' });
+  assert.equal((await content.addFile('s', cwd, join(cwd, 'blob.bin'), 'text')).kind, 'text');
+  // Known extensions keep their viewers.
+  writeFileSync(join(cwd, 'notes.txt'), 'hi');
+  assert.equal((await content.addFile('s', cwd, join(cwd, 'notes.txt'))).kind, 'text');
+});
