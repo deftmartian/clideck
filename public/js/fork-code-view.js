@@ -81,7 +81,7 @@ function attachEditing(item, controller, ui, text) {
   let wrapped = wrapPref();
   const paintWrap = () => { wrapButton.setAttribute("aria-pressed", String(wrapped)); wrapButton.classList.toggle("on", wrapped); wrapButton.title = wrapped ? "Line wrap: on" : "Line wrap: off"; wrapButton.setAttribute("aria-label", wrapButton.title); };
   paintWrap();
-  wrapButton.addEventListener("click", () => { wrapped = !wrapped; saveWrapPref(wrapped); controller.setWrap(wrapped); paintWrap(); });
+  wrapButton.addEventListener("click", () => { wrapped = !wrapped; saveWrapPref(wrapped); controller.setWrap(wrapped); paintWrap(); controller.focus(); });
   tools.append(wrapButton, editButton, saveButton);
   host._viewerTools = tools;
 
@@ -165,8 +165,17 @@ function attachEditing(item, controller, ui, text) {
     controller.setEditable(false); editing = false; hideBanner(); flash = null; item.dirty = false;
     paint(); repaintDock();
   }
-  editButton.addEventListener("click", () => { if (!editButton.disabled) (editing ? stopEditing() : startEditing()); });
-  saveButton.addEventListener("click", () => { save(); });
+  // Toolbar clicks hand focus back to the editor (a focused button would let Ctrl+S reach the browser's Save Page).
+  editButton.addEventListener("click", () => { if (editButton.disabled) return; if (editing) { stopEditing(); controller.focus(); } else startEditing(); });   // startEditing focuses the editor itself
+  saveButton.addEventListener("click", () => { save(); controller.focus(); });
+  // Belt and braces: while editing, Ctrl/Cmd+S saves wherever focus is inside the viewer (the editor's own keymap
+  // handles it first and marks the event prevented).
+  const onSaveKey = (event) => {
+    if (event.defaultPrevented || !editing || !(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== "s") return;
+    event.preventDefault(); save();
+  };
+  host.addEventListener("keydown", onSaveKey);
+  tools.addEventListener("keydown", onSaveKey);   // the toolbar lives in the dock header, outside the viewer node
 
   async function save() {
     if (!editing || busy || disposed || !dirty()) return;
@@ -219,6 +228,7 @@ function attachEditing(item, controller, ui, text) {
   return {
     dispose() {
       disposed = true;
+      host.removeEventListener("keydown", onSaveKey); tools.removeEventListener("keydown", onSaveKey);
       window.removeEventListener("focus", onFocus); window.removeEventListener("beforeunload", beforeUnload);
       document.removeEventListener("visibilitychange", onVisible);
       if (observer) observer.disconnect();

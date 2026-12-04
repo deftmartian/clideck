@@ -247,6 +247,26 @@ try {
   await page.keyboard.press('Control+s');
   await tab('editme.py').locator('.cd-tab-dirty').waitFor({ state: 'detached' });
   assert.equal(readFileSync(editPath, 'utf8'), 'a = 1\nb = 2\nc = 3\nd = 4 # outside\ne = 5\n', 'Keep mine then Save overwrites');
+  // Toolbar clicks return focus to the editor, so Ctrl+S saves instead of reaching the browser's Save Page.
+  await page.evaluate(() => { window.__saveKeys = []; window.addEventListener('keydown', (e) => { if (e.key === 's' && e.ctrlKey) window.__saveKeys.push(e.defaultPrevented); }); });
+  await page.locator(`${doc} .cm-content`).click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type('g = 7\n');
+  await tab('editme.py').locator('.cd-tab-dirty').waitFor();
+  await page.locator('.cv-wrap').click();
+  await page.keyboard.press('Control+s');
+  await tab('editme.py').locator('.cd-tab-dirty').waitFor({ state: 'detached' });
+  assert.ok(readFileSync(editPath, 'utf8').includes('g = 7'), 'Ctrl+S after clicking Wrap saved');
+  await page.locator('.cv-wrap').click();   // wrap back to its stored default
+  // ... and with focus left on a toolbar button, the viewer-level handler still saves.
+  await page.locator(`${doc} .cm-content`).click();
+  await page.keyboard.type('h = 8\n');
+  await tab('editme.py').locator('.cd-tab-dirty').waitFor();
+  await page.evaluate(() => document.querySelector('.cv-wrap').focus());
+  await page.keyboard.press('Control+s');
+  await tab('editme.py').locator('.cd-tab-dirty').waitFor({ state: 'detached' });
+  assert.ok(readFileSync(editPath, 'utf8').includes('h = 8'), 'Ctrl+S with a toolbar button focused saved');
+  assert.ok((await page.evaluate(() => window.__saveKeys)).every(Boolean), 'the browser Save Page default was always prevented');
   // Dirty again, then try to close: Cancel keeps the tab, OK closes it.
   await page.locator(`${doc} .cm-content`).click();
   await page.keyboard.type('f = 6\n');
