@@ -20,6 +20,7 @@ import { actionIcon, isNamedIcon } from "./action-icon.js";
 import { realtimeMediaOwner } from "./plugin-media.js";
 import { backupControls, isRestoreOpen, isBackupBusy } from "./backup-restore.js";
 import { isDesktop, desktop, desktopState } from "./desktop.js";
+import { setTrimCopyShortcut, trimCopyShortcut, TRIM_COPY_DEFAULT } from "../fork-keys.js";   // fork
 import { hotkeyComboFromEvent, hotkeyConflict, hotkeyCodeFromEvent, isFunctionKey, ctrlVPasteEnabled } from "./hotkeys.js";
 import { placementSettingRow } from "../fork-groups.js";
 
@@ -244,6 +245,14 @@ function renderGeneral() {
   });
   paste.querySelector("[role=switch]").setAttribute("aria-label", "Paste with Ctrl+V");
   beh.append(paste);
+  // Fork: Trim & Copy is a core binding, remappable here (stored per browser, like Ctrl+V paste).
+  const trimRow = h("div", "plg-setting"), trimLabel = h("label", "plg-setting-label");
+  trimLabel.append(h("span", null, "Trim & Copy shortcut"), h("small", null, "Copies the terminal selection without its padding. Default " + shortcutText(TRIM_COPY_DEFAULT) + "."));
+  trimLabel.setAttribute("for", "");
+  trimRow.append(trimLabel, shortcutControl({ id: "trim-copy" }, { label: "Trim & Copy" }, trimCopyShortcut(), (next) => {
+    if (!setTrimCopyShortcut(next)) import("./toast.js").then(({ toast }) => toast("Could not save this browser setting."));
+  }));
+  beh.append(trimRow);
   beh.append(placementSettingRow());   // fork: where agent previews open (tab groups)
   els.body.append(beh);
 
@@ -1067,6 +1076,7 @@ function shortcutControl(plugin, definition, initial, save) {
     event.preventDefault(); event.stopPropagation();
     if (event.code === "Escape") { recording = false; paint("Recording cancelled"); return; }
     if (/^(?:Control|Meta|Alt|Shift)(?:Left|Right)$/.test(event.code || "")) return;
+    if (event.metaKey && !IS_MAC) { paint("Super is reserved by the desktop; use Control or Alt", true); return; }   // fork
     const hasModifier = event.ctrlKey || event.metaKey || event.altKey;
     // A bare FUNCTION key is allowed; anything else needs a modifier, or the shortcut would swallow ordinary
     // typing. The set and the spelling both come from hotkeys.js, which is what the dispatcher keys the

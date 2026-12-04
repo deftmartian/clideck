@@ -1,6 +1,7 @@
 import { SearchAddon } from "../../vendor/addon-search.mjs";
 import { store } from "../store.js";
 import { h } from "../util.js";
+import { FIXED_CHORDS, withChord } from "../fork-keys.js";   // fork
 
 const LIMIT = 1000;
 const decorations = {
@@ -18,13 +19,20 @@ export function openTerminalSearch() { if (openSearch) openSearch(); }
 export function initTerminalSearch(term) {
   const panel = document.getElementById("term-panel");
   if (!panel) return;
+  const search = mountTerminalSearch(term, panel, { app: true });
+  openSearch = () => { if (!panel.hidden && store.active()) search.open(); };
+}
+
+// Fork: the search bar is mountable on any terminal, so a side shell gets the same one. `app` ties the main
+// terminal's bar to the active session; a side shell's bar lives and dies with its own pane.
+export function mountTerminalSearch(term, panel, { app = false } = {}) {
   let addon = null, timer = null, composing = false;
-  const bar = h("div", "term-search"); bar.hidden = true;
+  const offs = [], bar = h("div", "term-search"); bar.hidden = true;
   bar.setAttribute("role", "search"); bar.setAttribute("aria-label", "Search terminal scrollback");
   const row = h("div", "term-search-row");
   const input = h("input", "term-search-input"); input.type = "text"; input.maxLength = 256;
   input.placeholder = "Find in terminal…"; input.spellcheck = false;
-  input.setAttribute("aria-label", "Find in terminal");
+  input.setAttribute("aria-label", "Find in terminal"); input.title = withChord("Find in terminal", FIXED_CHORDS.search);
   const count = h("span", "term-search-count"); count.setAttribute("role", "status");
   const button = (label, path, click) => {
     const node = h("button", "term-search-button", icon(path)); node.type = "button";
@@ -57,7 +65,6 @@ export function initTerminalSearch(term) {
     addon.dispose(); addon = null; term.clearSelection();
     if (restoreFocus && ownedFocus && !panel.hidden) term.focus();
   }
-  openSearch = () => { if (!panel.hidden && store.active()) open(); };
   function open() {
     if (!addon) {
       addon = new SearchAddon({ highlightLimit: LIMIT }); term.loadAddon(addon);
@@ -75,12 +82,16 @@ export function initTerminalSearch(term) {
   });
   input.addEventListener("compositionstart", () => { composing = true; clearTimeout(timer); });
   input.addEventListener("compositionend", () => { composing = false; find(false, true); });
-  document.addEventListener("keydown", event => {
-    if (event.isComposing || event.keyCode === 229 || composing || panel.hidden || !store.active()) return;
+  const onKey = event => {
+    if (event.isComposing || event.keyCode === 229 || composing || panel.hidden || (app && !store.active())) return;
     const inBar = bar.contains(event.target);
     const inTerminal = term.element?.contains(event.target);
-    const findKey = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f";
-    if (findKey && (inTerminal || inBar)) {
+    const findKey = (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.code === "KeyF";   // fork: physical key
+    if (findKey && inBar && !bar.hidden) {
+      // Fork: a second Ctrl+F in the bar closes it and gives the terminal its ^F (forward-char, vim page-down).
+      event.preventDefault(); event.stopImmediatePropagation(); dismiss(true);
+      if (event.ctrlKey && !event.metaKey && term.input) term.input("\x06");
+    } else if (findKey && (inTerminal || inBar)) {
       event.preventDefault(); event.stopImmediatePropagation(); open();
     } else if (inBar && (event.key === "Escape" || (event.key === "Enter" && !event.ctrlKey && !event.metaKey && !event.altKey))) {
       event.preventDefault(); event.stopImmediatePropagation();
@@ -88,7 +99,16 @@ export function initTerminalSearch(term) {
       else if (event.target === input) find(event.shiftKey);
       else event.target.click();
     }
-  }, true);
-  store.on("active", () => dismiss());
-  store.on("reset", () => dismiss());
+  };
+  document.addEventListener("keydown", onKey, true);
+  offs.push(store.on("active", () => dismiss()), store.on("reset", () => dismiss()));
+  return {
+    open: () => open(),
+    dispose() {
+      document.removeEventListener("keydown", onKey, true);
+      for (const off of offs) { try { off(); } catch {} }
+      clearTimeout(timer); if (addon) { try { addon.dispose(); } catch {} addon = null; }
+      bar.remove();
+    },
+  };
 }

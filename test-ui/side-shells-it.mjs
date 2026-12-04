@@ -22,7 +22,9 @@ globalThis.ResizeObserver = class { constructor(fn) { resizeCallbacks.push(fn); 
 const terms = [];
 class FakeTerminal {
   constructor(options) { this.options = options; this.cols = options.cols; this.rows = options.rows; this.written = []; terms.push(this); this.unicode = {}; }
-  loadAddon() {} open(host) { this.host = host; this.textarea = document.createElement("textarea"); host.appendChild(this.textarea); }
+  loadAddon(a) { try { a.activate?.({ onWriteParsed() { return { dispose() {} }; }, onResize() { return { dispose() {} }; }, buffer: { active: { length: 0 } }, options: {}, element: this.host }); } catch {} }
+  input(data) { this.inputs = [...(this.inputs || []), data]; } clearSelection() { this.selection = ''; } hasSelection() { return !!this.selection; } getSelection() { return this.selection || ''; }
+  open(host) { this.host = this.element = host; this.textarea = document.createElement("textarea"); host.appendChild(this.textarea); }
   attachCustomKeyEventHandler(fn) { this.keyHandler = fn; } onData(fn) { this.dataHandler = fn; }
   write(data, done) { this.written.push(data); done?.(); } resize(cols, rows) { this.cols = cols; this.rows = rows; }
   focus() { document.activeElement = this.textarea; } dispose() { this.disposed = true; }
@@ -36,6 +38,7 @@ const { connectWs } = await import("../public/js/ws.js");
 const { initContentDock, presentInDock } = await import("../public/js/ui/content-dock.js");
 const { configureTerminalStream, resumeTerminal } = await import("../public/js/terminal-stream.js");
 const side = await import("../public/js/fork-side-terminal.js");
+const hotkeys = await import("../public/js/ui/hotkeys.js");
 const { initFiles } = await import("../public/js/ui/files.js");
 const { resolveActions, runAction } = await import("../public/js/ui/action-registry.js");
 const checks = [];
@@ -102,6 +105,28 @@ ok("keys stop at the side shell's host: the agent's drafts and hotkeys never see
 const agentKey = document.createElement("textarea"); termPanel.appendChild(agentKey);
 bubbleFire(agentKey, "keydown", { key: "a" });
 ok("(while the agent terminal's keys still reach the page)", leaked === 1);
+
+// ── keys a side shell shares with the app: copy, search, dictation (and nothing else) ──
+ok("mouse tracking needs Alt here too, like the main terminal", terms[0].options.mouseEventsRequireAlt === true);
+const sideKey = (extra) => { let prevented = false; const accepted = terms[0].keyHandler({ type: "keydown", key: "", code: "", ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, preventDefault() { prevented = true; }, stopPropagation() {}, ...extra }); return { accepted, prevented }; };
+terms[0].selection = "picked";
+const sideCopy = sideKey({ ctrlKey: true, shiftKey: true, code: "KeyC", key: "C" });
+ok("Ctrl+Shift+C copies in a side shell and is cancelled", sideCopy.accepted === false && sideCopy.prevented === true && terms[0].selection === "picked");
+ok("Ctrl+C copies, clears, and the second Ctrl+C is ^C", sideKey({ ctrlKey: true, code: "KeyC", key: "c" }).accepted === false && terms[0].selection === "" && sideKey({ ctrlKey: true, code: "KeyC", key: "c" }).accepted === true);
+let dictations = 0, readAloud = 0;
+hotkeys.registerHotkey("smart-dictation", "Ctrl+Alt+KeyM", () => { dictations++; });
+hotkeys.registerHotkey("supertonic", "Ctrl+Alt+KeyR", () => { readAloud++; });
+ok("the dictation key fires from a side shell", sideKey({ ctrlKey: true, altKey: true, code: "KeyM", key: "m" }).accepted === false && dictations === 1);
+ok("a held dictation key does not toggle again", sideKey({ ctrlKey: true, altKey: true, code: "KeyM", key: "m", repeat: true }).accepted === false && dictations === 1);
+ok("another plugin's hotkey stays out of a side shell", sideKey({ ctrlKey: true, altKey: true, code: "KeyR", key: "r" }).accepted === true && readAloud === 0);
+ok("plain typing is left to the shell", sideKey({ key: "m", code: "KeyM" }).accepted === true && dictations === 1);
+const sideBar = shellNode._walk().find((n) => n._cls.has("term-search"));
+ok("the shell has its own search bar, hidden at first", !!sideBar && sideBar.hidden === true);
+dom.docFire("keydown", { type: "keydown", ctrlKey: true, code: "KeyF", key: "f", target: terms[0].textarea, preventDefault() {}, stopImmediatePropagation() {} });
+ok("Ctrl+F in a side shell opens that shell's search", sideBar.hidden === false);
+const sideInput = sideBar._walk().find((n) => n._cls.has("term-search-input"));
+dom.docFire("keydown", { type: "keydown", ctrlKey: true, code: "KeyF", key: "f", target: sideInput, preventDefault() {}, stopImmediatePropagation() {} });
+ok("a second Ctrl+F closes it and sends ^F to the shell", sideBar.hidden === true && terms[0].inputs.at(-1) === "\x06");
 
 // ── slot mapping follows visibility ──
 presentInDock({ sessionId: "P", contentId: "DOC2", kind: "text", name: "doc2.txt", url: "/content/DOC2" }); await tick();

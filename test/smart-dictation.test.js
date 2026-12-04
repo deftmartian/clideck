@@ -16,7 +16,7 @@ async function grammar() {
   return import(`data:text/javascript;base64,${Buffer.from(source).toString('base64')}`);
 }
 
-test('Dictation keeps its existing plugin identity and ships inert with F4 activation', async (t) => {
+test('Dictation keeps its existing plugin identity and ships inert with Ctrl+Alt+M activation', async (t) => {
   const dataDir = tempDir();
   const manager = new PluginManager({
     dataDir,
@@ -29,7 +29,7 @@ test('Dictation keeps its existing plugin identity and ships inert with F4 activ
   assert.equal(plugin.name, 'Dictation');
   assert.equal(plugin.enabled, false);
   assert.equal(plugin.status, 'disabled');
-  assert.equal(plugin.values.shortcut, 'F4');
+  assert.equal(plugin.values.shortcut, 'Ctrl+Alt+KeyM');
   assert.equal(plugin.values['wake-phrase'], undefined);
   assert.equal(readPluginManifest(PLUGIN_DIR).commands.length, 0);
   assert.equal(require('fs').existsSync(join(dataDir, 'plugin-data/smart-dictation/runtime')), false);

@@ -11,7 +11,7 @@
       "key": "shortcut",
       "label": "Activation shortcut",
       "type": "shortcut",
-      "default": "F4",
+      "default": "Ctrl+Alt+KeyM",
       "description": "Press to start dictating. Press again to paste the text without sending and turn the microphone off."
     },
     {

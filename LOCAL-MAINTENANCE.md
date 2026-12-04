@@ -24,6 +24,64 @@ Always commit `public/`: a package cannot restore client sources or tests.
 
 ## Releases
 
+### Unreleased
+
+Keyboard and mouse handling (`fix/key-bindings`). All of it stays in the fork;
+no upstream PRs. The binding table is in "Fork features" > Shortcuts.
+
+- **Ctrl+Shift+C copies** the terminal selection (main terminal and side
+  shells) and cancels the key; the browser's default was the DevTools picker.
+  It keeps the selection. **Ctrl+C** with a selection copies and now clears it,
+  so a second Ctrl+C sends `^C` (the side shell already did this).
+- **Hotkey dispatcher.** A held key no longer re-fires (it is swallowed, so a
+  held F5 cannot reload); IME composition (`isComposing`, keyCode 229) and
+  AltGr are ignored; Meta counts as Ctrl on a Mac only (on Linux Super+Q no
+  longer triggers a "Ctrl+Q" binding). Shift+Enter and Ctrl+C-copy have the
+  same composition guard. Ctrl+Shift+K and Ctrl+F match the physical key.
+- **Hotkeys fire from text fields.** The code editor, the mobile composer and
+  the search bar no longer swallow registered hotkeys, so dictation works
+  everywhere. Only a chord with Ctrl, Alt or Meta, or a function key, fires
+  from a field; plain typing keys never do, and neither do the editing chords
+  Ctrl+A/C/V/X/Z/Y/S/F/H/G/D. The shortcut recorder stays exempt.
+- **Side shells** gain Ctrl+F search over their own scrollback, the dictation
+  key (only that plugin's hotkey; the others stay with the agent terminal) and
+  `mouseEventsRequireAlt`, like the main terminal.
+- **Ctrl+F** still opens search, but a second Ctrl+F while the search field has
+  focus closes it and sends `^F` to the program (readline forward-char, vim
+  page-down, fzf).
+- **Ctrl+W** is reserved by the browser and cannot be intercepted. The page now
+  asks before it unloads while any session is live (`beforeunload`;
+  `fork-unload-guard.js`). Sessions keep running either way. Not applied in
+  the desktop shell, which owns its close handling. The code view's unsaved
+  edits guard is separate and unchanged.
+- **Defaults moved off bare function keys.** Trim & Copy (was F8) is now
+  remappable (Settings > Behavior, stored per browser as
+  `clideck.trimCopyShortcut`, part of a browser backup) and defaults to
+  `Ctrl+Alt+X`. Dictation (was F4) defaults to `Ctrl+Alt+M`; read selection
+  (was F5) to `Ctrl+Alt+R`. A saved plugin shortcut, including F4 and F5,
+  keeps working: only an untouched setting follows the new default. Trim &
+  Copy had no saved value, so its old F8 needs re-recording once (or set it
+  to F8 in Settings). Why these chords: they sit on the Ctrl+Alt layer the
+  fork already uses; none is bound by GNOME (checked in the `wm`, `shell`,
+  `media-keys` and `mutter` keybinding schemas: only the arrows, Tab, Esc and
+  Delete are taken with Ctrl+Alt), by Firefox or Chromium on Linux, or by
+  CliDeck; Ctrl+Alt+F-keys were avoided because Linux uses them to switch
+  virtual terminals, and Ctrl+Alt+T because many desktops open a terminal
+  there. X, M and R read as scissors, mic and read. Terminal programs rarely
+  bind them (readline has none by default; Emacs uses C-M-x/r only for
+  evaluating and regexp search).
+- **Middle-click closes a document tab** (dock tabs and group tabs, including
+  side shells and the app workspace tab). The Terminal tab and the terminal
+  itself are untouched, so Linux middle-click paste still works.
+- **Tooltips** name the binding, generated from it: Trim & Copy follows a
+  remap; the search field, "Move to new group", "Open a side shell" and a new
+  "Focus next group" tab-menu row show theirs.
+- Behaviour changes to expect: F8, F4 and F5 stop being claimed from terminal
+  programs unless re-recorded; Ctrl+C after a copy is `^C`; a held hotkey acts
+  once; Ctrl+W asks before closing the tab.
+- Not in this change: a central keymap registry, a help overlay, session
+  navigation keys in the browser, phone key-row additions.
+
 ### 2.7.0-fork.14
 
 A security release. No features; upgrade when convenient.
@@ -283,7 +341,7 @@ attachment and the server's acceptance. Codex, Claude Code and Grok get one
 bracketed paste per image, 1700 ms apart (native decoding is asynchronous).
 Enter is always written separately (Codex can swallow one sent with a paste);
 Escape/Ctrl-C cancels pending frames. Clipboard images go to a private 256 MiB
-store with 30-day retention. Trim & Copy is on F8. Files:
+store with 30-day retention. Trim & Copy defaults to `Ctrl+Alt+X` (remappable, see Shortcuts). Files:
 `src/fork/session-methods.js`, `src/fork/clipboard-image*.js`,
 `public/js/ui/{attachments,terminal-draft}.js`.
 
@@ -361,7 +419,10 @@ it is a client-built tab (`workspace:$core/shell:<id>`) beside the terminal
 when the pane has room, else a tab. Its body is its own xterm on a transport
 side slot, held while the tab is visible and released when hidden. Its keys go
 only to the shell and stop at its host, so the agent's hotkeys, draft tray,
-attachments, search, Trim & Copy and mobile composer never see them. Closing a
+attachments, Trim & Copy and mobile composer never see them. Three things are
+shared on purpose: Ctrl+F search (its own `mountTerminalSearch` bar over the
+shell's scrollback), the dictation plugin's hotkey (`dispatchHotkeyFor`, an
+allow-list of one plugin id) and Ctrl/Ctrl+Shift+C copy. Closing a
 busy one asks first. A file dropped on a side shell is not attached anywhere
 (`drop.js`, one guard). An engine stop keeps its tab (`resumable` on the dormant
 snapshot); an exit removes it. A dormant side shell otherwise has no tab yet
@@ -451,7 +512,8 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
   `Tab` indents (editing), `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo, `Esc`
   closes the find panel. The wrap toggle is remembered per browser.
 - *Keys.* The editor stays `contenteditable` (read-only through
-  `EditorState.readOnly`), so the global hotkey handler (`isInput`) skips it and
+  `EditorState.readOnly`), so the global hotkey handler treats it as a text
+  field (modifier chords and function keys only, never the editing chords) and
   the terminal search only acts inside the terminal; `Ctrl+F` opens the
   editor's own search.
 - *Editing.* Read-only by default; the Edit toggle in the tab toolbar reads the
@@ -499,6 +561,53 @@ listing check Host against DNS rebinding (`allowLocalHost`). Claude, Codex and
 Grok hooks must carry the session's launch token (`X-Clideck-Launch`), so hooks
 from an older process are ignored. `CLIDECK_ALLOWED_ORIGINS` lists a reverse
 proxy's exact public origins (comma-separated); Host must still match Origin.
+
+## Shortcuts
+
+One place for every binding the fork knows. `Ctrl` is Cmd on a Mac. Chords are
+matched on the physical key (`e.code`), never with AltGr, and never while an
+IME is composing. Source: `public/js/ui/hotkeys.js` (registry, terminal key
+pipeline), `public/js/fork-keys.js` (chords, copy helper, labels).
+
+| Binding | Action | Scope |
+| --- | --- | --- |
+| `Ctrl+C` | Copy the selection, then clear it; with none, `^C` | agent terminal, side shell |
+| `Ctrl+Shift+C` | Copy the selection (kept); always cancelled | agent terminal, side shell |
+| `Ctrl+V` | Paste, opt-in (Settings > Behavior) | agent terminal |
+| `Ctrl+Shift+V` / middle-click | Browser paste | terminals |
+| `Shift+Enter` | Newline (CSI-u) for Claude Code and Antigravity | agent terminal |
+| `Ctrl+Shift+K` (`Cmd+K` on a Mac) | Clear scrollback | agent terminal |
+| `Ctrl+K` | Passed to the shell as `^K` | agent terminal |
+| `Ctrl+F` | Search scrollback; a second press in the field closes it and sends `^F` | agent terminal, side shell (own bar) |
+| `Enter` / `Shift+Enter` / `Esc` | Next / previous match / close, in the search field | search bar |
+| `Ctrl+Alt+X` | Trim & Copy the terminal selection; remappable, default only | page, agent terminal |
+| `Ctrl+Alt+M` | Dictation toggle (plugin setting, default only) | page, code editor, composer, search field, agent terminal, side shell |
+| `Ctrl+Alt+R` | Read selection aloud (plugin setting, default only) | page, code editor, composer, search field, agent terminal |
+| any plugin shortcut | Plugin action (e.g. emoji picker, unset by default) | page, text fields (modifier chords and function keys only), agent terminal |
+| `Ctrl+Alt+\` | Move the focused tab to a new group | whole window |
+| `Ctrl+Alt+.` | Focus the next group | whole window |
+| ``Ctrl+Alt+` `` | Open a side shell | whole window |
+| `//`, `@@` (double tap) | Prompt / agent-mention picker | agent terminal |
+| `Ctrl+S`, `Ctrl+H`, `Ctrl+F`, `Ctrl+Z`... | The code editor's own keys | code editor |
+| `Ctrl+Enter` | Save a prompt | prompt editor |
+| Middle-click on a tab | Close the tab | document, group, side shell and app tabs |
+| `Alt` + drag | Select text under a mouse-tracking program | agent terminal, side shell |
+| Right-click / `Shift`+right-click | CliDeck menu / the browser's | terminals |
+| `Ctrl+W` | Browser-reserved; the page asks before unloading while a session is live | whole window |
+
+Remapping: plugin shortcuts in the plugin's settings; Trim & Copy in Settings >
+Behavior (`clideck.trimCopyShortcut`; absent means the default, empty means
+unbound). The recorder accepts a modifier chord or an F1-F24 key, refuses Super
+on Linux and chords another binding holds. The Electron shell has its own
+accelerators (`desktop/main.cjs`) and is not covered here.
+
+From a text field only a chord with Ctrl, Alt or Meta, or a function key,
+fires a registered hotkey; Ctrl+A/C/V/X/Z/Y/S/F/H/G/D (plus Shift) are never
+taken from a field.
+
+Tests: `test-ui/key-bindings-it.mjs`, `trim-copy-setting-it.mjs`,
+`side-shells-it.mjs`, `test/fork/key-defaults.test.js`, and the browser lane
+`test-ui/key-bindings-browser.mjs` (in `test:browser:fork`).
 
 ## Offline mode (`CLIDECK_OFFLINE`)
 
@@ -596,7 +705,11 @@ conflict but must follow upstream API changes.
 | `public/js/ui/files.js` | `recoverEditor` is exported |
 | `tools/build-client.js`, `public/index.html`, `public/js/fork-init.js` | code view: the second (code-split) esbuild bundle into `vendor/code/`; the `fork-code-view.css` link; `initCodeView()` |
 | `public/js/notify.js`, `ui/session-menu.js` | `canAlertSession()` suppresses idle sound/browser alerts (and hides Mute) for plain shells and non-agent custom commands |
-| `public/js/ui/settings.js` | the "Agent previews" row (`placementSettingRow` from `fork-groups.js`) |
+| `public/js/ui/settings.js` | the "Agent previews" row (`placementSettingRow` from `fork-groups.js`); the Trim & Copy shortcut row; the recorder refuses Super off a Mac |
+| `public/js/ui/hotkeys.js` | marked fork lines: Meta folds into Ctrl on a Mac only; `dispatch` guards (repeat, composition, AltGr, optional plugin allow-list); `firesFromInput` and `inTerminal` in the global listener; `dispatchHotkeyFor`; copy via `handleCopyKey`; Shift+Enter composition guard; clear by `e.code` |
+| `public/js/ui/terminal-search.js` | `mountTerminalSearch` (also used by side shells), second Ctrl+F, `e.code` match, tooltip |
+| `public/js/ui/{menu,backup-restore}.js` | `menu.js` row `title`; `backup-restore.js` carries `clideck.trimCopyShortcut` |
+| `plugins/{smart-dictation,supertonic}` | default shortcut `Ctrl+Alt+M` / `Ctrl+Alt+R` (manifest, client fallback, README) |
 
 ## Antigravity resume
 

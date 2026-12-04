@@ -8,6 +8,7 @@ import { initHistoryRetention } from "./ui/history-retention.js";
 import { initConfigRecovery } from "./ui/config-recovery.js";
 import { initSideShells } from "./fork-side-terminal.js";
 import { initCodeView } from "./fork-code-view.js";
+import { initUnloadGuard } from "./fork-unload-guard.js";
 
 export function initFork() {
   initMobile();
@@ -17,5 +18,6 @@ export function initFork() {
   initConfigRecovery();
   initSideShells();
   initCodeView();
+  initUnloadGuard();
   registerPwa();
 }

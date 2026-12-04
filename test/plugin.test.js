@@ -176,7 +176,7 @@ test('release plugins expose the requested fresh defaults without overriding sav
     assert.equal(existsSync(join(manager.pluginDataDir, id)), false);
   }
   assert.deepEqual(plugins.get('supertonic').values, {
-    voice: 'female-2', shortcut: 'F5', language: 'en', quality: 12,
+    voice: 'female-2', shortcut: 'Ctrl+Alt+KeyR', language: 'en', quality: 12,
     normalization: 'english', 'playback-rate': '1',
   });
   await manager.updateSettings('supertonic', {

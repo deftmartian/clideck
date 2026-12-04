@@ -4,7 +4,8 @@ import { store } from './store.js';
 import { terminalSelection } from './ui/terminal.js';
 import { copyTrimmedTerminalSelection, writeClipboardText } from './terminal-clipboard.js';
 import { toast } from './ui/toast.js';
-import { registerHotkey } from './ui/hotkeys.js';
+import { registerHotkey, unregisterHotkey } from './ui/hotkeys.js';
+import { trimCopyShortcut, onTrimCopyShortcut, withChord } from './fork-keys.js';
 
 export function initClipboard() {
   initAttachmentTray();
@@ -56,9 +57,18 @@ export function initClipboard() {
       toast.success({ title: 'Copied', body: `${result.saved || 0} padding characters removed.` });
     } catch (error) { toast.error({ title: 'Copy failed', body: error.message }); }
   };
-  const button = document.createElement('button'); button.type = 'button'; button.textContent = '✂'; button.title = 'Trim & Copy (F8)'; button.setAttribute('aria-label', 'Trim and copy terminal selection'); button.onclick = trim;
+  const button = document.createElement('button'); button.type = 'button'; button.textContent = '✂'; button.title = withChord('Trim & Copy', trimCopyShortcut()); button.setAttribute('aria-label', 'Trim and copy terminal selection'); button.onclick = trim;
   document.querySelector('.th-actions')?.append(button);
-  // Handle F8 inside xterm's key pipeline, before it clears selection or sends escape bytes.
-  registerHotkey('trim-copy', 'F8', event => { if (!event.repeat) trim(); });
+  // Handled inside xterm's key pipeline, before it clears selection or sends escape bytes. The chord is
+  // remappable (Settings > Behavior); the tooltip follows it.
+  let bound = null;
+  const bind = () => {
+    if (bound) unregisterHotkey('trim-copy', bound);
+    bound = null;
+    const combo = trimCopyShortcut();
+    button.title = withChord('Trim & Copy', combo);
+    if (combo && registerHotkey('trim-copy', combo, event => { if (!event.repeat) trim(); })) bound = combo;
+  };
+  bind(); onTrimCopyShortcut(bind);
   button.addEventListener('mousedown', event => event.preventDefault());
 }

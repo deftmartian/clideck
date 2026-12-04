@@ -2,7 +2,7 @@
 
 This bundled plugin reads agent replies or selected text with Supertonic 3. Inference runs locally inside the isolated plugin worker; no text is sent to a speech API.
 
-Enabled by default, with **Female 2**, **F5** for reading the selection, **English**,
+Enabled by default, with **Female 2**, **Ctrl+Alt+R** for reading the selection, **English**,
 **12 quality steps**, and **English technical** text normalization. Automatic reading
 of completed replies is **off for each session**. The speaker button in the session
 header controls that session only; voice and pronunciation choices remain shared.

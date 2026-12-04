@@ -59,16 +59,16 @@ try {
   await page.mouse.down();
   await page.mouse.move(screen.x+220,screen.y+42,{steps:12});
   await page.mouse.up();
-  const beforeF8=inputs.length;
-  await page.keyboard.press('F8');
+  const beforeTrim=inputs.length;
+  await page.keyboard.press('Control+Alt+x');
   await page.waitForFunction(()=>window.copiedSelections.length===1,{},{timeout:3000});
   const copied=await page.evaluate(()=>window.copiedSelections[0]);
-  assert.match(copied,/fixture row/,'F8 copies the actual xterm selection');
-  assert.ok(copied.split('\n').every(line=>line===line.trimEnd()),'F8 removes terminal padding');
-  assert.equal(inputs.slice(beforeF8).join(''),'','F8 must not reach the running agent');
+  assert.match(copied,/fixture row/,'Trim & Copy chord copies the actual xterm selection');
+  assert.ok(copied.split('\n').every(line=>line===line.trimEnd()),'Trim & Copy chord removes terminal padding');
+  assert.equal(inputs.slice(beforeTrim).join(''),'','Trim & Copy chord must not reach the running agent');
   await page.getByRole('button',{name:'Trim and copy terminal selection',exact:true}).click();
   await page.waitForFunction(()=>window.copiedSelections.length===2);
   assert.equal(await page.evaluate(()=>window.copiedSelections[1]),copied,'toolbar copies the same preserved selection');
   assert.deepEqual(errors,[],'no browser runtime errors');
-  console.log('PASS: full mobile UI loads, sends multiline input once, refreshes without duplicate query replies expands the PTY on desktop, and F8/toolbar copy the terminal selection');
+  console.log('PASS: full mobile UI loads, sends multiline input once, refreshes without duplicate query replies expands the PTY on desktop, and Ctrl+Alt+X/toolbar copy the terminal selection');
 } finally { await browser?.close(); await server.close(); rmSync(dir,{recursive:true,force:true}); }

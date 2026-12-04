@@ -647,6 +647,9 @@ function docTab(it, on, entry) {
   if (it.dirty) { tab.classList.add("dirty"); const dot = h("span", "cd-tab-dirty"); dot.title = "Unsaved changes"; dot.setAttribute("role", "img"); dot.setAttribute("aria-label", "Unsaved changes"); tab.append(label, dot, close); }   // fork: code view edits
   else tab.append(label, close);
   tab.addEventListener("click", () => selectTab(entry, it.id, tab));
+  // Fork: middle-click closes a document tab. Tabs only: a terminal body is untouched, so Linux middle-click paste keeps working.
+  tab.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
+  tab.addEventListener("auxclick", (e) => { if (e.button !== 1) return; e.preventDefault(); e.stopPropagation(); closeItem(store.activeId, it.id); });
   // The tab is where the document's IDENTITY lives, so its menu answers "what file is this?". Only a document
   // the engine sourced from disk has an answer; a payload the agent sent inline has no file, and the row says
   // so rather than quietly copying a /content URL that is not a path anyone can open.
@@ -985,6 +988,7 @@ function openAppWorkspace(pluginId, definition, options) {
     const label = h("span", "cd-tab-name"); label.textContent = name; label.title = name;
     const close = h("button", "cd-tab-x", X); close.type = "button"; close.title = "Close"; close.setAttribute("aria-label", "Close " + name);
     close.addEventListener("click", closeAppWorkspace);
+    tab.addEventListener("auxclick", (e) => { if (e.button === 1) { e.preventDefault(); closeAppWorkspace(); } });   // fork: middle-click closes
     tab.append(workspaceIcon(item), label, close); strip.append(tab);
     const body = h("div", "pane-body"); body.setAttribute("role", "tabpanel");
     const frame = pluginFrame(pluginId, definition.src, workspaceContext(item), { className: "plugin-frame plugin-workspace", title: name, onClose: closeAppWorkspace });
