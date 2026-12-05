@@ -163,3 +163,79 @@ test('a poll requested while archiving is off cannot block polling after it is r
   await f.archive.flush();
   assert.equal(f.archive.pollPending, false);
 });
+
+const { PromptCoordinator } = require('../../src/prompt-coordinator');
+
+test('a question comes off the screen when the asking CLI goes away', async () => {
+  const events = [];
+  const coordinator = new PromptCoordinator((event) => events.push(event), { createId: () => 'q1' });
+  const caller = new EventEmitter();
+  caller.writableEnded = false;
+  const pending = coordinator.prompt('s', { question: 'Ok?' }, 60_000, caller);
+  caller.emit('close');   // connection dropped before any reply
+  assert.deepEqual(await pending, { ok: false, error: 'cancelled' });
+  assert.deepEqual(events.map((event) => event.type), ['prompt.show', 'prompt.resolved']);
+  assert.equal(coordinator.active.size, 0);
+  assert.equal(caller.listenerCount('close'), 0);
+});
+
+test('a normal reply is not cancelled by the close that follows it', async () => {
+  const coordinator = new PromptCoordinator(() => {}, { createId: () => 'q2' });
+  const caller = new EventEmitter();
+  caller.writableEnded = false;
+  const pending = coordinator.prompt('s', { question: 'Ok?' }, 60_000, caller);
+  assert.equal(coordinator.answer('q2', 'yes'), true);
+  caller.writableEnded = true;
+  caller.emit('close');
+  assert.deepEqual(await pending, { ok: true, value: 'yes' });
+  assert.equal(caller.listenerCount('close'), 0);
+});
+
+const { AgentErrors } = require('../../src/agent-errors');
+const { UserNotifications } = require('../../src/user-notifications');
+
+function brokenStore(t, make) {
+  const dir = mkdtempSync(join(tmpdir(), 'clideck-store-fork-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = make(dir);
+  const fs = require('node:fs');
+  return {
+    dir, store,
+    breakDisk: () => fs.chmodSync(dir, 0o500),   // writes fail
+    fixDisk: () => fs.chmodSync(dir, 0o700),
+  };
+}
+
+test('one failed save does not disable the notification store, and leaves no unsaved row', (t) => {
+  if (process.getuid?.() === 0) return t.skip('root ignores directory permissions');
+  const f = brokenStore(t, (dir) => new UserNotifications({ dataDir: dir }));
+  f.breakDisk();
+  assert.throws(() => f.store.add('s1', 'first'), /Cannot save/);
+  assert.equal(f.store.rows.length, 0);
+  f.fixDisk();
+  const row = f.store.add('s1', 'second');
+  assert.equal(f.store.snapshot().error, undefined);
+  assert.deepEqual(f.store.rows.map((value) => value.id), [row.id]);
+});
+
+test('deleting a session removes its notices and rate-limit entries', (t) => {
+  const f = brokenStore(t, (dir) => new UserNotifications({ dataDir: dir }));
+  f.store.add('gone', 'one');
+  f.store.add('kept', 'two');
+  f.store.removeSession('gone');
+  assert.deepEqual(f.store.rows.map((value) => value.sessionId), ['kept']);
+  assert.equal(f.store.limits.has('gone'), false);
+});
+
+test('the agent-error store resumes after a failed save once a save works', (t) => {
+  if (process.getuid?.() === 0) return t.skip('root ignores directory permissions');
+  const f = brokenStore(t, (dir) => new AgentErrors({ dataDir: dir, deliver: async () => ({ state: 'sent' }) }));
+  const notice = { key: 'k1', sessionId: 's', operation: 'op', text: 'x' };
+  f.breakDisk();
+  assert.throws(() => f.store.report(notice), /Cannot save/);
+  assert.match(f.store.error, /Cannot save/);
+  f.fixDisk();
+  assert.equal(f.store.report({ ...notice, key: 'k2' }), true);
+  assert.equal(f.store.error, '');
+  assert.equal(JSON.parse(require('node:fs').readFileSync(f.store.path, 'utf8')).records.length, 2);
+});

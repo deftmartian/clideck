@@ -12,7 +12,7 @@ class AgentErrors {
     this.path = join(dataDir, 'agent-errors.json');
     this.deliver = deliver; this.now = now; this.timers = timers; this.onChange = onChange;
     this.isRelevant = isRelevant;
-    this.records = new Map(); this.timer = null; this.active = null; this.started = false; this.error = '';
+    this.records = new Map(); this.timer = null; this.active = null; this.started = false; this.error = ''; this.transient = false;
     try {
       if (fs.statSync(this.path).size > MAX_BYTES) throw Error('file too large');
       const saved = JSON.parse(fs.readFileSync(this.path, 'utf8'));
@@ -32,8 +32,11 @@ class AgentErrors {
     }
   }
 
+  // Fork: a failed save latches `error` (delivery pauses so nothing is lost or repeated), but only until the
+  // next save that works. That save writes the whole store, so it is safe to resume; an unreadable file stays
+  // latched because the original must be left alone.
   save() {
-    if (this.error) throw Error(this.error);
+    if (this.error && !this.transient) throw Error(this.error);
     const temp = `${this.path}.${process.pid}.tmp`;
     try {
       const data = JSON.stringify({ version: 1, records: [...this.records.values()] });
@@ -41,9 +44,11 @@ class AgentErrors {
       const fd = fs.openSync(temp, 'w', 0o600);
       try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
       fs.renameSync(temp, this.path);
+      if (this.transient) { this.error = ''; this.transient = false; this.onChange({ type: 'agent.errors', error: '' }); }
     } catch {
       try { fs.unlinkSync(temp); } catch {}
       this.error = 'Cannot save agent-errors.json. Error delivery is paused to avoid losing or repeating notices.';
+      this.transient = true;
       this.active?.controller.abort();
       this.onChange({ type: 'agent.errors', error: this.error });
       throw Error(this.error);
@@ -51,7 +56,7 @@ class AgentErrors {
   }
 
   report({ key, sessionId, operation, text, resumeSession = false }) {
-    if (this.error) throw Error(this.error);
+    if (this.error && !this.transient) throw Error(this.error);
     if (!validText(key, 300) || !validText(sessionId, 200) || !validText(operation, 100)) throw Error('Invalid error recipient.');
     if (this.records.has(key)) return true;
     if (this.records.size >= MAX_RECORDS) throw Error('Too many pending agent error records.');

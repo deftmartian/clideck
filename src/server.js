@@ -411,6 +411,7 @@ class HeadlessServer {
   removeSessionState(sessionId) {
     this.pluginRequests?.removeSession(sessionId);
     this.agentErrors.clearSession(sessionId);
+    this.notifications?.removeSession(sessionId);
     this.contentStore.removeSession(sessionId);
     return this.persistence.remove(sessionId);
   }
@@ -1929,6 +1930,7 @@ class HeadlessServer {
       caller.entry.id,
       { question: request.question, options: request.options },
       request.timeoutMs,
+      res,
     ));
   }
 
@@ -1981,6 +1983,7 @@ class HeadlessServer {
           },
         },
         request.timeoutMs,
+        res,
       ));
     } catch (error) {
       const known = error instanceof ContentError;
