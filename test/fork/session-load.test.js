@@ -80,18 +80,23 @@ test('a resume handle cannot become extra launch arguments', () => {
   assert.equal(provider.captureResumeHandle('session: abc-123.x'), 'abc-123.x');
 });
 
-test('a custom command that never prints a handle stops being scanned', () => {
+test('a resume line printed on exit is found after more than 1 MiB of output, at linear cost', () => {
   const provider = createCustomCommandProvider({
     id: 'c', command: 'agent', canResume: true, env: {}, resumeCommand: 'agent {{sessionId}}',
-    sessionIdPattern: 'never-([a-z]+)',
+    sessionIdPattern: 'resume (0199-[a-z]+)',
   });
-  let scans = 0;
+  let scanned = 0;
   const capture = provider.captureResumeHandle;
-  provider.captureResumeHandle = (output) => { scans += 1; return capture(output); };
+  provider.captureResumeHandle = (output) => { scanned += output.length; return capture(output); };
   const session = new AgentSession({ provider, port: 4100 });
   session.terminal = { pid: 1, write() {}, kill() {} };
+  const found = [];
+  session.on('resume-metadata', (metadata) => found.push(metadata.handle));
   const chunk = 'x'.repeat(64 * 1024);
-  for (let i = 0; i < 100; i += 1) session.handleOutput(chunk);
-  assert.equal(scans, 16, 'scanning stops after 1 MiB of output');
+  for (let i = 0; i < 20; i += 1) session.handleOutput(chunk);   // 1.25 MiB of repaints
+  assert.ok(scanned < 20 * (64 * 1024 + 600), `scan cost stayed linear (${scanned})`);
+  session.handleOutput('run: agent res');
+  session.handleOutput('ume 0199-abc\r\n');                       // split across two chunks
+  assert.deepEqual(found, ['0199-abc']);
   session.handleExit(0, null);
 });

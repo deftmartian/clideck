@@ -23,7 +23,7 @@ const OUTPUT_BATCH_MS = 16;
 const SCREEN_BATCH_MS = 100;
 // Only prompts still visible in the 2,000-line screen can match, and every flush builds a Set from them.
 const MAX_USER_PROMPTS = 64;
-const RESUME_SCAN_LIMIT = 1024 * 1024;
+const RESUME_OVERLAP = 512;
 const USER_ACTIVITY_GRACE_MS = 4000;
 // xterm sends focus/device/cursor/colour reports through the same onData path as
 // keystrokes. They still belong on the PTY, but cannot take ownership of a turn.
@@ -135,7 +135,6 @@ class AgentSession extends EventEmitter {
     this.stopContextMonitor = () => {};
     this.resumeHandle = String(this.launchOptions.resumeHandle || '');
     this.resumeOutput = '';
-    this.resumeScanned = 0;
     this.transcriptWaitMs = Number(options.transcriptWaitMs ?? TRANSCRIPT_READY_TIMEOUT_MS);
     this.closeGraceMs = Number(options.closeGraceMs ?? CLOSE_GRACE_MS);
     this.closedPromise = new Promise((resolve) => {
@@ -413,11 +412,13 @@ class AgentSession extends EventEmitter {
   handleOutput(data) {
     if (this.closed) return;
     this.queueOutput(data, Boolean(this.provider.screen));
-    // Fork: a command that never prints a handle must not pay a 64 KiB regex scan per chunk for its whole life.
-    if (!this.resumeHandle && this.provider.captureResumeHandle && this.provider.canResume !== false
-      && (this.resumeScanned += data.length) <= RESUME_SCAN_LIMIT) {
-      this.resumeOutput = `${this.resumeOutput}${data}`.slice(-64 * 1024);
+    // Fork: scan each new chunk plus a short overlap (a handle split across chunks), not the last 64 KiB. A
+    // command that never prints a handle then costs one pass over its output, for its whole life, and a resume
+    // line printed on exit is still found however much came before it.
+    if (!this.resumeHandle && this.provider.captureResumeHandle && this.provider.canResume !== false) {
+      this.resumeOutput = `${this.resumeOutput}${data}`;
       const handle = this.provider.captureResumeHandle(this.resumeOutput);
+      this.resumeOutput = this.resumeOutput.slice(-RESUME_OVERLAP);
       if (handle) {
         this.resumeHandle = handle;
         this.emit('resume-metadata', { handle });
