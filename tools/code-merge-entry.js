@@ -53,12 +53,20 @@ const pureLines = ViewPlugin.fromClass(class {
     if (!info) return builder.finish();
     const doc = view.state.doc, removedSide = info.side === "a";
     const marks = [];
-    for (const chunk of info.chunks) {
-      const [from, to, pure] = removedSide ? [chunk.fromA, chunk.toA, chunk.fromB === chunk.toB] : [chunk.fromB, chunk.toB, chunk.fromA === chunk.toA];
-      if (!pure || to <= from || from > doc.length) continue;
+    const markRange = (from, to) => {
+      if (to <= from || from > doc.length) return;
       for (let line = doc.lineAt(from); ; line = doc.line(line.number + 1)) {
-        marks.push(line.from);
+        if (line.from >= from && line.to <= to) marks.push(line.from);   // the whole line is inside the range
         if (line.to >= Math.min(to - 1, doc.length) || line.number >= doc.lines) break;
+      }
+    };
+    for (const chunk of info.chunks) {
+      if (removedSide ? chunk.fromB === chunk.toB : chunk.fromA === chunk.toA) { markRange(removedSide ? chunk.fromA : chunk.fromB, removedSide ? chunk.toA : chunk.toB); continue; }
+      // a chunk that also has old text: an inserted (or removed) run inside it can still be whole lines
+      for (const change of chunk.changes || []) {
+        if (removedSide ? change.fromB === change.toB : change.fromA === change.toA) {
+          markRange((removedSide ? chunk.fromA : chunk.fromB) + (removedSide ? change.fromA : change.fromB), (removedSide ? chunk.fromA : chunk.fromB) + (removedSide ? change.toA : change.toB));
+        }
       }
     }
     for (const at of [...new Set(marks)].sort((x, y) => x - y)) builder.add(at, at, pureLine);
