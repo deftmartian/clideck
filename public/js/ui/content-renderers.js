@@ -13,6 +13,7 @@
 //   { "passed":int, "failed":int, "skipped"?:int, "duration"?:str, "suite"?:str,
 //     "tests":[ { "name":str, "status":"pass"|"fail"|"skip", "message"?:str }, … ] }
 import { h, esc } from "../util.js";
+import { parsePatch } from "../fork-diff-ui.js";   // fork: the patch parser shared with the Changes view
 
 const SVGNS = "http://www.w3.org/2000/svg";
 const svg = (tag, attrs) => { const n = document.createElementNS(SVGNS, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); return n; };
@@ -347,25 +348,28 @@ function parseBlocks(lines, root, seen) {
   }
 }
 
-// ── unified-diff → side-by-side, add/del coloured ──
+// ── unified diff, add/del coloured ── (fork: parsed by hunk counts in fork-diff-ui.js, so a removed `-- x` line, binary
+// files, renames and `\ No newline` markers are handled; the Changes view draws the full file-section version)
 export function renderDiff(src) {
   const root = h("div", "diff");
   const grid = h("div", "diff-grid"); root.appendChild(grid);
-  const row = (cls, ln, ol, nl, text) => {
+  const row = (cls, ol, nl, text) => {
     const r = h("div", "diff-row " + cls);
     const g1 = h("span", "diff-gutter"); g1.textContent = ol || "";
     const g2 = h("span", "diff-gutter"); g2.textContent = nl || "";
     const c = h("span", "diff-code"); c.textContent = text;
     r.append(g1, g2, c); grid.appendChild(r);
   };
-  let oln = 0, nln = 0;
-  for (const raw of String(src == null ? "" : src).replace(/\r\n?/g, "\n").split("\n")) {
-    if (/^(diff |index |--- |\+\+\+ )/.test(raw)) continue;     // file headers — skip
-    const hunk = raw.match(/^@@\s*-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s*@@(.*)$/);
-    if (hunk) { oln = +hunk[1]; nln = +hunk[2]; const r = h("div", "diff-row hunk"); const c = h("span", "diff-code"); c.textContent = raw; const s1 = h("span", "diff-gutter"), s2 = h("span", "diff-gutter"); r.append(s1, s2, c); grid.appendChild(r); continue; }
-    if (raw[0] === "+") { row("add", 0, "", nln, raw.slice(1)); nln++; }
-    else if (raw[0] === "-") { row("del", 0, oln, "", raw.slice(1)); oln++; }
-    else { const t = raw[0] === " " ? raw.slice(1) : raw; row("ctx", 0, oln, nln, t); oln++; nln++; }
+  for (const file of parsePatch(src)) {
+    if (file.binary) row("hunk", "", "", (file.name || "file") + ": binary file differs");
+    else if (!file.hunks.length) row("hunk", "", "", (file.name || "file") + (file.status === "R" ? ": renamed from " + file.oldPath : file.status === "D" ? ": deleted" : ": no content change"));
+    for (const hunk of file.hunks) {
+      row("hunk", "", "", hunk.header);
+      for (const line of hunk.lines) {
+        row(line.kind, line.o, line.n, line.text);
+        if (line.noEol) row("ctx", "", "", "\u21b5 No newline at end of file");
+      }
+    }
   }
   return root;
 }

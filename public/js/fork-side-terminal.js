@@ -7,8 +7,11 @@
 // releases it when hidden, keeping its xterm and resyncing via snapshot when shown again.
 //
 // Plain by design. Keys typed in a side shell go to that shell only and stop at its host element, so the agent
-// terminal's hotkeys, draft tray, attachments, // prompts, search, Trim & Copy and the mobile composer never see
-// them. The window-level group shortcuts (Ctrl+Alt+\ . `) still work, because they listen before anything else.
+// terminal's hotkeys, draft tray, attachments, // prompts, Trim & Copy and the mobile composer never see them.
+// Shared on purpose: the window-level group shortcuts (Ctrl+Alt+\ . `, which listen before anything else),
+// Ctrl+F search over the shell's own scrollback, and copy. No plugin hotkey fires here: dictation types into the
+// agent terminal's draft (its composer is anchored to the agent terminal), so from a side shell it would land in the
+// wrong place. Its chord is swallowed with a short toast; every other key goes to the shell.
 import { store } from "./store.js";
 import { send, setEventInterceptor } from "./ws.js";
 import { copyText, debounce } from "./util.js";
@@ -21,6 +24,9 @@ import { toast } from "./ui/toast.js";
 import { subscribe as subscribeSlot, slotsSupported, onSlotsReady, SIDE_SLOTS } from "./terminal-slots.js";
 import { registerTabMenuRows, onAfterRender } from "./fork-groups.js";
 import { registerAction } from "./ui/action-registry.js";
+import { mountTerminalSearch } from "./ui/terminal-search.js";
+import { hotkeyOwner } from "./ui/hotkeys.js";
+import { handleCopyKey, isAltGraph, isComposingKey, FIXED_CHORDS, chordLabel } from "./fork-keys.js";
 
 export const MAX_SIDE_SHELLS = 4;              // per agent session; the engine enforces the same cap
 const OPEN_WINDOW_MS = 15000;
@@ -31,7 +37,7 @@ const gone = new Set();                        // closed side shells whose last 
 
 const tabId = (shell) => "workspace:$core/shell:" + shell.id;
 const liveShellsOf = (parentId) => [...shells.values()].filter((shell) => shell.parent === parentId && shell.live);
-const SHORTCUT = "Ctrl+Alt+`";
+const SHORTCUT = chordLabel(FIXED_CHORDS.sideShell);
 let headerButton = null;
 
 // Whether `parentId` can take another side shell now. Every entry point (button, menus, shortcut) asks this.
@@ -45,7 +51,7 @@ export function initSideShells() {
   registerTabMenuRows((entry) => {
     const parent = store.sessions.get(entry && entry.sid);
     if (!parent || parent.live === false || !slotsSupported()) return [];
-    return [{ label: "Open a side shell", disabled: !canOpenFor(parent.id), onSelect: (ctl) => { ctl.close(); openSideShell(parent.id); } }];
+    return [{ label: "Open a side shell", title: "Open a side shell (" + SHORTCUT + ")", disabled: !canOpenFor(parent.id), onSelect: (ctl) => { ctl.close(); openSideShell(parent.id); } }];
   });
   // Ctrl+Alt+` opens a side shell for the selected session. Physical key, never with AltGr.
   window.addEventListener("keydown", (e) => {
@@ -210,13 +216,20 @@ function createTerm(shell) {
   if (shell.term || !window.Terminal || !shell.mount) return shell.term;
   const term = new window.Terminal({ fontFamily: FONT_FAMILY, fontSize: FONT_SIZE, lineHeight: LINE_HEIGHT, letterSpacing: 0.3,
     cursorStyle: "block", cursorBlink: true, theme: appliedXterm(shell.parent), scrollback: 5000, cols: 80, rows: 24,
-    allowProposedApi: true, minimumContrastRatio: 4.5, macOptionIsMeta: true, drawBoldTextInBrightColors: true });
+    allowProposedApi: true, minimumContrastRatio: 4.5, macOptionIsMeta: true, drawBoldTextInBrightColors: true,
+    mouseEventsRequireAlt: true });   // like the main terminal: a plain drag selects text even under a mouse-tracking app
   if (window.Unicode11Addon?.Unicode11Addon) { term.loadAddon(new window.Unicode11Addon.Unicode11Addon()); term.unicode.activeVersion = "11"; }
   term.open(shell.mount);
+  shell.search = shell.node ? mountTerminalSearch(term, shell.node) : null;   // Ctrl+F searches this shell's own scrollback
   term.attachCustomKeyEventHandler?.((e) => {
-    // Ctrl+C with a selection copies; everything else (F-keys included) goes to the shell.
-    if (e.type === "keydown" && e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.code === "KeyC" && term.hasSelection?.()) {
-      copyText(term.getSelection()); term.clearSelection?.(); return false;
+    if (e.type !== "keydown") return true;
+    // Ctrl+C with a selection (or Ctrl+Shift+C) copies; everything else (F-keys included) goes to the shell.
+    if (handleCopyKey(e, term, copyText)) return false;
+    // The dictation chord is swallowed, not sent to the shell, with a hint: dictation types into the agent's draft.
+    if (!isComposingKey(e) && !isAltGraph(e) && hotkeyOwner(e) === "smart-dictation") {
+      e.preventDefault(); e.stopPropagation();
+      if (!e.repeat) toast.info({ title: "Dictation", body: "Dictation works in the agent terminal." });
+      return false;
     }
     return true;
   });
@@ -287,6 +300,8 @@ function disposeTerm(shell) {
   release(shell);
   shell.observer?.disconnect?.();
   shell.observer = null;
+  try { shell.search?.dispose(); } catch {}
+  shell.search = null;
   try { shell.term?.dispose?.(); } catch {}
   shell.term = null;
   shell.node = null;

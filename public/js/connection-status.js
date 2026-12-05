@@ -1,4 +1,5 @@
 // Connection presentation only. ws.js owns every retry and the active socket.
+import { reloadApp } from "./fork-reload.js";   // fork: reload without the unload prompt
 export const FORK_PROTOCOL = 'fork-v6';
 let banner;
 let shown = '';
@@ -17,7 +18,7 @@ export function connectionStatus(state, retry) {
   banner.replaceChildren(document.createTextNode(labels[state] || labels.unavailable));
   const button = document.createElement('button');
   button.textContent = state === 'auth' ? 'Sign in' : state === 'incompatible' ? 'Reload' : 'Retry';
-  button.onclick = state === 'auth' ? () => location.assign('/') : state === 'incompatible' ? () => location.reload() : retry;
+  button.onclick = state === 'auth' ? () => reloadApp('/') : state === 'incompatible' ? () => reloadApp() : retry;
   banner.appendChild(button);
 }
 export async function diagnoseConnection(signal) {

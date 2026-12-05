@@ -7,7 +7,7 @@
 // The file path is never supplied by the client: it comes from the content entry the engine already holds, and
 // is re-resolved on every call through ContentStore.servable() (the confinement /content/<id> uses: files an
 // agent showed stay inside the session's working directory, files the user opened keep their own rules). Only
-// `text` previews backed by a file on disk are editable; stdin payloads are refused. The write itself is the
+// `text` and `markdown` previews backed by a file on disk are editable; stdin payloads are refused. The write itself is the
 // Files save (src/files.js saveText): SHA-256 revision conflict check, O_NOFOLLOW, atomic temp-and-rename that
 // keeps mode and owner, hard-link refusal, one mutation at a time, UTF-8 up to 1 MiB.
 //
@@ -42,7 +42,8 @@ async function target(server, contentId, sessionId) {
   if (!entry || entry.sessionId !== sessionId) throw new EditError('not_found', 'That preview is not open.');
   if (!server.persistence.get(sessionId)) throw new EditError('unknown_session', 'Unknown session.');
   if (entry.source !== 'file') throw new EditError('read_only', 'Piped or inline previews have no file to save to.');
-  if (entry.kind !== 'text') throw new EditError('read_only', 'Only text previews can be edited.');
+  // Markdown files are edited in the code view too (the tab's Edit toggle); other kinds have no editor.
+  if (entry.kind !== 'text' && entry.kind !== 'markdown') throw new EditError('read_only', 'Only text and Markdown previews can be edited.');
   let served;
   try { served = await server.contentStore.servable(contentId); }
   catch (error) {
@@ -64,8 +65,9 @@ async function handle(server, req, res, pathname, { sendJson, readJson }) {
       const path = await target(server, match[1], sessionId);
       res.setHeader('Cache-Control', 'no-store');
       try {
-        const { text, revision } = await readText(path);
-        sendJson(res, 200, { ok: true, writable: true, text, revision });
+        const { text, revision, links } = await readText(path);
+        // `links` lets the client refuse a hard-linked file up front: a save would replace the link.
+        sendJson(res, 200, { ok: true, writable: true, text, revision, links });
       } catch (error) {
         // Too large or not UTF-8 text: still viewable, just not editable.
         if (error.code !== 'too_large' && error.code !== 'not_text') throw error;

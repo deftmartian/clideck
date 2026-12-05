@@ -2,26 +2,33 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ReplayRing, splitUtf8Chunks } = require('../../src/fork/replay-ring');
 
+// The ring is read through segments(); this joins a range for assertions (null when it is not retained).
+function slice(ring, startSeq, endSeq = ring.endSeq) {
+  if (!ring.contains(startSeq, endSeq)) return null;
+  let out = '';
+  for (const segment of ring.segments(startSeq, endSeq)) out += segment.data;
+  return out;
+}
+
 test('replay ring trims by UTF-8 bytes without splitting Unicode', () => {
   const ring = new ReplayRing(10);
   ring.append('ab🙂界cd', 0);
   assert.ok(ring.byteLength <= 10);
   assert.equal(ring.endSeq, 'ab🙂界cd'.length);
-  const retained = ring.slice(ring.startSeq);
+  const retained = slice(ring, ring.startSeq);
   assert.equal(Buffer.byteLength(retained), ring.byteLength);
   assert.equal(retained.includes('\ufffd'), false);
   assert.equal(retained.startsWith('\ude00'), false);
 });
 
-test('replay ring finds current cursors and returns bounded suffixes without a full join', () => {
+test('replay ring finds current cursors and returns ranges', () => {
   const ring = new ReplayRing(1024);
   ring.append('alpha', 0);
   ring.append('beta', 5);
   assert.equal(ring.contains(9, 9), true);
-  assert.equal(ring.slice(9, 9), '');
-  assert.equal(ring.slice(5, 9), 'beta');
-  assert.equal(ring.suffix(4), 'beta');
-  assert.equal(ring.slice(10), null);
+  assert.equal(slice(ring, 9, 9), '');
+  assert.equal(slice(ring, 5, 9), 'beta');
+  assert.equal(slice(ring, 10), null);
 });
 
 test('replay ring measures UTF-8 range bytes without joining the range', () => {
@@ -48,8 +55,8 @@ test('replay ring reports gaps after byte-cap trimming', () => {
   const ring = new ReplayRing(5);
   ring.append('abcdef', 0);
   assert.equal(ring.startSeq, 1);
-  assert.equal(ring.slice(0), null);
-  assert.equal(ring.slice(1), 'bcdef');
+  assert.equal(slice(ring, 0), null);
+  assert.equal(slice(ring, 1), 'bcdef');
 });
 
 test('UTF-8 chunk splitting preserves JS sequence offsets and byte limits', () => {
@@ -65,7 +72,7 @@ test('replay ring drops empty head chunk after multi-byte trim and flushes segme
   ring.append('a🙂', 0); // 5 bytes, trimmed by 1+ bytes -> '🙂' (4 bytes)
   ring.append('b', 3);   // 5 bytes total, excess 1 byte -> trimming '🙂' removes all 4 bytes of head chunk!
   assert.equal(ring.chunks[ring.head].bytes > 0, true, 'no 0-byte chunk left at head');
-  assert.equal(ring.slice(ring.startSeq), 'b');
+  assert.equal(slice(ring, ring.startSeq), 'b');
 
   const multi = new ReplayRing(64);
   multi.append('🙂a', 0);
@@ -74,4 +81,14 @@ test('replay ring drops empty head chunk after multi-byte trim and flushes segme
     { data: '🙂', bytes: 4, startSeq: 0, endSeq: 2 },
     { data: 'a', bytes: 1, startSeq: 2, endSeq: 3 },
   ]);
+});
+
+test('replay ring lookups find a range by position among many chunks', () => {
+  const ring = new ReplayRing(1024 * 1024);
+  let seq = 0;
+  for (let i = 0; i < 5000; i += 1) { const data = `c${i};`; ring.append(data, seq); seq += data.length; }
+  const from = ring.endSeq - 'c4998;c4999;'.length;
+  assert.equal(slice(ring, from), 'c4998;c4999;');
+  assert.equal(slice(ring, 6, 12), 'c2;c3;');
+  assert.equal(ring.byteLengthBetween(from), 12);
 });

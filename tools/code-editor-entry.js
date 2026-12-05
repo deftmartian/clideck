@@ -2,7 +2,7 @@
 // code-split: each language pack is its own chunk, fetched only when a file of that language is shown).
 // public/js/fork-code-view.js imports it by URL at runtime; nothing under public/js imports these packages,
 // so the fake-DOM tests (plain Node) never need them.
-import { EditorState, Compartment, StateEffect, StateField } from "@codemirror/state";
+import { EditorState, Compartment, StateEffect, StateField, Text } from "@codemirror/state";
 import { Decoration, EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, highlightSpecialChars } from "@codemirror/view";
 import { LanguageDescription, syntaxHighlighting, bracketMatching, indentOnInput, foldGutter, foldKeymap } from "@codemirror/language";
 import { languages } from "./code-languages.js";
@@ -32,14 +32,16 @@ export function matchLanguage(name) {
   return description ? description.name : null;
 }
 
-// Resolves with a controller; rejects if no pack matches or its chunk cannot load (the caller falls back).
+// Resolves with a controller; rejects if its language chunk cannot load (the caller falls back). A name with no
+// matching language rejects too, unless `plain` is set: then the view is an unhighlighted text editor (files the
+// user opened from Files to edit, such as notes, logs and extensionless files).
 //   onChange(dirty)  fires when the buffer starts or stops differing from the last saved text
 //   onSave()         Ctrl/Cmd+S (always swallowed, so the browser never offers to save the page)
 // Read-only until setEditable(true); then history (undo/redo), Tab indents, and Ctrl+H opens find-and-replace.
-export async function openView({ parent, doc, name, onChange, onSave, wrap = false }) {
+export async function openView({ parent, doc, name, onChange, onSave, wrap = false, plain = false }) {
   const description = LanguageDescription.matchFilename(languages, String(name || ""));
-  if (!description) throw new Error("no language for " + name);
-  const support = await description.load();
+  if (!description && !plain) throw new Error("no language for " + name);
+  const support = description ? await description.load() : null;
   const editable = new Compartment();
   const wrapping = new Compartment();
   let wrapOn = !!wrap;
@@ -53,8 +55,8 @@ export async function openView({ parent, doc, name, onChange, onSave, wrap = fal
     extensions: [
       lineNumbers(), foldGutter({ openText: "\u2304", closedText: "\u203a" }), highlightActiveLine(), highlightActiveLineGutter(), highlightSpecialChars(), drawSelection(),
       history(), indentOnInput(), bracketMatching(), highlightSelectionMatches(),
-      syntaxHighlighting(codeHighlight), codeTheme, support, markField,
-      ...(description.name === "YAML" ? [yamlConstants] : []),
+      syntaxHighlighting(codeHighlight), codeTheme, ...(support ? [support] : []), markField,
+      ...(description && description.name === "YAML" ? [yamlConstants] : []),
       search({ top: true }), searchPhrases, searchCounter,
       keymap.of([
         { key: "Mod-s", run: () => { if (onSave) onSave(); return true; }, preventDefault: true },
@@ -74,17 +76,30 @@ export async function openView({ parent, doc, name, onChange, onSave, wrap = fal
   const state = make(doc);
   saved = state.doc;
   const view = new EditorView({ state, parent });
-  const settle = () => { saved = view.state.doc; if (dirty) { dirty = false; if (onChange) onChange(false); } };
+  // The baseline is what is on disk: the current buffer, or `text` when the host knows the disk differs from it
+  // ("Keep mine" after an outside change). Dirty is always buffer-versus-baseline, so undoing back to an old
+  // state never reads clean while the disk holds something else.
+  const settle = (text) => {
+    saved = text == null ? view.state.doc : Text.of(text.split("\n"));
+    const now = !saved.eq(view.state.doc);
+    if (now !== dirty) { dirty = now; if (onChange) onChange(dirty); }
+  };
   return {
-    language: description.name,
-    view,
+    language: description ? description.name : "Plain text",
     text: () => view.state.doc.toString(),
     lines: () => view.state.doc.lines,
     isDirty: () => dirty,
-    // The buffer is now what is on disk.
+    // The buffer is now what is on disk; markSaved(text) says the disk holds `text` instead.
     markSaved: settle,
-    // Replace the whole document (a reload from disk): history and dirty state start over.
-    setText: (text) => { view.setState(make(text)); settle(); },
+    // Replace the whole document (a reload from disk): history and dirty state start over, but the cursor and the
+    // scroll position stay where they were (clamped to the new text), so a reload on focus does not jump to the top.
+    setText: (text) => {
+      const { anchor, head } = view.state.selection.main, scroll = view.scrollSnapshot();
+      view.setState(make(text));
+      const clamp = (at) => Math.min(at, view.state.doc.length);
+      view.dispatch({ selection: { anchor: clamp(anchor), head: clamp(head) }, effects: scroll });
+      settle();
+    },
     setWrap: (on) => { wrapOn = !!on; view.dispatch({ effects: wrapping.reconfigure(wrapOn ? EditorView.lineWrapping : []) }); },
     setEditable: (on) => { mode = on ? "edit" : "view"; view.dispatch({ effects: editable.reconfigure(modes[mode]) }); },
     // mark(from, to) paints the read-along cue and scrolls it into view; mark(null) clears it.

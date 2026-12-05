@@ -1,15 +1,17 @@
+// capture.write() queues and returns nothing; the barrier is what waits for it to be parsed.
+const write = (target, data, seq, options) => { target.write(data, seq, options); return target.barrier(seq); };
+const MENU_LINES = 80;
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   CAPTURE_HIGH_WATER,
-  MENU_LINES,
-  MAX_SNAPSHOT_BYTES,
+    MAX_SNAPSHOT_BYTES,
   ServerCapture,
 } = require('../../src/fork/server-capture');
 
 async function screenAfter(data, options = {}) {
   const capture = new ServerCapture(options);
-  await capture.write(data, String(data).length);
+  await write(capture, data, String(data).length);
   const lines = await capture.lines();
   capture.dispose();
   return lines;
@@ -28,7 +30,7 @@ test('headless capture handles rewrites, erase/cursor sequences, wrapping, and U
 
 test('headless capture preserves alternate-screen state and resize reflow', async () => {
   const capture = new ServerCapture({ cols: 20, rows: 5 });
-  await capture.write('primary\r\nline\x1b[?1049halt screen', 35);
+  await write(capture, 'primary\r\nline\x1b[?1049halt screen', 35);
   assert.ok((await capture.lines()).join('').includes('alt screen'));
   capture.resize(24, 6);
   const snapshot = await capture.snapshot();
@@ -45,14 +47,14 @@ test('serialization is ordered, bounded, and never cut mid-sequence', async () =
   for (let index = 0; index < 1300; index += 1) {
     const data = `\x1b[3${index % 8}mrow-${String(index).padStart(4, '0')}-${'x'.repeat(120)}\x1b[0m\r\n`;
     seq += data.length;
-    capture.write(data, seq);
+    write(capture, data, seq);
   }
   const snapshot = await capture.snapshot(5000);
   assert.ok(snapshot.bytes <= MAX_SNAPSHOT_BYTES);
   assert.ok(snapshot.scrollback <= 1000);
   assert.equal(snapshot.atSeq, seq);
   const restored = new ServerCapture({ cols: snapshot.cols, rows: snapshot.rows });
-  await restored.write(snapshot.data, snapshot.atSeq);
+  await write(restored, snapshot.data, snapshot.atSeq);
   const restoredLines = await restored.lines();
   assert.ok(restoredLines.some(line => line.includes('row-1299')));
   restored.dispose();
@@ -62,7 +64,7 @@ test('serialization is ordered, bounded, and never cut mid-sequence', async () =
 test('terminal query replies are surfaced once through the adapter', async () => {
   const replies = [];
   const capture = new ServerCapture({ cols: 80, rows: 24, onReply: data => replies.push(data) });
-  await capture.write('\x1b[6n\x1b[c', 7);
+  await write(capture, '\x1b[6n\x1b[c', 7);
   assert.equal(replies.filter(reply => /R$/.test(reply)).length, 1, 'DSR produces one cursor response');
   assert.equal(replies.filter(reply => /c$/.test(reply)).length, 1, 'DA produces one device response');
   capture.dispose();
@@ -71,15 +73,18 @@ test('terminal query replies are surfaced once through the adapter', async () =>
 test('capture writes coalesce and sequence barriers wait for committed output', async () => {
   const capture = new ServerCapture({ cols: 80, rows: 24 });
   const writes = [];
+  let passes = 0;
+  const parse = capture.terminal.write.bind(capture.terminal);
+  capture.terminal.write = (...args) => { passes += 1; return parse(...args); };
   let seq = 0;
   for (let index = 0; index < 200; index += 1) {
     const data = `row-${index}\r\n`;
     seq += data.length;
-    writes.push(capture.write(data, seq));
+    writes.push(write(capture, data, seq));
   }
   await capture.barrier(seq);
-  assert.ok(capture.stats().writePasses < writes.length / 4, capture.stats());
-  assert.equal(capture.stats().processedSeq, seq);
+  assert.ok(passes < writes.length / 4, `${passes} parse passes`);
+  assert.equal(capture.processedSeq, seq);
   assert.ok((await capture.lines({ atSeq: seq })).some(line => line.includes('row-199')));
   await Promise.all(writes);
   capture.dispose();
@@ -95,10 +100,10 @@ test('capture lag pauses and resumes its PTY source without dropping input', asy
     onResume: () => { resumes += 1; },
   });
   const data = `${'x'.repeat(CAPTURE_HIGH_WATER + 4096)}\r\nCAPTURE_TAIL`;
-  const pending = capture.write(data, data.length);
-  assert.equal(capture.stats().paused, true);
+  const pending = write(capture, data, data.length);
+  assert.equal(capture.sourcePaused, true);
   await pending;
-  assert.equal(capture.stats().queuedBytes, 0);
+  assert.equal(capture.queuedBytes, 0);
   assert.equal(pauses, 1);
   assert.equal(resumes, 1);
   assert.ok((await capture.lines({ limit: MENU_LINES })).some(line => line.includes('CAPTURE_TAIL')));
@@ -108,7 +113,7 @@ test('capture lag pauses and resumes its PTY source without dropping input', asy
 test('menu capture can inspect only the latest 80 lines', async () => {
   const capture = new ServerCapture({ cols: 80, rows: 24 });
   const text = Array.from({ length: 160 }, (_, index) => `line-${index}`).join('\r\n');
-  await capture.write(text, text.length);
+  await write(capture, text, text.length);
   const lines = await capture.lines({ limit: MENU_LINES });
   assert.equal(lines.length, MENU_LINES);
   assert.equal(lines.some(line => line.includes('line-0')), false);
@@ -119,8 +124,8 @@ test('menu capture can inspect only the latest 80 lines', async () => {
 test('suppressReplies drops replies for replayed queries while preserving live replies', async () => {
   const replies = [];
   const capture = new ServerCapture({ cols: 80, rows: 24, onReply: data => replies.push(data) });
-  const replayWrite = capture.write('\x1b[6n\x1b[c', 7, { suppressReplies: true });
-  const liveWrite = capture.write('\x1b[6n', 11);
+  const replayWrite = write(capture, '\x1b[6n\x1b[c', 7, { suppressReplies: true });
+  const liveWrite = write(capture, '\x1b[6n', 11);
   await Promise.all([replayWrite, liveWrite]);
   assert.equal(replies.filter(reply => /c$/.test(reply)).length, 0, 'replayed DA query is suppressed');
   assert.equal(replies.filter(reply => /R$/.test(reply)).length, 1, 'live DSR query still replies');
@@ -129,21 +134,32 @@ test('suppressReplies drops replies for replayed queries while preserving live r
 
 test('empty write waits for queued writes before advancing processedSeq', async () => {
   const capture = new ServerCapture({ cols: 80, rows: 24 });
-  const first = capture.write('hello', 5);
-  const empty = capture.write('', 10);
-  assert.equal(capture.stats().processedSeq, 0, 'empty write must not jump processedSeq ahead of queued data');
+  const first = write(capture, 'hello', 5);
+  const empty = write(capture, '', 10);
+  assert.equal(capture.processedSeq, 0, 'empty write must not jump processedSeq ahead of queued data');
   await Promise.all([first, empty]);
-  assert.equal(capture.stats().processedSeq, 10);
+  assert.equal(capture.processedSeq, 10);
   capture.dispose();
 });
 
 test('oversize scrollback=0 snapshot falls back to bounded viewport text instead of throwing', async () => {
   const capture = new ServerCapture({ cols: 80, rows: 10 });
-  await capture.write('VISIBLE_ROW\r\n', 13);
+  await write(capture, 'VISIBLE_ROW\r\n', 13);
   capture.serializer.serialize = () => 'x'.repeat(MAX_SNAPSHOT_BYTES + 100);
   const snap = await capture.snapshot(100);
   assert.equal(snap.truncated, true);
   assert.ok(snap.bytes <= MAX_SNAPSHOT_BYTES);
   assert.match(snap.data, /VISIBLE_ROW/);
   capture.dispose();
+});
+
+test('a query reply from a live write is not swallowed by a replay write queued behind it', async () => {
+  const replies = [];
+  const capture = new ServerCapture({ cols: 80, rows: 24, onReply: data => replies.push(data) });
+  try {
+    write(capture, '\x1b[6n', 4);                        // live: its reply must reach the PTY
+    const replay = write(capture, '\x1b[6n', 8, { suppressReplies: true });   // history seed: no reply
+    await replay;
+    assert.equal(replies.length, 1);
+  } finally { capture.dispose(); }
 });

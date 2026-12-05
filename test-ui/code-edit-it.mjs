@@ -45,7 +45,7 @@ const bundle = {
     const sync = () => { const now = e.doc !== e.saved; if (now !== e.dirty) { e.dirty = now; e.onChange(now); } };
     Object.assign(e, {
       language: "Python", lines: () => e.doc.split("\n").length, text: () => e.doc, isDirty: () => e.dirty, mark() {},
-      markSaved() { e.saved = e.doc; sync(); }, setText(t) { e.doc = t; e.saved = t; sync(); },
+      markSaved(t) { e.saved = t === undefined ? e.doc : t; sync(); }, setText(t) { e.doc = t; e.saved = t; sync(); },
       setEditable(on) { e.editable = on; }, setWrap(on) { e.wrap = on; }, focus() { e.focused++; }, destroy() { e.destroyed = true; },
       type(t) { if (!e.editable) return; e.doc = t; sync(); },
     });
@@ -87,6 +87,10 @@ disk.text = "a = 1\n"; calls = [];
   ok("the next code view starts wrapped", tools().querySelector(".cv-wrap").getAttribute("aria-pressed") === "true");
   tools().querySelector(".cv-wrap")._fire("click");
   ok("and can be turned off again", localStorage.getItem("clideck.codeWrap") === "0" && again.wrap === false);
+  ok("the toggle reaches every open code view, editor and button", e.wrap === false && wrap.getAttribute("aria-pressed") === "false");
+  wrap._fire("click");
+  ok("toggling in the first tab repaints the second too", again.wrap === true && tools().querySelector(".cv-wrap").getAttribute("aria-pressed") === "true");
+  wrap._fire("click");
 }
 
 // 2. Edit toggle: read-only by default; turning it on checks the file and makes the editor editable.
@@ -145,6 +149,9 @@ ok("a dirty buffer gets a Reload / Keep mine banner and keeps the text", banner.
 const [reload, keep] = banner.querySelectorAll(".cv-btn");
 keep._fire("click"); await tick();
 ok("Keep mine hides the banner and says Save overwrites", banner.hidden === true && editor.doc === "mine\n" && /overwrites/.test(note()));
+editor.type("v2 from outside\n"); await tick();
+ok("after Keep mine, undoing back to the pre-change text still reads as unsaved (the disk differs)", editor.dirty && saveBtn().disabled === false && !!tabOf("watch.py").querySelector(".cd-tab-dirty"));
+editor.type("mine\n"); await tick();
 calls = []; editor.onSave(); await tick();
 ok("saving after Keep mine writes with the new revision", disk.text === "mine\n" && calls.find((c) => c.method === "POST").body.revision === "d3");
 editor.type("mine again\n"); await tick();
@@ -172,6 +179,20 @@ saveError = { status: 409, code: "hard_link", message: "Use another editor for h
 editor.onSave(); await tick();
 ok("a failed save keeps the buffer dirty and says why", editor.dirty && /hard-linked/.test(note()) && q(".cv-note").classList.contains("bad"));
 saveError = null;
+{
+  const realFetch = globalThis.fetch; let typed = false;
+  globalThis.fetch = async (url, options = {}) => {
+    const response = await realFetch(url, options);
+    if (options.method === "POST" && !typed) { typed = true; editor.type("typed during the save\n"); }
+    return response;
+  };
+  editor.type("saved text\n"); editor.onSave(); await tick();
+  ok("text typed while a save is in flight stays unsaved", disk.text === "saved text\n" && editor.dirty);
+  editor.type("saved text\n"); await tick();
+  ok("and typing back to what was saved reads clean (the baseline is the saved text)", !editor.dirty && saveBtn().disabled === true);
+  globalThis.fetch = realFetch;
+  editor.type("unsaved\n"); await tick();
+}
 
 // 8. Closing a tab with unsaved edits asks; unload is guarded; a tab dropped another way offers recovery.
 let unloadEvent = { preventDefault() { this.prevented = true; } };
@@ -196,6 +217,28 @@ presentInDock({ sessionId: "S", contentId: "rep2", kind: "text", name: "rep.py",
 await tick();
 const recovery = document.querySelector(".files-recovery");
 ok("a dirty tab that is replaced offers a recovery window with the text", !!recovery && recovery.querySelector("textarea").value === "precious unsaved work\n" && editor.destroyed);
+ok("the recovery window says why it appeared, not 'the session closed'", /This tab closed before you saved/.test(recovery.textContent) && !/session closed/.test(recovery.textContent));
+recovery.remove();
+
+// 10. A tab closed while a save or a focus check is still reading the disk does nothing further.
+disk.text = "s1\n"; disk.revision = "q1";
+editor = await open("late", "late.py", "/w/late.py");
+ok("the code view hands focus to its editor (Ctrl+Alt+. and tab moves use node._focus)", typeof cur()._focus === "function" && (() => { const before = editor.focused; cur()._focus(); return editor.focused === before + 1; })());
+edit()._fire("click"); await tick();
+editor.type("s2\n"); await tick();
+{
+  const realFetch = globalThis.fetch; let release = null, held = false;
+  globalThis.fetch = async (url, options = {}) => {
+    if ((options.method || "GET") === "GET" && String(url).startsWith("/api/") && !held) { held = true; await new Promise((resolve) => { release = resolve; }); }
+    return realFetch(url, options);
+  };
+  calls = []; editor.onSave(); await tick();
+  confirmAnswer = true;
+  tabOf("late.py").querySelector(".cd-tab-x")._fire("click"); await tick();
+  release(); await tick();
+  ok("a save whose tab closed while it looked at the disk never writes", editor.destroyed && !calls.some((c) => c.method === "POST") && disk.text === "s1\n");
+  globalThis.fetch = realFetch;
+}
 
 if (checks.some(([, pass]) => !pass)) process.exitCode = 1;
 else console.log(`\n${checks.length}/${checks.length} code edit checks passed`);

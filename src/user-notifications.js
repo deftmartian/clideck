@@ -7,7 +7,7 @@ const { resolveLiveCaller } = require('./session-agents');
 class UserNotifications {
   constructor({ dataDir, onChange = () => {}, now = Date.now }) {
     this.path = join(dataDir, 'notifications.json'); this.onChange = onChange; this.now = now;
-    this.rows = []; this.error = ''; this.limits = new Map();
+    this.rows = []; this.error = ''; this.transient = false; this.limits = new Map();
     try {
       if (fs.statSync(this.path).size > 1024 * 1024) throw Error('too large');
       const value = JSON.parse(fs.readFileSync(this.path, 'utf8'));
@@ -17,8 +17,9 @@ class UserNotifications {
     } catch (error) { if (error.code !== 'ENOENT') this.error = 'Cannot read notifications.json. The original file was left unchanged.'; }
   }
   snapshot() { return { notices: this.rows.map(row => ({ ...row })), ...(this.error && { error: this.error }) }; }
+  // Fork: a failed save is retried by the next call; only an unreadable file stays latched.
   save() {
-    if (this.error) throw Error(this.error);
+    if (this.error && !this.transient) throw Error(this.error);
     const path = `${this.path}.${process.pid}.tmp`;
     try {
       const fd = fs.openSync(path, 'w', 0o600);
@@ -26,8 +27,9 @@ class UserNotifications {
       fs.renameSync(path, this.path);
     } catch {
       try { fs.unlinkSync(path); } catch {}
-      this.error = 'Cannot save the notification. Check CliDeck storage before trying again.'; throw Error(this.error);
+      this.error = 'Cannot save the notification. Check CliDeck storage before trying again.'; this.transient = true; throw Error(this.error);
     }
+    this.error = ''; this.transient = false;
     this.onChange({ type: 'user.notices', ...this.snapshot() });
   }
   add(sessionId, text, origin = 'agent') {
@@ -36,8 +38,16 @@ class UserNotifications {
     if (times.length >= 10) throw Error('This session sent 10 notifications in a minute. Combine updates and try later.');
     this.limits.set(sessionId, [...times, this.now()]);
     const row = { id: randomUUID(), sessionId, text: text.trim(), at: this.now(), origin };
-    this.rows.push(row); this.rows = this.rows.slice(-50); this.save();
+    const before = this.rows;
+    this.rows = [...before, row].slice(-50);
+    try { this.save(); } catch (error) { this.rows = before; throw error; }   // fork: no unsaved row left in memory
     this.onChange({ type: 'user.notice', ...row }); return row;
+  }
+  removeSession(sessionId) {   // fork: a deleted session leaves no notices or rate-limit entries behind
+    this.limits.delete(sessionId);
+    if (!this.rows.some(row => row.sessionId === sessionId)) return;
+    this.rows = this.rows.filter(row => row.sessionId !== sessionId);
+    try { this.save(); } catch {}
   }
   read(id) {
     if (typeof id !== 'string') throw Error('Expected a notification ID.');

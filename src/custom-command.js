@@ -1,6 +1,7 @@
 const { homedir } = require('os');
 const { delimiter, join } = require('path');
 
+const { isSafeCustomHandle } = require('./fork/resume-handle');
 const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
 
 function augmentedPath(current = process.env.PATH || '', home = homedir()) {
@@ -66,13 +67,18 @@ function createCustomCommandProvider(commandConfig) {
     streamsAgentTextFromScreen: false,
     canResume: commandConfig.canResume === true,
     captureResumeHandle(output) {
-      return captureToken(sessionIdPattern, output);
+      // Fork: terminal output is untrusted text; only a plain token may become a launch argument.
+      const handle = captureToken(sessionIdPattern, output);
+      return isSafeCustomHandle(handle) ? handle : '';
     },
     createLaunch({ command, resumeHandle }) {
-      const source = resumeHandle && commandConfig.canResume && commandConfig.resumeCommand
-        ? commandConfig.resumeCommand.replaceAll('{{sessionId}}', resumeHandle)
-        : command || commandConfig.command;
-      const [executable, ...args] = parseCommand(source);
+      if (resumeHandle && !isSafeCustomHandle(resumeHandle)) throw new Error('The saved resume handle is not a plain token; refusing to pass it to the command.');
+      const resuming = resumeHandle && commandConfig.canResume && commandConfig.resumeCommand;
+      // Fork: split first, then substitute inside each argument, so a handle (from terminal output or a
+      // restored backup) can never become extra arguments.
+      const [executable, ...args] = resuming
+        ? parseCommand(commandConfig.resumeCommand).map((part) => part.replaceAll('{{sessionId}}', resumeHandle))
+        : parseCommand(command || commandConfig.command);
       if (!executable) throw new Error('Custom command is empty.');
       if (process.platform === 'win32'
         && !/\.(?:exe|com)$/i.test(executable)

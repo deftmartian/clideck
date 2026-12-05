@@ -1,7 +1,8 @@
 const { openSync, closeSync, fstatSync, readSync } = require('fs');
 
 const READ_BYTES = 256 * 1024;
-const LINE_BYTES = 256 * 1024;
+// A task_complete can carry a very long final message; the context-usage reader allows 4 MiB too.
+const LINE_BYTES = 4 * 1024 * 1024;
 const TURN_TYPES = new Set(['task_started', 'task_complete', 'turn_aborted']);
 
 // Follow only complete records appended after attachment. Resuming a saved
@@ -56,7 +57,10 @@ function createCodexTurnReader(path, onTurn, onReset = () => {}) {
             const payload = record?.payload;
             if (record?.type === 'event_msg' && TURN_TYPES.has(payload?.type)
                 && typeof payload.turn_id === 'string' && payload.turn_id.length > 0
-                && payload.turn_id.length <= 256) onTurn(payload);
+                && payload.turn_id.length <= 256) {
+              // A throwing listener must not lose the rest of this read: the offset has already advanced.
+              try { onTurn(payload); } catch {}
+            }
           }
         }
         pending = Buffer.alloc(0);

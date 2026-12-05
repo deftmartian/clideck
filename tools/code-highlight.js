@@ -13,7 +13,7 @@ const c = (name) => `var(--code-${name})`;
 export const codeHighlight = HighlightStyle.define([
   // ── prose structure (Markdown and friends) ──
   { tag: t.heading, color: c("heading"), fontWeight: "700" },
-  { tag: t.quote, color: c("string") },                    // also shell $(…) and `…`, which the legacy mode tags "quote"
+  { tag: t.quote, color: c("string") },
   { tag: t.link, color: c("link") },
   { tag: t.emphasis, fontStyle: "italic" },
   { tag: t.strong, fontWeight: "700" },
@@ -81,7 +81,7 @@ export const codeTheme = EditorView.theme({
   // selection (drawSelection): neutral, so every token keeps its hue contrast
   ".cm-selectionBackground": { backgroundColor: c("selection-blur") },
   "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": { backgroundColor: c("selection") },
-  "& ::selection": { backgroundColor: c("selection") },   // only seen if drawSelection() is ever removed
+  "& ::selection": { backgroundColor: c("selection") },   // the native selection, used when drawSelection() is off
   ".cm-selectionMatch": { backgroundColor: c("selection-blur"), outline: "1px solid var(--border-strong)", borderRadius: "2px" },
 
   // brackets
@@ -94,7 +94,7 @@ export const codeTheme = EditorView.theme({
   ".cm-searchMatch.cm-searchMatch-selected": { backgroundColor: c("match-current-bg"), outline: `1px solid ${c("match-current-bg")}` },
   ".cm-searchMatch.cm-searchMatch-selected, .cm-searchMatch.cm-searchMatch-selected *": { color: c("match-current-fg") },
 
-  // folding (when foldGutter() is added)
+  // folding (foldGutter() in tools/code-editor-entry.js)
   ".cm-foldGutter .cm-gutterElement": { boxSizing: "border-box", width: "14px", padding: "0 2px", textAlign: "center", color: c("gutter"), cursor: "pointer" },
   ".cm-foldGutter .cm-gutterElement:hover": { color: c("fg") },
   ".cm-foldPlaceholder": { margin: "0 4px", padding: "0 6px", border: "1px solid var(--border-strong)", borderRadius: "4px", backgroundColor: "var(--surface-3)", color: "var(--dim)" },
@@ -135,5 +135,5 @@ export const codeTheme = EditorView.theme({
   ".cm-tooltip": { border: "1px solid var(--border-strong)", borderRadius: "8px", backgroundColor: "var(--surface-2)", color: "var(--text)", boxShadow: "0 4px 14px var(--shadow)" },
   ".cm-yamlConstant, .cm-yamlConstant *": { color: c("constant") },   // YAML true / null / numbers (tools/code-yaml.js)
   ".cm-specialChar": { color: c("invalid") },
-  ".cm-readAlong": { backgroundColor: "color-mix(in srgb, #f0be4d 26%, transparent)" },
+  ".cm-readAlong": { backgroundColor: c("readalong") },
 });

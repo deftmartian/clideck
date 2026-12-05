@@ -21,6 +21,10 @@
 //   9. driversFromProbe refuses a listing it could not read, rather than reporting no drivers.
 //      The override is built from the names it returns, so an empty list has to mean "none found"
 //  10. probeFilterDrivers against a folder that is not a repository is refused the same way
+//  11. the git environment is an allowlist: GIT_CONFIG_*, GIT_EXTERNAL_DIFF and the like in the service's
+//      own environment never reach git (checked end to end, with an unguarded negative control)
+//  12. a submodule's own config (filter driver) runs on a diff or status unless --ignore-submodules=dirty
+//      is given; with it nothing runs. Real super-project and submodule repositories.
 //
 //   node tests/plugins/git-diff/safety.test.js
 
@@ -31,7 +35,7 @@ const { join } = require('path');
 
 const {
   BASE_ARGS, diffArgs, numstatArgs, filterDrivers, driversFromProbe, probeFilterDrivers,
-  filterOverrideArgs, isValidRefName,
+  filterOverrideArgs, isValidRefName, buildGitEnv, SUBMODULE_ARG,
 } = require('../plugins/git-diff/git');
 
 let failed = 0;
@@ -268,6 +272,58 @@ try {
   for (const bad of ['--help', '-x', 'a b', 'has..dots', 'brace@{0}', 'star*', 'q?', 'colon:', 'tilde~1', 'caret^', '/lead', 'trail/', '.hidden', 'ends.', 'thing.lock', '', 'null\x00byte', 'bell\x07inside', 'double//slash']) {
     check(`isValidRefName: rejects ${JSON.stringify(bad)}`, !isValidRefName(bad));
   }
+
+  // 11. environment allowlist
+  const serviceEnv = {
+    PATH: process.env.PATH, HOME: '/h', LANG: 'C', LC_ALL: 'C', TZ: 'UTC', GIT_EXTERNAL_DIFF: '/x', GIT_CONFIG_COUNT: '1',
+    GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: '/x', GIT_CONFIG_PARAMETERS: "'core.pager=x'", GIT_CONFIG_GLOBAL: '/x',
+    GIT_PAGER: 'x', GIT_ASKPASS: 'x', GIT_SSH_COMMAND: 'x', GIT_EXEC_PATH: '/x', GIT_DIR: '/x', LD_PRELOAD: '/x', SECRET_TOKEN: 's',
+  };
+  const allowed = buildGitEnv(serviceEnv);
+  check('buildGitEnv: keeps PATH, HOME, LANG, LC_*, TZ', ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ'].every((key) => allowed[key] === serviceEnv[key]));
+  check('buildGitEnv: nothing else from the service environment passes',
+    Object.keys(allowed).sort().join() === ['GIT_OPTIONAL_LOCKS', 'GIT_TERMINAL_PROMPT', 'HOME', 'LANG', 'LC_ALL', 'PATH', 'TZ'].sort().join(), Object.keys(allowed).join());
+  check('buildGitEnv: lock and prompt switches are always set', allowed.GIT_OPTIONAL_LOCKS === '0' && allowed.GIT_TERMINAL_PROMPT === '0');
+
+  const envRepo = makeRepo('env');
+  const extScript = makeScript(envRepo, 'envext.sh', 'exit 0');
+  const poisoned = { ...process.env, GIT_EXTERNAL_DIFF: extScript,
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: makeScript(envRepo, 'envfsm.sh', 'exit 1'), GIT_CONFIG_PARAMETERS: `'diff.external=${extScript}'` };
+  const rawWithPoison = execFileSync('git', [...QUOTEPATH_ONLY, 'diff', '--no-color', 'HEAD'], { cwd: envRepo, env: poisoned, encoding: 'utf8' });
+  check('service env: GIT_EXTERNAL_DIFF and GIT_CONFIG_* do run when passed straight to git (control)', ran() && !rawWithPoison.includes('+two'), rawWithPoison);
+  const child = execFileSync(process.execPath, ['-e', `
+    const { makeGit, diffArgs } = require(${JSON.stringify(require.resolve('../plugins/git-diff/git'))});
+    makeGit()(diffArgs('HEAD', 3), ${JSON.stringify(envRepo)}).then((r) => process.stdout.write(r.stdout));`], { env: poisoned, encoding: 'utf8' });
+  check('service env: makeGit never lets them reach git, and the real patch appears', !ran() && child.includes('+two'), child);
+
+  // 12. submodules
+  const sub = (name) => {
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+    const run = (args, cwd) => execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const inner = join(root, name + '-inner'), outer = join(root, name + '-outer');
+    for (const dir of [inner, outer]) { mkdirSync(dir); run(['init', '-q', '-b', 'main'], dir); run(['config', 'user.email', 't@e.c'], dir); run(['config', 'user.name', 'T'], dir); }
+    writeFileSync(join(inner, 'f.txt'), 'base\n'); writeFileSync(join(inner, '.gitattributes'), '* filter=evil\n');
+    run(['add', '.'], inner); run(['commit', '-qm', 'i'], inner);
+    run(['-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', inner, 'sub'], outer); run(['commit', '-qm', 's'], outer);
+    // The submodule's own config names a filter driver the folder-level probe never sees, and a monitor hook.
+    const modules = join(outer, '.git', 'modules', 'sub', 'config');
+    run(['config', '-f', modules, 'filter.evil.clean', makeScript(root, name + '-clean.sh', 'cat')], outer);
+    run(['config', '-f', modules, 'core.fsmonitor', makeScript(root, name + '-fsm.sh', 'exit 1')], outer);
+    writeFileSync(join(outer, 'sub', 'f.txt'), 'changed\n'); writeFileSync(join(outer, 'sub', 'untracked.txt'), 'x\n');
+    return outer;
+  };
+  const outer = sub('sm');
+  git([...BASE_ARGS, 'diff', '--no-color', '--no-ext-diff', '--no-textconv', 'HEAD'], outer);
+  check('submodule: a diff without --ignore-submodules=dirty runs the submodule\'s own filter driver (control)', ran());
+  git([...BASE_ARGS, 'status', '--porcelain=v2', '-z'], outer);
+  check('submodule: so does status (control)', ran());
+  git([...BASE_ARGS, ...diffArgs('HEAD', 3)], outer);
+  check('submodule: diffArgs runs nothing inside the submodule', !ran());
+  git([...BASE_ARGS, ...numstatArgs('HEAD')], outer);
+  check('submodule: numstatArgs runs nothing inside the submodule', !ran());
+  git([...BASE_ARGS, 'status', '--porcelain=v2', '-z', SUBMODULE_ARG], outer);
+  check('submodule: status with SUBMODULE_ARG runs nothing inside the submodule', !ran());
+  check('submodule: SUBMODULE_ARG is --ignore-submodules=dirty', SUBMODULE_ARG === '--ignore-submodules=dirty');
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

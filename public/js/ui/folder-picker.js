@@ -107,7 +107,7 @@ function renderEntries(entries) {
 }
 
 function rowEl(label, path, isParent, hidden) {
-  const b = h("button", "fp-row" + (hidden ? " hidden" : "") + (isParent ? " parent" : ""));
+  const b = h("button", "fp-row" + (hidden ? " is-dot" : "") + (isParent ? " parent" : ""));
   b.type = "button"; b.tabIndex = -1;
   b.append(h("span", "fp-rowic", isParent ? UP : FOLDER));
   const name = h("span", "fp-name"); name.textContent = label; b.append(name);

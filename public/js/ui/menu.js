@@ -99,6 +99,7 @@ export function openMenu(anchor, items, opts = {}) {
         if (it.html != null) label.innerHTML = it.html; else label.textContent = it.label;
         el.append(slot, label);
       } else if (it.html != null) el.innerHTML = it.html; else el.textContent = it.label;
+      if (it.title) el.title = it.title;   // fork: row tooltips (shortcut hints)
       if (it.disabled) { el.disabled = true; el.setAttribute("aria-disabled", "true"); }
       else el.addEventListener("click", () => activate(it));
       root.appendChild(el);

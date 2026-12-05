@@ -34,7 +34,16 @@ function requireTerminalSize(cols, rows) {
   return { cols: size.cols, rows: size.rows };
 }
 
+// Clamp rather than reject: for callers that take a size from a client or a stored entry and need a usable one.
+function clampTerminalSize(cols, rows) {
+  return {
+    cols: Math.min(MAX_COLS, Math.max(MIN_COLS, Number(cols) || DEFAULT_COLS)),
+    rows: Math.min(MAX_ROWS, Math.max(MIN_ROWS, Number(rows) || DEFAULT_ROWS)),
+  };
+}
+
 module.exports = {
+  clampTerminalSize,
   DEFAULT_COLS,
   DEFAULT_ROWS,
   MAX_COLS,

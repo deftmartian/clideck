@@ -31,7 +31,8 @@ test('headless owns each query response and snapshots never repeat version queri
   const { isTerminalReply } = await loadFilter();
   try {
     const text = 'ready\r\n\x1b[>0q\x1b[6n\x1b[c';
-    await capture.write(text, text.length);
+    capture.write(text, text.length);
+    await capture.barrier(text.length);
     assert.equal(reports.length, 3);
     assert.ok(reports.every(isTerminalReply));
     assert.ok(reports.some(reply => reply.includes('xterm.js(')));
@@ -39,7 +40,7 @@ test('headless owns each query response and snapshots never repeat version queri
     assert.doesNotMatch(snapshot.data, /\x1b\[>0q/);
     assert.match(snapshot.data, /ready/);
     const restored = new ServerCapture({ cols: 80, rows: 24, onReply: s => reports.push(s) });
-    try { await restored.write(snapshot.data, snapshot.data.length); } finally { restored.dispose(); }
+    try { restored.write(snapshot.data, snapshot.data.length); await restored.barrier(snapshot.data.length); } finally { restored.dispose(); }
     assert.equal(reports.length, 3);
   } finally { capture.dispose(); }
 });

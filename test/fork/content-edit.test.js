@@ -64,7 +64,7 @@ test('saves a shown file through the content route, keeping mode and leaving no 
     const id = await show({ path });
     const read = await source(id);
     assert.equal(read.status, 200);
-    assert.deepEqual({ ...read.json, revision: undefined }, { ok: true, writable: true, text: 'print(1)\n', revision: undefined });
+    assert.deepEqual({ ...read.json, revision: undefined }, { ok: true, writable: true, text: 'print(1)\n', links: 1, revision: undefined });
     assert.equal(read.json.revision, sha('print(1)\n'));
     const before = statSync(path);
     const saved = await save(id, 'print(2)\n', read.json.revision);
@@ -98,17 +98,21 @@ test('a stale revision is a conflict and the file is untouched; concurrent saves
   });
 });
 
-test('piped (stdin) and non-text previews are read-only', async () => {
+test('piped (stdin) and non-editable previews are read-only', async () => {
   await withServer(async ({ cwd, call, show, source, save }) => {
     const piped = await show({ payload: 'print(1)\n', kind: 'text', name: 'piped.py' });
     for (const result of [await source(piped), await save(piped, 'x', sha('print(1)\n'))]) {
       assert.equal(result.status, 409);
       assert.equal(result.json.error, 'read_only');
     }
-    writeFileSync(join(cwd, 'notes.md'), '# hi\n');
-    const markdown = await show({ path: join(cwd, 'notes.md') });
-    assert.equal((await save(markdown, '# x\n', sha('# hi\n'))).json.error, 'read_only');
-    assert.equal(readFileSync(join(cwd, 'notes.md'), 'utf8'), '# hi\n');
+    const pipedMarkdown = await show({ payload: '# hi\n', kind: 'markdown', name: 'piped.md' });
+    for (const result of [await source(pipedMarkdown), await save(pipedMarkdown, '# x\n', sha('# hi\n'))]) {
+      assert.equal(result.json.error, 'read_only');
+    }
+    writeFileSync(join(cwd, 'data.csv'), 'a,b\n');
+    const csv = await show({ path: join(cwd, 'data.csv') });
+    assert.equal((await save(csv, 'c,d\n', sha('a,b\n'))).json.error, 'read_only');
+    assert.equal(readFileSync(join(cwd, 'data.csv'), 'utf8'), 'a,b\n');
     assert.equal((await call('POST', '/api/content/not-a-real-id/save', { body: { sessionId: 'editor-session', text: 'x', revision: 'y' } })).status, 404);
   });
 });
@@ -174,6 +178,20 @@ test('files over 1 MiB, non-UTF-8 files and oversized saves are refused', async 
   });
 });
 
+test('a file-backed Markdown preview is editable and reports its link count', async () => {
+  await withServer(async ({ cwd, show, source, save }) => {
+    writeFileSync(join(cwd, 'notes.md'), '# hi\n');
+    const id = await show({ path: join(cwd, 'notes.md') });
+    const read = (await source(id)).json;
+    assert.equal(read.writable, true);
+    assert.equal(read.links, 1);
+    assert.equal((await save(id, '# x\n', read.revision)).status, 200);
+    assert.equal(readFileSync(join(cwd, 'notes.md'), 'utf8'), '# x\n');
+    linkSync(join(cwd, 'notes.md'), join(cwd, 'twin.md'));
+    assert.equal((await source(id)).json.links, 2);
+  });
+});
+
 test('hard-linked files are refused so their link relationship is preserved', async () => {
   await withServer(async ({ cwd, show, source, save }) => {
     const path = join(cwd, 'linked.py');
@@ -230,4 +248,27 @@ test('the Files editor still saves through the shared save', async () => {
     const stale = await call('POST', '/api/files', { body: { sessionId: 'editor-session', action: 'save', path, text: 'newer\n', revision: read.json.revision } });
     assert.equal(stale.json.error, 'conflict');
   });
+});
+
+test('content.open accepts a boolean split for a path open and nothing else', () => {
+  const { hasValidControlFields } = require('../../src/control');
+  const open = (extra) => hasValidControlFields({ type: 'content.open', sessionId: 's', path: '/a/b.md', ...extra });
+  assert.equal(open({}), true);
+  assert.equal(open({ split: true }), true);
+  assert.equal(open({ split: 'yes' }), false);
+  assert.equal(hasValidControlFields({ type: 'content.open', sessionId: 's', name: 'n.md', kind: 'markdown', data: '#', split: true }), false);
+});
+
+test('a listing names the target of a symlink, which is what the engine keys a document by', async () => {
+  const { Files } = require('../../src/files');
+  const dir = mkdtempSync(join(tmpdir(), 'clideck-links-'));
+  try {
+    writeFileSync(join(dir, 'real.md'), '# x\n');
+    symlinkSync(join(dir, 'real.md'), join(dir, 'alias.md'));
+    const listing = await new Files().request({ action: 'list', path: dir });
+    const alias = listing.entries.find((entry) => entry.name === 'alias.md');
+    assert.equal(alias.symlink, true);
+    assert.equal(alias.target, 'real.md');
+    assert.equal(listing.entries.find((entry) => entry.name === 'real.md').target, undefined);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

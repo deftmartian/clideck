@@ -29,6 +29,7 @@ const { execFile } = require('child_process');
 const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const GIT_TIMEOUT = 15000;
 const MAX_BUFFER = 4 * 1024 * 1024;
+const SUBMODULE_ARG = '--ignore-submodules=dirty';
 
 // Applied to every git call. quotepath=false keeps non-ASCII paths readable in the patch.
 // Setting core.fsmonitor to nothing stops git running the repository's monitor hook, which
@@ -56,13 +57,19 @@ const BASE_ARGS = [
 // --no-ext-diff drops diff.external, --no-textconv drops the textconv drivers. Both cost
 // output a diff panel does not need: an external driver's formatting, and text extracted from
 // binary files such as PDFs, which show as binary instead. Both run a command per poll.
+//
+// --ignore-submodules=dirty: deciding whether a submodule is dirty runs git INSIDE it (status), under
+// that submodule's own config, whose filter drivers were never probed (only the folder's own were), so a
+// hostile submodule's filter.<name>.clean would run on every poll. "dirty" still shows a moved submodule
+// pointer but never scans its worktree. core.fsmonitor= does not need this: -c reaches the child git.
+// Every command that can descend into a submodule must carry it (SUBMODULE_ARG).
 function diffArgs(base, context) {
-  return ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--find-renames', `-U${context}`, base];
+  return ['diff', '--no-color', '--no-ext-diff', '--no-textconv', SUBMODULE_ARG, '--find-renames', `-U${context}`, base];
 }
 
 // Same guards, used for the file list when a patch is too large to parse.
 function numstatArgs(base) {
-  return ['diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', '--find-renames', base];
+  return ['diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', SUBMODULE_ARG, '--find-renames', base];
 }
 
 // A filter driver's clean command is the one execution path no diff flag closes: git runs it to
@@ -139,13 +146,38 @@ function isValidRefName(value) {
   return true;
 }
 
-// GIT_OPTIONAL_LOCKS=0 stops `git diff` taking index.lock to refresh the index stat cache.
-// Without it, polling a folder where an agent is also running git can collide on that lock.
-// GIT_TERMINAL_PROMPT=0 stops git ever blocking on a credential prompt.
-const GIT_ENV = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' };
-// A plugin can be launched from a Git hook. Its inherited repository/index
-// overrides must not redirect reads away from the folder selected in the panel.
-for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES']) delete GIT_ENV[key];
+// Git runs with an allowlisted environment, never a copy of the service's own. Several variables
+// make git execute or load something of the caller's choosing: GIT_CONFIG_COUNT / GIT_CONFIG_KEY_n /
+// GIT_CONFIG_VALUE_n and GIT_CONFIG_PARAMETERS inject config (core.fsmonitor, diff.external, filter
+// drivers, all of which BASE_ARGS and the probe assume come only from files), GIT_EXTERNAL_DIFF names
+// a diff program, GIT_PAGER / GIT_ASKPASS / GIT_SSH_COMMAND / GIT_EXEC_PATH / GIT_CONFIG_GLOBAL /
+// GIT_CONFIG_SYSTEM redirect what git runs or reads, and LD_PRELOAD or LD_LIBRARY_PATH would load code
+// into git itself. A denylist cannot keep up with the set (git adds variables), so only what git
+// genuinely needs gets through:
+//   PATH, TMPDIR/TEMP/TMP      finding git and its helpers, and scratch space
+//   HOME, XDG_CONFIG_HOME      where the user's own git config lives (the probe lists it; git reads the same)
+//   USERPROFILE, HOMEDRIVE, HOMEPATH, SYSTEMROOT, WINDIR   the Windows equivalents git needs to start
+//   LANG, LC_*, TZ             locale and time zone (output encoding of paths and dates)
+// GIT_OPTIONAL_LOCKS=0 stops `git diff` taking index.lock to refresh the index stat cache. Without it,
+// polling a folder where an agent is also running git can collide on that lock. GIT_TERMINAL_PROMPT=0
+// stops git ever blocking on a credential prompt. The GIT_DIR family (inherited when the service was
+// itself launched from a Git hook) is never on the list, so it cannot redirect reads away from the
+// folder selected in the panel.
+const GIT_ENV_ALLOW = new Set([
+  'PATH', 'HOME', 'XDG_CONFIG_HOME', 'TMPDIR', 'TEMP', 'TMP', 'LANG', 'TZ',
+  'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'SYSTEMROOT', 'WINDIR',
+]);
+function buildGitEnv(source = process.env) {
+  const env = {};
+  for (const [key, value] of Object.entries(source || {})) {
+    if (typeof value !== 'string') continue;
+    if (GIT_ENV_ALLOW.has(key) || key.startsWith('LC_')) env[key] = value;
+  }
+  env.GIT_OPTIONAL_LOCKS = '0';
+  env.GIT_TERMINAL_PROMPT = '0';
+  return env;
+}
+const GIT_ENV = buildGitEnv(process.env);
 
 // Run git and never throw — callers branch on ok.
 function runGit(args, cwd) {
@@ -177,6 +209,12 @@ function runGit(args, cwd) {
 function makeGit(drivers = []) {
   const prefix = [...BASE_ARGS, ...filterOverrideArgs(drivers)];
   return (args, cwd) => runGit([...prefix, ...args], cwd);
+}
+
+// The same prefix and environment makeGit uses, for the one caller that needs a child process with
+// stdin (src/fork/changes.js, `git cat-file --batch`). It adds no git call of its own.
+function gitPrefix(drivers = []) {
+  return [...BASE_ARGS, ...filterOverrideArgs(drivers)];
 }
 
 // What a `git config --list --includes -z` result means, kept apart from the call so the rule can be
@@ -365,6 +403,9 @@ async function numstatFiles(git, repoRoot, base) {
 module.exports = {
   EMPTY_TREE,
   BASE_ARGS,
+  SUBMODULE_ARG,
+  GIT_ENV_ALLOW,
+  buildGitEnv,
   diffArgs,
   numstatArgs,
   isValidDriverName,
@@ -373,6 +414,9 @@ module.exports = {
   filterOverrideArgs,
   isValidRefName,
   makeGit,
+  gitPrefix,
+  GIT_ENV,
+  GIT_TIMEOUT,
   probeFilterDrivers,
   resolveRepo,
   resolveBase,

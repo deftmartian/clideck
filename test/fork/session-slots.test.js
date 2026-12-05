@@ -54,7 +54,7 @@ function fixture() {
   const emit = (id, data) => {
     const session = sessions.get(id), start = session.outputSeq;
     session.replayRing.append(data, start); session.outputSeq += data.length;
-    stream.queueOutput(id, data, start, session.outputSeq);
+    stream.deliverOutput(id);
   };
   const socket = () => { const ws = new FakeSocket(); ws.acknowledge = m => stream.acknowledge(ws, m); stream.register(ws); return ws; };
   stream.start();
@@ -274,7 +274,7 @@ test('the engine advertises slots in sessions.inventory and an old slot-less cli
   assert.equal(echoed.id, shell.id);
   assert.equal(shell.cols, 60, 'the side slot sized its own PTY');
   assert.equal(agent.cols, 80);
-  assert.ok(frames.filter(m => m.id === agent.id && ['output', 'session.sync', 'session.snapshot', 'session.subscribed'].includes(m.type)).every(m => !('slot' in m)),
+  assert.ok(frames.filter(m => m.id === agent.id && ['output', 'session.sync', 'session.snapshot', 'session.sync'].includes(m.type)).every(m => !('slot' in m)),
     'main frames never carry slot');
   socket.send(JSON.stringify({ type: 'session.unsubscribe', id: 'anything' }));
   await new Promise(r => setTimeout(r, 100));

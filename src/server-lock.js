@@ -10,6 +10,7 @@ const {
 } = require('fs');
 const { join } = require('path');
 const { ensurePrivateDataDir } = require('./private-data-dir');
+const { lockOwnerReplaced } = require('./fork/lock-owner');
 
 function isPidAlive(pid) {
   const value = Number(pid);
@@ -29,6 +30,7 @@ class ServerLock {
     this.pid = Number(options.pid || process.pid);
     this.now = options.now || (() => new Date().toISOString());
     this.pidAlive = options.isPidAlive || isPidAlive;
+    this.ownerReplaced = options.ownerReplaced || lockOwnerReplaced;
     this.owned = null;
     ensurePrivateDataDir(options.dataDir);
   }
@@ -45,8 +47,10 @@ class ServerLock {
   acquire({ host, port, url }) {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const existing = this.read();
-      if (existing && this.pidAlive(existing.pid)) return { ok: false, lock: existing };
-      if (existsSync(this.path)) rmSync(this.path, { force: true });
+      // Fork: a live pid that started after the lock was written is a reused pid, not the owner.
+      if (existing && this.pidAlive(existing.pid) && !this.ownerReplaced(existing)) return { ok: false, lock: existing };
+      // Fork: two starts meeting one stale lock must not delete each other's fresh lock.
+      if (existsSync(this.path) && JSON.stringify(this.read()) === JSON.stringify(existing)) rmSync(this.path, { force: true });
       const lock = { pid: this.pid, host, port, url, startedAt: this.now() };
       let descriptor;
       try {

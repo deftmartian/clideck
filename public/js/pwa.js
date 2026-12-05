@@ -1,3 +1,4 @@
+import { reloadApp } from "./fork-reload.js";   // fork: reload without the unload prompt
 const updateBanner = document.getElementById('pwa-update-banner');
 const updateMessage = document.getElementById('pwa-update-message');
 const updateAction = document.getElementById('pwa-update-action');
@@ -57,7 +58,7 @@ export function registerPwa() {
   pageReloadButton = document.getElementById('mobile-page-reload');
   installButton = document.getElementById('mobile-composer-install');
   syncInstallButton();
-  pageReloadButton?.addEventListener('click', () => window.location.reload());
+  pageReloadButton?.addEventListener('click', () => reloadApp());
   installButton?.addEventListener('click', promptInstall);
   if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
 
@@ -92,7 +93,7 @@ export function registerPwa() {
 
 updateAction?.addEventListener('click', () => {
   if (reloadReady) {
-    window.location.reload();
+    reloadApp();
     return;
   }
   if (!waitingWorker) return;

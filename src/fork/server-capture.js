@@ -1,5 +1,6 @@
 'use strict';
 
+// The module ships only under dist/public (the package has no public/), so it is found through the static root.
 const { installScrollbackPreservation } = require(require('../static').publicFile('/js/terminal-scrollback.js'));
 const { Terminal } = require('@xterm/headless');
 const { SerializeAddon } = require('@xterm/addon-serialize');
@@ -7,7 +8,6 @@ const { requireTerminalSize } = require('./terminal-size');
 const { trimUtf8Prefix } = require('./replay-ring');
 
 const SCROLLBACK_LINES = 5000;
-const MENU_LINES = 80;
 const SNAPSHOT_SCROLLBACK_LINES = 1000;
 const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 const CAPTURE_HIGH_WATER = 1024 * 1024;
@@ -40,14 +40,13 @@ class ServerCapture {
     this.processing = false;
     this.drainScheduled = false;
     this.sourcePaused = false;
-    this.writePasses = 0;
     this.disposed = false;
-    this.suppressRepliesUntilSeq = 0;
+    this.suppressingReplies = false;   // true while the batch being parsed is replayed history
     this.onReply = typeof onReply === 'function' ? onReply : () => {};
     this.onPause = typeof onPause === 'function' ? onPause : () => {};
     this.onResume = typeof onResume === 'function' ? onResume : () => {};
     this.replyDisposable = this.terminal.onData(data => {
-      if (this.processedSeq < this.suppressRepliesUntilSeq) return;
+      if (this.suppressingReplies) return;
       this.onReply(data);
     });
   }
@@ -120,9 +119,10 @@ class ServerCapture {
     const bytes = writes.reduce((total, item) => total + item.bytes, 0);
     const atSeq = writes[writes.length - 1].atSeq;
     this.processing = true;
-    this.writePasses += 1;
+    this.suppressingReplies = first.suppressReplies;
     this.terminal.write(data, () => {
       this.processing = false;
+      this.suppressingReplies = false;
       this.queuedBytes = Math.max(0, this.queuedBytes - bytes);
       if (!this.disposed) this.processedSeq = Math.max(this.processedSeq, atSeq);
       this.processedOperation = Math.max(
@@ -156,14 +156,13 @@ class ServerCapture {
   }
 
   write(data, atSeq, { suppressReplies = false } = {}) {
-    if (this.disposed) return Promise.resolve(false);
+    if (this.disposed) return;
     const text = String(data || '');
     const targetSeq = Number(atSeq);
     if (!Number.isSafeInteger(targetSeq) || targetSeq < this.enqueuedSeq) {
-      return Promise.reject(new RangeError('capture writes must have monotonic sequence numbers'));
+      throw new RangeError('capture writes must have monotonic sequence numbers');
     }
     const suppress = Boolean(suppressReplies);
-    if (suppress) this.suppressRepliesUntilSeq = Math.max(this.suppressRepliesUntilSeq, targetSeq);
     this.enqueuedSeq = targetSeq;
     if (text) {
       const bytes = Buffer.byteLength(text);
@@ -191,7 +190,6 @@ class ServerCapture {
       }
     }
     this._scheduleDrain();
-    return this.barrier(targetSeq);
   }
 
   resize(cols, rows) {
@@ -228,7 +226,8 @@ class ServerCapture {
     while (true) {
       // SerializeAddon preserves tracking but omits the mouse wire encoding.
       // Read the pinned xterm service so reconnect cannot turn SGR reports into legacy bytes.
-      const encoding = this.terminal._core.mouseStateService.activeEncoding;
+      // Fork: a private xterm field; if a bump renames it only the SGR mouse restore is lost, not every snapshot.
+      const encoding = this.terminal._core?.mouseStateService?.activeEncoding;
       const mouseMode = encoding === 'SGR' ? '\x1b[?1006h' : encoding === 'SGR_PIXELS' ? '\x1b[?1016h' : '';
       const data = this.serializer.serialize({ scrollback }) + '\x1b[?1006l\x1b[?1016l' + mouseMode;
       const bytes = Buffer.byteLength(data);
@@ -273,16 +272,6 @@ class ServerCapture {
     }
   }
 
-  stats() {
-    return {
-      processedSeq: this.processedSeq,
-      enqueuedSeq: this.enqueuedSeq,
-      queuedBytes: this.queuedBytes,
-      paused: this.sourcePaused,
-      writePasses: this.writePasses,
-    };
-  }
-
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
@@ -303,7 +292,6 @@ module.exports = {
   CAPTURE_HIGH_WATER,
   CAPTURE_RECOVERY,
   MAX_SNAPSHOT_BYTES,
-  MENU_LINES,
   SCROLLBACK_LINES,
   SNAPSHOT_SCROLLBACK_LINES,
   ServerCapture,

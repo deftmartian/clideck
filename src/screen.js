@@ -58,7 +58,14 @@ class Screen {
     this.cachedLines = null;
     this.cols = Math.max(20, Number(cols || this.cols));
     const nextRows = Math.max(5, Number(rows || this.rows));
-    while (this.screen.length > nextRows) this.history.push(this.screen.shift() || []);
+    // Like a terminal: blank rows below the cursor go first; only then do top rows move to history, and the
+    // cursor moves up with them.
+    let removed = 0;
+    while (this.screen.length > nextRows) {
+      const last = this.screen[this.screen.length - 1];
+      if (this.screen.length - 1 > this.y && !rowText(last).trim()) this.screen.pop();
+      else { this.history.push(this.screen.shift() || []); removed += 1; }
+    }
     while (this.screen.length < nextRows) this.screen.push([]);
     for (const row of this.screen) {
       if (row[this.cols] === CONTINUATION) {
@@ -73,7 +80,7 @@ class Screen {
       }
     }
     this.rows = nextRows;
-    this.y = Math.min(this.y, this.rows - 1);
+    this.y = Math.max(0, Math.min(this.y - removed, this.rows - 1));   // rows moved to history take the cursor up with them
     this.x = Math.min(this.x, this.cols);
     this.trimHistory();
   }
@@ -252,7 +259,8 @@ class Screen {
       // 2.1.3xx probes for kitty graphics with an APC query; printed, its payload landed on the input
       // prompt line, so the session never looked idle.
       if (this.state === 'string' || this.state === 'osc') {
-        // Like xterm: ST (ESC \\) or BEL ends the string; CAN/SUB abort it; an ESC that does not
+        // ST (ESC \\) ends the string. BEL also ends it here, although xterm lets BEL end only an OSC: being
+        // lenient costs nothing in a heuristic parser. CAN/SUB abort it; an ESC that does not
         // start ST begins a new sequence, so an unterminated string cannot swallow later output.
         if (this.oscEscape) {
           if (character === '\x1b') continue;

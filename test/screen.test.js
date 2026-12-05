@@ -240,3 +240,18 @@ test('repeated screen reads stay isolated and invalidate on output and resize', 
   screen.resize(20, 5);
   assert.deepEqual(screen.lines(), ['Original', 'Updated']);
 });
+
+test('shrinking rows keeps the cursor on its text', () => {
+  const screen = new Screen(40, 10);
+  screen.write('one\r\ntwo\r\nthree');
+  screen.resize(40, 5);
+  screen.write('\r\nfour');
+  assert.deepEqual(screen.lines().slice(-4), ['one', 'two', 'three', 'four']);
+
+  const full = new Screen(40, 6);
+  full.write('a\r\nb\r\nc\r\nd\r\ne\r\nf');
+  full.resize(40, 5);
+  assert.equal(full.y, 4, 'one row went to history and the cursor moved up with it');
+  full.write('\r\ng');
+  assert.deepEqual(full.lines().filter(Boolean), ['a', 'b', 'c', 'd', 'e', 'f', 'g']);
+});

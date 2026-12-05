@@ -2,7 +2,7 @@
 
 The maintenance record for the fork: what it changes and why, what to check when
 rebasing onto the next upstream release, how to verify, and the deployment
-boundary. The fork is `2.7.0-fork.14` on upstream `6bf390a` (CliDeck 2.7.0, tag
+boundary. The fork is `2.7.0-fork.15` on upstream `6bf390a` (CliDeck 2.7.0, tag
 `v2.7.0`). The v2 engine and plugin SDK replace v1; Autopilot is retired.
 
 ## Rebasing onto a new upstream release
@@ -23,6 +23,163 @@ Always commit `public/`: a package cannot restore client sources or tests.
    and packaging", then add a release entry here and update the hotspots.
 
 ## Releases
+
+### 2.7.0-fork.15
+
+The Changes view, click-to-edit in Files, the keyboard rework, and the first
+cleanup wave from a full review of the fork. Upgrade when convenient. Expect
+these behaviour changes: Trim & Copy, dictation and read-aloud default to
+Ctrl+Alt chords (see below), Ctrl+W asks before closing the tab while
+sessions are live, and a single click in Files opens the file.
+
+Files (`feat/files-edit`).
+
+- **Click to edit.** A single click on a file opens it in one reusable preview
+  tab (italic title) that the next click replaces; a double-click, Enter or
+  any edit pins it. Text and code open in the editable code view; Markdown
+  opens rendered, with Edit / Preview in the same tab (unsaved text, undo and
+  the dirty mark survive the toggle, and Ctrl+S saves from either). A single
+  click previews only a regular, non-symlink file up to 5 MiB; anything else
+  just selects. Documents open beside Files (`content.open` `split`).
+- **The textarea editor is gone** (review decision D-19). The recovery window
+  stays. Delete asks inline for the exact name; `prompt()` and `confirm()` are
+  no longer used in Files. Rename, move and delete refuse while a tab holds
+  unsaved text for that file. Hard-linked files and mixed line endings are
+  refused before editing starts, and again before each save.
+
+Engine lifecycle and transport (`cleanup/server-lifecycle`).
+
+- Stuck sessions escalate to SIGKILL of the whole process group, and shutdown
+  is bounded. Crash handlers log unhandled rejections and keep the engine up:
+  it hosts live sessions.
+- **Security: resume handles.** A handle that starts with `-` or holds control
+  characters is refused at capture, launch, resume and backup restore, so a
+  captured handle can no longer become a CLI option.
+- A `server.lock` whose pid was reused is treated as stale (engine and desktop
+  launcher). Autosave writes only changed history. Transcript reads are
+  bounded. Resume-handle scans cover the whole output (chunk plus overlap).
+- Large control messages have their own backlog limit and no longer close the
+  socket; a client that could not measure its pane no longer sets the PTY
+  size. The unused
+  `session.subscribed` message is no longer sent.
+- Prompt text from a paste is stripped of terminal escapes, so a pasted
+  `ESC[201~` cannot end bracketed paste early.
+- `test/fork/pack.test.js` packs the package and starts the engine from the
+  tarball, so a server require of a file the package does not ship fails the
+  suite.
+
+Code view (`cleanup/codeview-and-tokenizers`).
+
+- Shell and Dockerfile highlighting fixes (assignments, `+=` arrays,
+  indented and continued instructions), with nesting and lookahead bounded so a
+  hostile file cannot exhaust memory or stall on a long line.
+- Lifecycle fixes: dirty baseline after save, late awaits after close, wrap,
+  focus and reload; the find counter no longer rescans on scroll.
+- `@codemirror/lang-sql` is declared; unused `lang-go`, `lang-javascript` and
+  `@lezer/common` are dropped.
+
+CSS (`cleanup/css-fork-overrides`).
+
+- `public/css/app.css` is byte-identical to upstream again. Every fork style
+  fix lives in `public/css/fork.css`, loaded last.
+- Fixes: menu, picker and toast stacking; `--faint` text readable (4.5:1);
+  solid danger fills; keyboard reveal for hover-only controls; reduced motion;
+  engine and update banners no longer overlap (a body class set from the
+  engine banner, not `:has()`, which stalled Firefox on large DOM changes).
+
+Changes view (`feat/changes-view`).
+
+- **Changes view.** A read-only git view per session replaces the Git Changes
+  plugin's header button: every changed file with status, +/- counts and
+  staged / unstaged / untracked markers, highlighted unified or side-by-side
+  diffs, scopes Uncommitted / Staged / Unstaged / Branch vs base (the default
+  for `spawn --worktree` workers), live refresh, hunk and file navigation. See
+  "Changes view".
+- **`clideck show --kind diff`** draws per-file sections with highlighting; a
+  removed `-- comment` line is no longer dropped and binary, rename, mode and
+  `\ No newline` lines no longer shift the numbers.
+- **Security: the Git Changes plugin's git environment is an allowlist**
+  (previously the service environment minus six variables), and git no longer
+  runs inside submodules (`--ignore-submodules=dirty`), whose filter drivers the
+  folder probe never read. Ships on its own in the first commit of the branch.
+
+Keyboard and mouse handling (`fix/key-bindings`). All of it stays in the fork;
+no upstream PRs. The binding table is in "Fork features" > Shortcuts.
+
+- **Ctrl+Shift+C copies** the terminal selection (main terminal and side
+  shells) and cancels the key; the browser's default was the DevTools picker.
+  It keeps the selection. **Ctrl+C** with a selection copies and now clears it,
+  so a second Ctrl+C sends `^C` (the side shell already did this).
+- **Hotkey dispatcher.** A held key no longer re-fires (it is swallowed, so a
+  held F5 cannot reload); IME composition (`isComposing`, keyCode 229) and
+  AltGr are ignored; Meta counts as Ctrl on a Mac only (on Linux Super+Q no
+  longer triggers a "Ctrl+Q" binding). Shift+Enter and Ctrl+C-copy have the
+  same composition guard. Ctrl+Shift+K and Ctrl+F match the physical key.
+- **Hotkeys fire from text fields.** The code editor, the mobile composer and
+  the search bar no longer swallow registered hotkeys, so dictation works
+  everywhere. Only a chord with Ctrl, Alt or Meta, or a function key, fires
+  from a field; plain typing keys never do, and neither do the editing chords
+  Ctrl+A/C/V/X/Z/Y/S/F/H/G/D. The shortcut recorder stays exempt.
+- **Side shells** gain Ctrl+F search over their own scrollback and
+  `mouseEventsRequireAlt`, like the main terminal. They do **not** get the
+  dictation key. Dictation commits into the agent session's draft and its
+  listening composer is anchored to the agent terminal (`plugin-composition.js`,
+  `terminal-draft.js`, the plugin host's active-session call), so routing it into
+  a shell needs a second composer surface and several upstream files. Rather
+  than let the text land in the wrong place, no plugin hotkey fires from a
+  side shell (nor from its search field). The dictation chord is swallowed
+  there, not sent to the shell, with a short toast ("Dictation works in the
+  agent terminal."); every other key goes to the shell. Dictate from the
+  agent terminal or the code editor.
+- **Ctrl+F** still opens search, but a second Ctrl+F while the search field has
+  focus closes it and sends `^F` to the program (readline forward-char, vim
+  page-down, fzf). A held Ctrl+F opens the bar once and does nothing more.
+- **Ctrl+W** is reserved by the browser and cannot be intercepted. The page now
+  asks before it unloads while any session is live (`beforeunload`;
+  `fork-unload-guard.js`). Sessions keep running either way. Not applied in
+  the desktop shell, which owns its close handling. The app's own reloads (the
+  stale-UI Refresh, a finished restore, the phone reload button and PWA
+  update, the connection banner) skip it through `reloadApp()` in
+  `fork-reload.js`, a one-shot flag. The code view's unsaved edits guard is
+  separate and unchanged.
+- **Defaults moved off bare function keys.** Trim & Copy (was F8) is now
+  remappable (Settings > Behavior, stored per browser as
+  `clideck.trimCopyShortcut`, part of a browser backup) and defaults to
+  `Ctrl+Alt+X`. Dictation (was F4) defaults to `Ctrl+Alt+M`; read selection
+  (was F5) to `Ctrl+Alt+R`. The plugin manager saves a plugin's whole settings
+  on any change, so an install that ever changed another setting of either
+  plugin has the old default stored as if chosen. A one-time migration
+  (`src/fork/plugin-shortcut-migration.js`, run at plugin-manager start,
+  marker file `.fork-shortcut-defaults-v1` in the data directory, not a config key, so a restore cannot clear it and the broadcast config stays unchanged) replaces a
+  stored value that is exactly F4 (dictation) or F5 (read aloud) with the new
+  default; any other stored value, including a cleared one, stays, and it
+  runs once. A deliberate F4 or F5 is reset by this and can be re-recorded
+  in the plugin's settings (it then sticks). Trim & Copy had no saved value,
+  so its old F8 needs re-recording once (or set it to F8 in Settings); a
+  stored Trim & Copy chord that is not a function key or a Ctrl/Alt chord is
+  ignored in favour of the default. Why these chords: they sit on the Ctrl+Alt layer the
+  fork already uses; none is bound by GNOME (checked in the `wm`, `shell`,
+  `media-keys` and `mutter` keybinding schemas: only the arrows, Tab, Esc and
+  Delete are taken with Ctrl+Alt), by Firefox or Chromium on Linux, or by
+  CliDeck; Ctrl+Alt+F-keys were avoided because Linux uses them to switch
+  virtual terminals, and Ctrl+Alt+T because many desktops open a terminal
+  there. X, M and R read as scissors, mic and read. Terminal programs rarely
+  bind them, but not never: readline's emacs keymap has `M-C-r` (revert-line),
+  and Emacs uses C-M-r for regexp search and C-M-x for eval-defun; those are
+  lost in the agent terminal while the default stands (Ctrl+Alt+M reaches a
+  shell as ESC CR and bash only rings the bell). Firefox's Reader View on Linux is Ctrl+Alt+R; the page
+  cancels it first.
+- **Middle-click closes a document tab** (dock tabs and group tabs, including
+  side shells and the app workspace tab). The Terminal tab and the terminal
+  itself are untouched, so Linux middle-click paste still works.
+- **Tooltips** name the binding, generated from it: Trim & Copy follows a
+  remap; the search field, "Move to new group", "Open a side shell" and a new
+  "Focus next group" tab-menu row show theirs.
+- Behaviour changes to expect: dictation does nothing from a side shell; F8, F4 and F5 stop being claimed from terminal
+  programs unless re-recorded; Ctrl+C after a copy is `^C`; a held hotkey acts
+  once; Ctrl+W asks before closing the tab.
+- Not in this change: a central keymap registry, a help overlay, session
+  navigation keys in the browser, phone key-row additions.
 
 ### 2.7.0-fork.14
 
@@ -269,11 +426,30 @@ needs `--interrupt-existing`. Files: `src/fork-workers.js`, `src/fork/cli.js`.
 **Files workspace.** A per-session tab starting at the session cwd, with
 absolute-path navigation (engine user's permissions). Lists cap at 5,000
 entries. Upload, rename, Move, delete (exact name; recursive needs a second
-confirmation; no trash), new file, preview, Insert path, and download
-(`GET /api/files/download`, regular files, no Range). Text editing takes UTF-8
-files up to 1 MiB, keeps CRLF, mode and ownership, rejects stale saves by
-content revision and writes by temp-file replacement. Dirty edits survive
-reconnect. Files: `src/files.js`, `public/js/ui/files.js`.
+confirmation; no trash), new file, Insert path, and download
+(`GET /api/files/download`, regular files, no Range). Files edits nothing
+itself: opening a file is editing it, in a document tab. **Click model** (like
+VS Code's preview tab, `public/js/fork-doc-tabs.js`): a single click selects
+the file and, for a regular non-symlink file up to 5 MiB, opens it in the
+session's one reusable italic preview tab; the next single click replaces it.
+Double-click, Enter, Open, a double-click on the tab, or any edit pins it
+(Enter, Open and double-click also open binaries, large files and symlinks
+through the existing viewers; a symlink is keyed by its target's name, which the
+listing reports as `target`). A folder click selects; double-click or Enter
+navigates. Documents open beside Files (`content.open` carries `split:true`,
+live only, placement only). Text and code files open already editable in the
+code view without taking the keyboard from Files; Markdown opens in Preview
+with Edit one click away (see "Code view and editing"). The preview choice is
+a client-side intent matched when the file's `content.show` arrives (the engine
+keys a document by file name); after a reload every tab is pinned. A single
+click the engine refuses (a small binary) reports in Files' status line, not a
+toast. Delete asks for the exact name in the inline form and a non-empty folder
+asks a second inline question; the recovery window confirms inside itself (no
+`prompt()` or `confirm()` in Files). Rename, move and delete refuse while a tab
+holds unsaved text for the file or folder and close clean tabs afterwards. Saves
+keep CRLF, mode and ownership, reject stale revisions and write by temp-file
+replacement (see "Code view and editing"). Files: `src/files.js`,
+`public/js/ui/files.js`, `public/js/fork-doc-tabs.js`.
 
 **Attachments and clipboard.** Attach, terminal drops and file-only pastes share
 a per-session draft tray (any file type). Two uploads run and eight wait; 32
@@ -283,7 +459,7 @@ attachment and the server's acceptance. Codex, Claude Code and Grok get one
 bracketed paste per image, 1700 ms apart (native decoding is asynchronous).
 Enter is always written separately (Codex can swallow one sent with a paste);
 Escape/Ctrl-C cancels pending frames. Clipboard images go to a private 256 MiB
-store with 30-day retention. Trim & Copy is on F8. Files:
+store with 30-day retention. Trim & Copy defaults to `Ctrl+Alt+X` (remappable, see Shortcuts). Files:
 `src/fork/session-methods.js`, `src/fork/clipboard-image*.js`,
 `public/js/ui/{attachments,terminal-draft}.js`.
 
@@ -361,7 +537,10 @@ it is a client-built tab (`workspace:$core/shell:<id>`) beside the terminal
 when the pane has room, else a tab. Its body is its own xterm on a transport
 side slot, held while the tab is visible and released when hidden. Its keys go
 only to the shell and stop at its host, so the agent's hotkeys, draft tray,
-attachments, search, Trim & Copy and mobile composer never see them. Closing a
+attachments, Trim & Copy and mobile composer never see them. Two things are
+shared on purpose: Ctrl+F search (its own `mountTerminalSearch` bar over the
+shell's scrollback) and Ctrl/Ctrl+Shift+C copy; no plugin hotkey fires there
+(dictation targets the agent's draft; its chord is swallowed with a hint). Closing a
 busy one asks first. A file dropped on a side shell is not attached anywhere
 (`drop.js`, one guard). An engine stop keeps its tab (`resumable` on the dormant
 snapshot); an exit removes it. A dormant side shell otherwise has no tab yet
@@ -428,7 +607,9 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
 `/vendor/code/core.js` by URL, with a test seam (`__setCodeBundleLoader`).
 - *Which files.* `fork-code-view.js` re-registers the core `text` viewer
   (`registerCoreViewer` replaces a kind). A name ending `.txt` or `.log`, and
-  every other kind (JSON, CSV, markdown, diff), keeps its existing viewer. Any
+  every other kind (JSON, CSV, diff), keeps its existing viewer; markdown keeps
+  its rendered viewer but gains an Edit control (below), and a file opened from
+  Files for editing (`item.edit`) uses the code view even for `.txt`/`.log`. Any
   other name loads the bundle and uses the code view when
   `LanguageDescription.matchFilename` knows it, so `--stdin --kind text --name
   foo.py` highlights too.
@@ -451,10 +632,25 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
   `Tab` indents (editing), `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo, `Esc`
   closes the find panel. The wrap toggle is remembered per browser.
 - *Keys.* The editor stays `contenteditable` (read-only through
-  `EditorState.readOnly`), so the global hotkey handler (`isInput`) skips it and
+  `EditorState.readOnly`), so the global hotkey handler treats it as a text
+  field (modifier chords and function keys only, never the editing chords) and
   the terminal search only acts inside the terminal; `Ctrl+F` opens the
   editor's own search.
-- *Editing.* Read-only by default; the Edit toggle in the tab toolbar reads the
+- *Plain text.* `openView({ plain: true })` opens a file with no recognised
+  language as an unhighlighted editor; it is used only for `item.edit` (files
+  opened from Files), so agent-shown unknown files still use the plain view.
+- *Markdown Edit and Preview.* `public/js/fork-markdown-edit.js` replaces the
+  `markdown` viewer: the rendered shell plus an Edit button in the tab toolbar
+  that builds the code view (`buildCode`, edit on, once, kept hidden) in the same
+  tab. Preview re-renders from the editor's unsaved text; the dirty mark, undo
+  history, banner, Ctrl+S and recovery stay. Ctrl+S in Preview saves a dirty
+  buffer and never reaches the browser. File-backed only: `show --stdin` stays
+  read-only (Edit disabled), and the server accepts `text` and `markdown`.
+- *Guards.* The source read returns `links`; a hard-linked file is refused for
+  editing up front and again before every save (the engine also refuses the
+  write), and mixed line endings are refused the same way.
+- *Editing.* Read-only unless opened from Files (it then starts editing, via
+  `item.edit`) or turned on; the Edit toggle in the tab toolbar reads the
   file through `GET /api/content/<id>/source?sessionId=` and turns on
   editing (history, Tab indents, `Ctrl+S` saves, `Ctrl+F` find, `Ctrl+H`
   find and replace with Replace All). Replace is only offered while editing.
@@ -467,12 +663,12 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
 - *Save route.* `src/fork/content-edit.js`: `POST /api/content/<id>/save
   {sessionId, text, revision}` plus the read above. The server takes the path
   from the content entry (never the client), refuses entries that are not
-  file-backed `text` (stdin payloads, markdown, ...), re-resolves through
+  file-backed `text` or `markdown` (stdin payloads, CSV, ...), re-resolves through
   `ContentStore.servable()` (the `getServable` confinement, throwing the reason:
   agent-shown files stay inside the session cwd, user-opened files keep their
   rules) and refuses a path that now resolves somewhere other than the file
   that was shown (a link swapped in). The write is `saveText` in
-  `src/files.js`, shared with the Files editor: SHA-256 revision check
+  `src/files.js`, also reached by `POST /api/files`: SHA-256 revision check
   (again before the rename), `O_NOFOLLOW`, hard-link refusal, atomic
   temp-and-rename keeping mode and owner, one mutation at a time (`Files.save`
   queues behind the other mutations), UTF-8 up to 1 MiB. Requests need a
@@ -494,11 +690,129 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
 - *Offline CSP.* Same-origin scripts only; the browser lane replays the
   `CLIDECK_OFFLINE` CSP over the page to prove nothing is blocked.
 
+**Changes view.** `public/js/fork-changes-view.js` (the workspace tab, polling,
+navigation, `show --kind diff` viewer), `public/js/fork-diff-ui.js` (patch parser,
+fixed patch renderer, file cards; plain DOM, no npm imports),
+`public/css/fork-changes.css`, `tools/code-merge-entry.js` (the lazy
+`@codemirror/merge` entry, `vendor/code/merge.js`, a second entry of the code
+view's code-split build so language chunks are shared), `src/fork/changes.js`
+(routes). `@codemirror/merge` is pinned in `devDependencies` like the other
+CodeMirror packages. Opened from the terminal header ("Git changes", also the
+phone button); `action-registry.js` has a `setActionFilter` hook that hides the
+plugin's own header action. The plugin stays installed as a fallback.
+- *Routes* (GET only, same loopback / same-origin / Host checks as the code view's
+  save route, no token): `/api/changes/info` (worktrees, base candidates, default
+  scope), `/summary` (the complete file list with counts and a revision), `/file`
+  (one file's two sides, or its patch, or a card). The browser sends only the
+  session id, a worktree id taken from the server's `git worktree list`, a base
+  name that must be one of the repository's own branches (resolved to a
+  merge-base commit id), and a path that must equal a path in the server's
+  changed-file list for that scope. Nothing else reaches git or the filesystem.
+- *Git.* Every call goes through the plugin's `makeGit` (allowlisted environment,
+  `BASE_ARGS`, the folder's filter drivers switched off by name, a config the probe
+  cannot read refuses the repository) with `--ignore-submodules=dirty`. Lists come
+  from `status --porcelain=v2 -z`, `diff --raw -z` and `diff --numstat -z`; old
+  contents from `cat-file --batch` by object id; the worktree side from `lstat` +
+  `O_NOFOLLOW` after checking the parent directory still resolves inside the
+  worktree. A symlink shows its target path, never what it points to. Scopes:
+  Uncommitted = HEAD vs worktree, Staged = HEAD vs index, Unstaged = index vs
+  worktree, Branch vs base = merge-base vs worktree; untracked files are in every
+  scope except Staged. A repository with no commits compares with the empty tree.
+- *Limits.* Either side over 5 MiB, or a binary file: a card, and the list and
+  counts stay complete (numstat). Over 1 MiB or a line over 10,000 characters (the
+  code view's `heavyReason` numbers; a test keeps them equal): git's patch in the
+  fixed renderer. Line endings are compared as LF with a note. A submodule shows a
+  pointer card (its new commit is not read: that would run git inside it).
+- *Conflicts and floods.* A conflicted path is one row with badge `U` (git's
+  letter; an untracked file is `?`): our side (stage 2, HEAD) against the worktree
+  with its markers, a "Merge conflict" note, and in Staged a card saying the file
+  is unmerged. Untracked files are capped at 2,000 (the plugin's number) with an
+  honest "N more" notice; if `status --untracked-files=all` overflows git's output
+  buffer the list falls back to one note per untracked directory, then to none, so
+  the tracked changes always open. A hand-edited `.git/worktrees/*/gitdir` is
+  ignored unless the worktree's common git dir is the session repository's.
+- *Concurrency.* The client queues file requests three at a time and retries the
+  server's `busy` (503, `retry: true`) with a short back-off; the server shares one
+  listing between simultaneous requests for the same scope. A scope or worktree
+  switch drops the older poll's answer.
+- *Split alignment.* `@codemirror/merge` drops a height change that arrives while its
+  own measure is queued, which left the two panes' spacers sized from stale heights
+  (panes 13-44 px apart on some loads). `openDiff` asks the merge view to measure
+  again after every height or viewport change (`MergeView.measure()` is not in the library's typings: it exists in the pinned 6.13.0, the call is guarded, and an upgrade must re-run the split-alignment browser test). Both editors are `readOnly` and
+  `editable:false` (no keyboard on phones).
+- *Refresh.* While the tab is visible the view polls `/summary` every 3 s; an
+  unchanged `revision` repaints nothing. Only open files whose signature changed
+  are refetched, updated in place (no rebuild), and marked "Updated". The scroll
+  position follows the file being read through any content growth above it.
+- *Keys.* `]` / `[` next / previous change, `Alt+ArrowDown` / `Alt+ArrowUp` next /
+  previous file, only while focus is inside the view and never in a form field;
+  nothing is registered globally (another branch reworks global hotkeys).
+- *Read-only.* No stage, unstage or revert: the whole-client authentication gap
+  (see "No write token" under the code view) makes diff writes a separate decision.
+  Anything that can read a session's repository through these routes could already
+  do so through the plugin.
+- *Tests.* `test/fork/changes.test.js` (real temporary repositories: parsers,
+  scopes, renames, binary, mode, untracked, symlinks, empty repo, worktree
+  confinement, refused paths, hostile config, submodule), `test-ui/changes-view-it.mjs`
+  (fake DOM with a stand-in bundle, `__setMergeBundleLoader`),
+  `test-ui/changes-view-browser.mjs` (Chromium / Firefox, desktop and phone;
+  in `test:browser:fork`), `test-ui/changes-gallery.mjs` (screenshots, review only).
+- *Rebase friction.* `plugins/git-diff/git.js` is upstream's: the fork changes there
+  are `buildGitEnv`/`GIT_ENV_ALLOW`, `SUBMODULE_ARG` in `diffArgs`/`numstatArgs`, and
+  the exports `gitPrefix`, `GIT_ENV`, `GIT_TIMEOUT`.
+
 **Security.** Session backup/restore, Files download, content and the Ask agent
 listing check Host against DNS rebinding (`allowLocalHost`). Claude, Codex and
 Grok hooks must carry the session's launch token (`X-Clideck-Launch`), so hooks
 from an older process are ignored. `CLIDECK_ALLOWED_ORIGINS` lists a reverse
 proxy's exact public origins (comma-separated); Host must still match Origin.
+
+## Shortcuts
+
+One place for every binding the fork knows. `Ctrl` is Cmd on a Mac. Chords are
+matched on the physical key (`e.code`), never with AltGr, and never while an
+IME is composing. Source: `public/js/ui/hotkeys.js` (registry, terminal key
+pipeline), `public/js/fork-keys.js` (chords, copy helper, labels).
+
+| Binding | Action | Scope |
+| --- | --- | --- |
+| `Ctrl+C` | Copy the selection, then clear it; with none, `^C` | agent terminal, side shell |
+| `Ctrl+Shift+C` | Copy the selection (kept); always cancelled | agent terminal, side shell |
+| `Ctrl+V` | Paste, opt-in (Settings > Behavior) | agent terminal |
+| `Ctrl+Shift+V` / middle-click | Browser paste | terminals |
+| `Shift+Enter` | Newline (CSI-u) for Claude Code and Antigravity | agent terminal |
+| `Ctrl+Shift+K` (`Cmd+K` on a Mac) | Clear scrollback | agent terminal |
+| `Ctrl+K` | Passed to the shell as `^K` | agent terminal |
+| `Ctrl+F` | Search scrollback; a second press in the field closes it and sends `^F` | agent terminal, side shell (own bar) |
+| `Enter` / `Shift+Enter` / `Esc` | Next / previous match / close, in the search field | search bar |
+| `Ctrl+Alt+X` | Trim & Copy the terminal selection; remappable, default only | page, agent terminal |
+| `Ctrl+Alt+M` | Dictation toggle (plugin setting, default only); types into the agent terminal's draft | page, code editor, composer, search field, agent terminal; swallowed with a hint in side shells |
+| `Ctrl+Alt+R` | Read selection aloud (plugin setting, default only) | page, code editor, composer, search field, agent terminal |
+| any plugin shortcut | Plugin action (e.g. emoji picker, unset by default) | page, text fields (modifier chords and function keys only), agent terminal |
+| `Ctrl+Alt+\` | Move the focused tab to a new group | whole window |
+| `Ctrl+Alt+.` | Focus the next group | whole window |
+| ``Ctrl+Alt+` `` | Open a side shell | whole window |
+| `//`, `@@` (double tap) | Prompt / agent-mention picker | agent terminal |
+| `Ctrl+S`, `Ctrl+H`, `Ctrl+F`, `Ctrl+Z`... | The code editor's own keys | code editor |
+| `Ctrl+Enter` | Save a prompt | prompt editor |
+| Middle-click on a tab | Close the tab | document, group, side shell and app tabs |
+| `Alt` + drag | Select text under a mouse-tracking program | agent terminal, side shell |
+| Right-click / `Shift`+right-click | CliDeck menu / the browser's | terminals |
+| `Ctrl+W` | Browser-reserved; the page asks before unloading while a session is live (not for the app's own reloads) | whole window |
+
+Remapping: plugin shortcuts in the plugin's settings; Trim & Copy in Settings >
+Behavior (`clideck.trimCopyShortcut`; absent means the default, empty means
+unbound). The recorder accepts a modifier chord or an F1-F24 key, refuses Super
+on Linux and chords another binding holds. The Electron shell has its own
+accelerators (`desktop/main.cjs`) and is not covered here.
+
+From a text field only a chord with Ctrl, Alt or Meta, or a function key,
+fires a registered hotkey; Ctrl+A/C/V/X/Z/Y/S/F/H/G/D (plus Shift) are never
+taken from a field.
+
+Tests: `test-ui/key-bindings-it.mjs`, `trim-copy-setting-it.mjs`,
+`side-shells-it.mjs`, `test/fork/key-defaults.test.js`, and the browser lane
+`test-ui/key-bindings-browser.mjs` (in `test:browser:fork`).
 
 ## Offline mode (`CLIDECK_OFFLINE`)
 
@@ -575,11 +889,11 @@ conflict but must follow upstream API changes.
 
 | File | Fork content |
 | --- | --- |
-| `src/server.js` | side shells: `session.create` with `sideOf`, close cascade (live and dormant parent), `sideOf`/`resumable` on the dormant snapshot, name checks/`/ask` skip them, project moves sync them, `/show` from a side shell goes to its parent; `split` on the live `content.show` from `/show` (`publishContent`'s `live` argument); guard install first; transport and protocol gate; one `http-routes.handle()` call; resume refusal; shell-resume delegation (`src/fork/shells.js`); `allowLocalHost`; hook launch-token + loopback checks |
+| `src/server.js` | side shells: `session.create` with `sideOf`, close cascade (live and dormant parent), `sideOf`/`resumable` on the dormant snapshot, name checks/`/ask` skip them, project moves sync them, `/show` from a side shell goes to its parent; `split` on the live `content.show` from `/show` and from a path `content.open` (`publishContent`'s `live` argument); guard install first; transport and protocol gate; one `http-routes.handle()` call; resume refusal; shell-resume delegation (`src/fork/shells.js`); `allowLocalHost`; hook launch-token + loopback checks |
 | `src/session.js` | `session-methods` mixin (`clearPendingInput`); worker metadata (incl. `sideOf` on both `session.created` paths); desktop env; faint view; `fromUser`/`replay`; separate Enter and queued input; `activityTimer` & post-close output guards |
 | `src/persistence.js`, `config-store.js` | worker fields; `historyTruncated`; read-failure buffering; `lastActive`; invalid-config hold and `recover()` |
 | `src/screen.js`, `claude-screen.js` | string sequences, faint tracking, line cache |
-| `src/control.js` | transport messages; 500×300 bounds; attachment `frames`/`paths` |
+| `src/control.js` | transport messages; 500×300 bounds; attachment `frames`/`paths`; `content.open` accepts boolean `split` on a path open |
 | `src/cli.js`, `ask.js` | usage; `--interrupt-existing`; `show --split`; one-line dispatch to `src/fork/cli.js`; cancelled/failed turns end the ask |
 | `src/claude-{provider,settings,hook}.js` | `--session-id`, hook token, extra hooks, status line |
 | `src/pty.js`, `static.js`, `updates.js`, `update-install.js`, `content-store.js` | env stripping; `dist/public` and br/gzip; local update policy; offline state and CSP; `content-store.js` unknown-extension text fallback (`sniffText`); `static.js` immutable `vendor/code/chunk-*` |
@@ -587,16 +901,26 @@ conflict but must follow upstream API changes.
 | `public/js/ws.js` | `fork-v6`, connection status, attachment input, offline queue; the inventory event goes to `resumeTerminal` (slot features); `setEventInterceptor` hook (side shells) |
 | `public/js/ui/{terminal,drop}.js` | renderer, stream, reply filter, fit before subscribe (reports an unmeasurable pane and forgets its last size); drops to the tray, never from a side shell |
 | `src/backup.js` | side shells left out of backups and restores |
-| `public/js/ui/content-dock.js` | code view: `documentIndex` reads `node._readText`, `codeReadAlong`; `node._viewerTools` in the toolbar, `node._beforeClose` in `closeItem`/`reloadPreview`, the tab's unsaved dot, `repaintDock()`; reset keeps Files (per-group `pruneEntry`); tab groups: `import * as groups from "../fork-groups.js"`, `renderDock` loops groups, `newEntry()` with `activeId` accessor, `placeTab` in `presentInDock`, `visibleItem` for read-along and viewer text, per-strip toolbars and reveal, group menu rows and group-scoped close, neighbour per group in `dropLocally`, drop over several strips (`armDropStrips`/`hitDropStrip`), `#pane-tabs` reorder routed through `groups.reorder` with `escape: escapeTabDrag`; `openWorkspaceTab` honours `background` (placed on arrival) and `beforeClose`, `dropWorkspaceTab`, the side-shell icon, `afterRender` |
+| `public/js/ui/content-dock.js` | Files click-to-edit: `onPresent` hook (called in `presentInDock`), `dockItems`/`closeDocument` exports, the `preview` tab class and tab double-click pin, colophon wording for file-backed Markdown (`// fork`), `export { markdownShell }`; code view: `documentIndex` reads `node._readText`, `codeReadAlong`; `node._viewerTools` in the toolbar, `node._beforeClose` in `closeItem`/`reloadPreview`, the tab's unsaved dot, `repaintDock()`; reset keeps Files (per-group `pruneEntry`); tab groups: `import * as groups from "../fork-groups.js"`, `renderDock` loops groups, `newEntry()` with `activeId` accessor, `placeTab` in `presentInDock`, `visibleItem` for read-along and viewer text, per-strip toolbars and reveal, group menu rows and group-scoped close, neighbour per group in `dropLocally`, drop over several strips (`armDropStrips`/`hitDropStrip`), `#pane-tabs` reorder routed through `groups.reorder` with `escape: escapeTabDrag`; `openWorkspaceTab` honours `background` (placed on arrival) and `beforeClose`, `dropWorkspaceTab`, the side-shell icon, `afterRender` |
 | `src/session-agents.js` | side shells left out of `clideck agents` |
 | `public/js/ui/tab-drag.js` | ~90 changed lines vs upstream: `escape` callback (24 px side/up, 8 px down on downward pulls, 24 px during horizontal reorders), vertical start for mouse/pen only (never touch), lone-tab start for mouse/pen, window-level pointer/blur + `lostpointercapture` cleanup and detached-tab `edgeScroll` guard |
 | `public/js/ui/plugin-composition.js` | `registerShowTerminal` |
 | `public/js/app.js` | `initFork()` only |
 | `src/files.js`, `src/fork/http-routes.js`, `src/content-store.js` | code view: `saveText`/`Files.save`/`serialise` split out of `Files.mutate`; the `content-edit` route call; `ContentStore.servable()` |
-| `public/js/ui/files.js` | `recoverEditor` is exported |
-| `tools/build-client.js`, `public/index.html`, `public/js/fork-init.js` | code view: the second (code-split) esbuild bundle into `vendor/code/`; the `fork-code-view.css` link; `initCodeView()` |
+| `public/js/ui/files.js` | the textarea editor and every `prompt()`/`confirm()` removed; inline name and confirm forms; single click previews (5 MiB, regular files); `recoverEditor` exported with an inline close question; open-document guards through `fork-doc-tabs.js` |
+| `public/js/ui/content-viewer.js` | `onOpenFailed` skips a quiet single-click open (`isQuietOpen`) |
+| `tools/build-client.js`, `public/index.html`, `public/js/fork-init.js` | code view: the second (code-split) esbuild bundle into `vendor/code/`; the `fork-code-view.css` link; `initCodeView()`, `initMarkdownEdit()`, `initDocTabs()` |
+| `public/js/ui/action-registry.js`, `public/js/fork-mobile.js`, `public/js/ui/content-renderers.js` | Changes view: `setActionFilter` hides the plugin's header action; the phone Git button finds `fork-changes/open`; `renderDiff` parses through `fork-diff-ui.js` |
+| `plugins/git-diff/git.js`, `src/fork/http-routes.js`, `tools/build-client.js` | Changes view: allowlisted git environment, `--ignore-submodules=dirty`, extra exports; the `changes` route call; `merge` as a second entry of the code-split build |
+| `tools/code-editor-entry.js` | `openView` `plain` option (no language) |
 | `public/js/notify.js`, `ui/session-menu.js` | `canAlertSession()` suppresses idle sound/browser alerts (and hides Mute) for plain shells and non-agent custom commands |
-| `public/js/ui/settings.js` | the "Agent previews" row (`placementSettingRow` from `fork-groups.js`) |
+| `public/js/ui/settings.js` | the "Agent previews" row (`placementSettingRow` from `fork-groups.js`); the Trim & Copy shortcut row; the recorder refuses Super off a Mac |
+| `public/js/ui/hotkeys.js` | marked fork lines: Meta folds into Ctrl on a Mac only; `dispatch` guards (repeat, composition, AltGr); `inTerminal` and `firesFromTextField` (in `fork-keys.js`) in the global listener; copy via `handleCopyKey`; Shift+Enter composition guard; clear by `e.code` |
+| `public/js/ui/terminal-search.js` | `mountTerminalSearch` (also used by side shells), second Ctrl+F, `e.code` match, tooltip |
+| `public/js/ui/{menu,backup-restore}.js` | `menu.js` row `title`; `backup-restore.js` carries `clideck.trimCopyShortcut` |
+| `src/plugin-manager.js` | `start()` calls `migrateShortcutDefaults` (`src/fork/plugin-shortcut-migration.js`) |
+| `public/js/{connection-status,pwa}.js`, `ui/{ui-version,backup-restore}.js` | `reloadApp()` (from `fork-reload.js`) in place of `location.reload()` / `assign`, so the unload prompt skips the app's own reloads |
+| `plugins/{smart-dictation,supertonic}` | default shortcut `Ctrl+Alt+M` / `Ctrl+Alt+R` (manifest, client fallback, README) |
 
 ## Antigravity resume
 

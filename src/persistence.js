@@ -188,6 +188,9 @@ class SessionPersistence {
     this.history = new Map();
     this.historyReadErrors = new Set();
     this.historyTimers = new Map();
+    // Fork: tails changed since their last write. Autosave rewrites only these; a closed or merely read
+    // tail is dropped from memory once it is on disk.
+    this.historyDirty = new Set();
     this.registryTimer = null;
     this.closed = false;
     ensurePrivateDataDir(this.dataDir);
@@ -386,7 +389,9 @@ class SessionPersistence {
   }
 
   historyTail(id) {
-    return this.readHistory(id).toString();
+    const text = this.readHistory(id).toString();
+    this.evictHistory(id);   // reading a dormant session's history must not pin up to 2 MiB for the engine's life
+    return text;
   }
 
   historyRetention(id) {
@@ -419,6 +424,7 @@ class SessionPersistence {
     const entry = this.entries.get(key);
     const already = entry.historyTruncated === true;
     const discarded = this.readHistory(key).append(data);
+    this.historyDirty.add(key);
     this.touch(key, discarded ? { historyTruncated: true } : {});
     clearTimeout(this.historyTimers.get(key));
     const timer = setTimeout(() => {
@@ -444,6 +450,7 @@ class SessionPersistence {
     const temporary = `${path}.${process.pid}.tmp`;
     writeFileSync(temporary, history.buffer(), { mode: 0o600 });
     renameSync(temporary, path);
+    this.historyDirty.delete(key);
   }
 
   markClosed(session) {
@@ -454,6 +461,12 @@ class SessionPersistence {
       rows: session.rows,
     }, true);
     this.flushHistory(session.id);
+    this.evictHistory(session.id);
+  }
+
+  evictHistory(id) {
+    const key = String(id);
+    if (!this.historyDirty.has(key) && !this.historyReadErrors.has(key)) this.history.delete(key);
   }
 
   remove(id) {
@@ -463,6 +476,7 @@ class SessionPersistence {
     clearTimeout(this.historyTimers.get(key));
     this.historyTimers.delete(key);
     this.history.delete(key);
+    this.historyDirty.delete(key);
     this.historyReadErrors.delete(key);
     const path = this.historyPath(key);
     if (path) rmSync(path, { force: true });
@@ -473,7 +487,10 @@ class SessionPersistence {
   flush() {
     if (this.closed) return;
     this.saveRegistry();
-    for (const id of this.history.keys()) this.flushHistory(id);
+    // A tail that failed to read is retried by flushHistory, so it counts as pending too.
+    for (const id of this.history.keys()) {
+      if (this.historyDirty.has(id) || this.historyReadErrors.has(id)) this.flushHistory(id);
+    }
   }
 
   close() {
@@ -490,5 +507,4 @@ module.exports = {
   DEFAULT_DATA_DIR,
   DEFAULT_HISTORY_LIMIT,
   SessionPersistence,
-  retentionMessage,
 };

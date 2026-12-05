@@ -26,7 +26,7 @@ test('shells running at shutdown restart in their last folder with the old outpu
   assert.deepEqual(server.resumeShellsOnStart(), ['was-running']);
   const session = server.sessions.get('was-running');
   assert.equal(session.cwd, moved);
-  const replay = session.replayRing.slice(0);
+  const replay = [...session.replayRing.segments(0)].map(segment => segment.data).join('');
   assert.match(replay, /output from before the reboot[\s\S]*shell restarted/);
   assert.match(server.persistence.historyTail('was-running'), /output from before the reboot[\s\S]*shell restarted/);
   assert.equal(server.sessions.has('user-exited'), false);

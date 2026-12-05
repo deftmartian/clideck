@@ -56,7 +56,7 @@ test('Supertonic is a valid lazy, namespaced plugin', () => {
   ]);
   assert.equal(voices.default, 'female-2');
   assert.equal(manifest.settings.find((setting) => setting.key === 'shortcut').type, 'shortcut');
-  assert.equal(manifest.settings.find((setting) => setting.key === 'shortcut').default, 'F5');
+  assert.equal(manifest.settings.find((setting) => setting.key === 'shortcut').default, 'Ctrl+Alt+KeyR');
   assert.equal(manifest.settings.find((setting) => setting.key === 'quality').default, 12);
   for (const voice of voices.options) {
     const style = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'supertonic', `public/voices/${voice.value}.json`), 'utf8'));
@@ -159,7 +159,7 @@ test('Supertonic dispatches manual speech; global auto-read cannot broadcast aut
   assert.equal(settings.requestId, 'settings-1');
   assert.equal(settings.data.language, 'en');
   assert.equal(settings.data.voice, 'female-2');
-  assert.equal(settings.data.shortcut, 'F5');
+  assert.equal(settings.data.shortcut, 'Ctrl+Alt+KeyR');
   assert.equal(settings.data.normalization, 'english');
   assert.equal(settings.data.playbackRate, 1);
   assert.equal('speed' in settings.data, false);

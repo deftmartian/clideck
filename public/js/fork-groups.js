@@ -10,6 +10,7 @@
 // storage is touched. That is what keeps content-dock's own code and its fake-DOM suites valid.
 import { store } from "./store.js";
 import { h } from "./util.js";
+import { FIXED_CHORDS, withChord } from "./fork-keys.js";
 import { initTabDrag } from "./ui/tab-drag.js";
 import { openMenu } from "./ui/menu.js";
 import {
@@ -465,8 +466,9 @@ export function groupMenuItems(entry, id) {
   const isTerm = id === TERMINAL_TAB, item = isTerm ? null : entry.items.find((it) => it.id === id);
   if (!isTerm && !item) return extraRows(entry);
   const from = isTerm ? entry.termGroup : item.group, n = entry.groups.length;
-  const rows = [{ label: "Move to new group", disabled: n >= Math.min(MAX_GROUPS, cap) || tabCount(entry, from) < 2, onSelect: (ctl) => { ctl.close(); moveTab(entry, id, "new"); } }];
+  const rows = [{ label: "Move to new group", title: withChord("Move to new group", FIXED_CHORDS.split), disabled: n >= Math.min(MAX_GROUPS, cap) || tabCount(entry, from) < 2, onSelect: (ctl) => { ctl.close(); moveTab(entry, id, "new"); } }];
   for (let g = 0; g < n; g++) if (g !== from) rows.push({ label: "Move to group " + (g + 1), onSelect: (ctl) => { ctl.close(); moveTab(entry, id, g); } });
+  if (n > 1) rows.push({ label: "Focus next group", title: withChord("Focus next group", FIXED_CHORDS.nextGroup), onSelect: (ctl) => { ctl.close(); focusNext(entry); } });
   if (n > 1) rows.push({ label: "Merge all groups", onSelect: (ctl) => { ctl.close(); mergeAll(entry); } });
   return [...rows, ...extraRows(entry)];
 }

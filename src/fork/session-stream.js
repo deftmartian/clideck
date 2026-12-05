@@ -8,14 +8,18 @@ const BATCH_MAX_BYTES = 32 * 1024;
 const APPLICATION_CREDIT_BYTES = 128 * 1024;
 // Transport slots: one socket can stream up to four terminals at once — `main` (the selected session, and the
 // only slot an older client ever uses) plus side1..side3. Each slot has its own subscription, cursor, snapshot
-// and credit; a side slot's credit is half of main's, so the worst case in flight is 320 KiB under the shared
-// socket high-water mark. A frame for a side slot carries `slot`; main's frames are exactly as before.
+// and credit; a side slot's credit is half of main's, so the worst case in flight is 320 KiB of terminal data
+// (credit counts UTF-8 bytes of terminal data; JSON escaping can make the wire frames larger, and the backlog
+// check below uses real wire bytes). A frame for a side slot carries `slot`; main's frames are exactly as before.
 const SIDE_CREDIT_BYTES = 64 * 1024;
 const MAIN_SLOT = 'main';
 const SLOTS = Object.freeze([MAIN_SLOT, 'side1', 'side2', 'side3']);
 const FAST_DELTA_BYTES = 64 * 1024;
 const MAX_DELTA_BYTES = 256 * 1024;
 const BACKLOG_HIGH_WATER = 1024 * 1024;
+// Control messages (a transcript cache, a long history) can legally be MBs; one that has just been sent is
+// still counted in bufferedAmount, so control traffic gets its own, much larger, overload limit.
+const CONTROL_BACKLOG_LIMIT = 32 * 1024 * 1024;
 const BACKLOG_RECOVERY = 256 * 1024;
 const ACK_STALL_MS = 30 * 1000;
 const HEARTBEAT_MS = 25 * 1000;
@@ -23,7 +27,6 @@ const RECOVERY_BUDGET_MS = 300;
 const CONSUMPTION_SAFETY_FACTOR = 2;
 const LARGE_SNAPSHOT_RATIO = 0.5;
 const CONTROL_COMPRESSION_MIN_BYTES = 16 * 1024;
-const MAX_SNAPSHOT_BYTES = 1024 * 1024;
 
 function shouldUseSnapshot(state, deltaBytes, snapshotBytes, captureMs) {
   if (state.consumptionBytesPerMs > 0) {
@@ -59,7 +62,6 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
         sessionId: null,
         generation: null,
         sentSeq: null,
-        nextSeq: null,
         ackedSeq: null,
         phase: 'idle',
         token: null,
@@ -122,8 +124,12 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
   function sendRaw(ws, raw, kind, state = stateFor(ws)) {
     if (!ready(ws)) return false;
     const bytes = Buffer.byteLength(raw);
-    const projected = projectedBacklog(ws, raw);
-    if (projected > BACKLOG_HIGH_WATER) {
+    // A control message is judged by the backlog already queued against CONTROL_BACKLOG_LIMIT, never by its
+    // own size. Stream frames stay bounded by the 1 MiB high-water mark.
+    const overloaded = kind === 'control'
+      ? Number(ws.bufferedAmount || 0) > CONTROL_BACKLOG_LIMIT
+      : projectedBacklog(ws, raw) > BACKLOG_HIGH_WATER;
+    if (overloaded) {
       if (kind !== 'control') {
         // The socket is shared: its backlog stalls every slot, so every subscribed slot resynchronizes.
         state.phase = 'network-backpressured';
@@ -152,6 +158,11 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     return sendSerialized(ws, message, 'control');
   }
 
+  // For a caller that has already serialized the event once for many sockets.
+  function sendControlRaw(ws, raw) {
+    return sendRaw(ws, raw, 'control');
+  }
+
   function releaseResize(ws, state) {
     const id = state.sessionId;
     if (id && resizeOwners.get(id) === ws) resizeOwners.delete(id);
@@ -161,7 +172,6 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
   function resetDelivery(state) {
     state.generation = null;
     state.sentSeq = null;
-    state.nextSeq = null;
     state.ackedSeq = null;
     state.inFlight = [];
     state.inFlightBytes = 0;
@@ -185,7 +195,7 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
   }
 
   // Resize ownership is per session; on this socket, the slot holding that session owns it.
-  function claimResize(ws, id) {
+  function claimResize(ws, id, applyOwnerSize = false) {
     const state = id ? slotsOf(ws).find(candidate => candidate.sessionId === id) : null;
     if (!state || !getSession(id)) return false;
     const previous = resizeOwners.get(id);
@@ -194,12 +204,19 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     }
     resizeOwners.set(id, ws);
     state.resizeOwner = true;
+    // Typing takes ownership and the PTY takes this browser's last known size at once (applyResize ignores a
+    // size the session already has, so a claim that changes nothing costs nothing).
+    if (applyOwnerSize && previous !== ws && state.size) applyResize(id, state.size.cols, state.size.rows);
     return true;
   }
 
   function resize(ws, message) {
     const id = String(message.id || '');
     const size = normalizeTerminalSize(message.cols, message.rows);
+    if (size.ok) {   // remembered for every subscriber, owner or not, so a later claim can apply it
+      const holder = slotsOf(ws).find(candidate => candidate.sessionId === id);
+      if (holder) holder.size = { cols: size.cols, rows: size.rows };
+    }
     // A subscriber that could not measure its pane subscribes without claiming; its first real size claims the
     // session if no other client owns it. An owned session still takes sizes from its owner only.
     if (resizeOwners.get(id) !== ws && (resizeOwners.has(id) || !size.ok || !claimResize(ws, id))) return false;
@@ -220,7 +237,11 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
 
   function commitSubscription(ws, id, slot, { claim, cols, rows }) {
     const state = stateFor(ws, slot);
-    releaseResize(ws, state);
+    // A resubscribe of the same session (resync, reconnect of one slot) keeps the PTY size ownership.
+    if (!(state.sessionId === id && state.resizeOwner && resizeOwners.get(id) === ws)) releaseResize(ws, state);
+    // Only a measured pane (it claims on subscribe) records a size; an unmeasured subscriber sends the client
+    // fallback 80x24, which typing must never apply. The same session keeps what its pane last reported.
+    state.size = claim ? { cols, rows } : (state.sessionId === id ? state.size : null) || null;
     state.sessionId = id;
     state.phase = 'planning';
     state.token = { ws, value: crypto.randomUUID() };
@@ -252,7 +273,7 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
 
   function announceSync(ws, state, session, id, mode, targetSeq, detail = {}) {
     state.syncTargetSeq = targetSeq;
-    sendControl(ws, {
+    return sendControl(ws, {
       type: 'session.sync',
       id,
       streamId: state.streamId,
@@ -260,16 +281,6 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
       mode,
       targetSeq,
       ...detail,
-      ...slotTag(state),
-    });
-    return sendControl(ws, {
-      type: 'session.subscribed',
-      id,
-      streamId: state.streamId,
-      generation: session.outputGeneration,
-      atSeq: targetSeq,
-      mode,
-      ...(detail.reason ? { reason: detail.reason } : {}),
       ...slotTag(state),
     });
   }
@@ -297,7 +308,6 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
       sentAt: Date.now(),
     });
     state.sentSeq = segment.endSeq;
-    state.nextSeq = state.sentSeq;
     return true;
   }
 
@@ -359,7 +369,6 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
   function beginCurrent(ws, state, session, id, targetSeq) {
     state.generation = session.outputGeneration;
     state.sentSeq = targetSeq;
-    state.nextSeq = targetSeq;
     state.ackedSeq = targetSeq;
     state.phase = 'streaming';
     announceSync(ws, state, session, id, 'current', targetSeq, { deltaBytes: 0 });
@@ -369,7 +378,6 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
   function beginDelta(ws, state, session, id, cursorSeq, targetSeq, deltaBytes) {
     state.generation = session.outputGeneration;
     state.sentSeq = cursorSeq;
-    state.nextSeq = cursorSeq;
     state.ackedSeq = cursorSeq;
     state.phase = 'streaming';
     announceSync(ws, state, session, id, 'delta', targetSeq, { deltaBytes });
@@ -381,7 +389,6 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     if (!parts.length) parts.push({ data: '', bytes: 0 });
     state.generation = session.outputGeneration;
     state.sentSeq = captured.atSeq;
-    state.nextSeq = captured.atSeq;
     state.ackedSeq = null;
     state.phase = 'snapshotting';
     state.snapshot = {
@@ -408,22 +415,11 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     try {
       captured = await snapshot(id, atSeq);
     } catch (error) {
+      // ServerCapture.snapshot() bounds its own size (it ends in a trimmed plain-text viewport), so only a
+      // disposed or failed capture lands here.
       if (!isCurrent(state, token, id)) return null;
-      const oversize = error?.code === 'snapshot_too_large'
-        || /exceeds\s+1\s*MiB/i.test(String(error?.message || ''));
-      const session = getSession(id);
-      if (oversize && session) {
-        const notice = '\x1b[2m[terminal snapshot exceeded 1 MiB; streaming live output]\x1b[0m\r\n';
-        captured = {
-          data: notice,
-          atSeq: Math.min(atSeq, session.outputSeq),
-          cols: session.cols || 80,
-          rows: session.rows || 24,
-        };
-      } else {
-        requestResubscribe(ws, state, id, error.message || 'snapshot-failed');
-        return null;
-      }
+      requestResubscribe(ws, state, id, error.message || 'snapshot-failed');
+      return null;
     }
     const captureMs = Math.max(0, Date.now() - started);
     if (!isCurrent(state, token, id)) return null;
@@ -432,12 +428,7 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
       requestResubscribe(ws, state, id, 'snapshot-sequence-mismatch');
       return null;
     }
-    let snapshotBytes = Buffer.byteLength(captured.data || '');
-    if (snapshotBytes > MAX_SNAPSHOT_BYTES) {
-      const notice = '\x1b[2m[terminal snapshot exceeded 1 MiB; streaming live output]\x1b[0m\r\n';
-      captured = { ...captured, data: notice };
-      snapshotBytes = Buffer.byteLength(notice);
-    }
+    const snapshotBytes = Buffer.byteLength(captured.data || '');
     return { captured, session, reason, snapshotBytes, deltaBytes, captureMs };
   }
 
@@ -479,7 +470,7 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     session.outputGeneration = session.outputGeneration || crypto.randomUUID();
     const targetSeq = session.outputSeq;
     const cursor = message.cursor;
-    const wantsAuto = message.strategy === 'auto' || message.replay === 'resume';
+    const wantsAuto = message.strategy === 'auto';
     const validCursor = wantsAuto
       && cursor
       && cursor.generation === session.outputGeneration
@@ -615,15 +606,6 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     }
   }
 
-  function queueOutput(id, data, startSeq, endSeq) {
-    const session = getSession(id);
-    if (!session) return;
-    if (startSeq + String(data || '').length !== endSeq) {
-      throw new RangeError('output sequence does not match data');
-    }
-    deliverOutput(id);
-  }
-
   function clearSession(id) {
     resizeOwners.delete(id);
     for (const ws of clients) {
@@ -693,12 +675,13 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
 
   return {
     acknowledge,
-    claimResize,
     clearSession,
-    queueOutput,
+    deliverOutput,
+    claimResize,
     register,
     resize,
     sendControl,
+    sendControlRaw,
     start,
     stop,
     subscribe,
@@ -723,6 +706,7 @@ module.exports = {
   BACKLOG_HIGH_WATER,
   BACKLOG_RECOVERY,
   BATCH_MAX_BYTES,
+  CONTROL_BACKLOG_LIMIT,
   CONTROL_COMPRESSION_MIN_BYTES,
   FAST_DELTA_BYTES,
   HEARTBEAT_MS,

@@ -39,7 +39,7 @@
       "key": "shortcut",
       "label": "Read selection shortcut",
       "type": "shortcut",
-      "default": "F5",
+      "default": "Ctrl+Alt+KeyR",
       "description": "Optional keyboard shortcut for reading selected terminal text. CliDeck prevents plugin conflicts."
     },
     {

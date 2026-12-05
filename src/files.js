@@ -60,7 +60,9 @@ async function listFiles(path, showHidden) {
       // Folders show no size; skipping them avoids touching a hung mount inside the listing.
       info = await fs.stat(fullPath).catch(() => fs.lstat(fullPath)).catch(() => null);
     }
-    entries.push({ name: entry.name, kind, symlink: entry.isSymbolicLink(),
+    // A link's target name: the engine keys an opened document by it, so Files must too (fork-doc-tabs.js).
+    const target = entry.isSymbolicLink() ? basename(await fs.realpath(fullPath).catch(() => fullPath)) : undefined;
+    entries.push({ name: entry.name, kind, symlink: entry.isSymbolicLink(), ...(target && { target }),
       size: info?.isFile() ? info.size : null, modified: info ? info.mtimeMs : null });
   }
   entries.sort((a, b) => Number(b.kind === 'directory') - Number(a.kind === 'directory') || a.name.localeCompare(b.name));

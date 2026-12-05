@@ -20,6 +20,7 @@
   --code-match-bg:color-mix(in srgb, var(--working) 22%, transparent);
   --code-match-border:color-mix(in srgb, var(--working) 60%, transparent);
   --code-match-current-bg:var(--working); --code-match-current-fg:var(--code-bg);
+  --code-readalong:color-mix(in srgb, #f0be4d 26%, transparent);   /* the host's read-along cue */
 }
 :root[data-theme="light"] {
   --code-keyword:#942f1c; --code-function:#1653ce; --code-type:#6e0a72; --code-string:#005d4a;
@@ -43,15 +44,26 @@
 .cv-meta .cv-note.dirty { color:var(--working); }
 .cv-meta .cv-note.bad { color:var(--danger); }
 .cv-tools { display:flex; align-items:center; gap:3px; }
-.cv-tools [hidden] { display:none; }
 .cv-edit.on, .cv-wrap.on { color:var(--accent); background:var(--accent-soft); border-color:var(--border); }
 .cv-edit:disabled, .cv-save:disabled { cursor:default; opacity:.4; }
 .cv-banner { flex:0 0 auto; display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 16px; border-bottom:1px solid var(--border);
   background:color-mix(in srgb, var(--working) 14%, var(--surface-1)); color:var(--text); font:500 12.5px var(--sans); }
-.cv-banner[hidden] { display:none; }
 .cv-banner span { margin-right:auto; }
 .cv-btn { padding:3px 10px; border:1px solid var(--border-strong); border-radius:6px; background:var(--surface-3); color:var(--text); font:550 12px var(--sans); cursor:pointer; }
 .cv-btn:hover { background:var(--fill-subtle); }
 .cv-btn:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
 .cd-tab-dirty { flex:0 0 auto; width:7px; height:7px; margin:0 2px 0 4px; border-radius:50%; background:var(--accent); }
 .cd-tab.dirty .cd-tab-x { margin-left:0; }
+
+/* Markdown tab with an Edit / Preview toggle (public/js/fork-markdown-edit.js). The wrapper only stacks its two
+   children, the rendered preview and the code view, one of which is hidden at a time. */
+.cd-md-edit { display:flex; flex-direction:column; height:100%; min-height:0; }
+.cd-md-edit > [hidden] { display:none; }
+.cd-md-edit > .cd-render { flex:1 1 auto; min-height:0; }
+.cd-md-edit > .cd-code { flex:1 1 auto; }
+.cv-mode { display:inline-flex; align-items:center; width:auto; gap:5px; padding:0 9px; font-size:12px; }
+.cv-mode:disabled { cursor:default; opacity:.4; }
+.cv-mode.on { color:var(--accent); background:var(--accent-soft); border-color:var(--border); }
+.cv-md-tools .cv-tools .cv-edit { display:none; }   /* the Preview button is how editing ends in a Markdown tab */
+/* The reusable tab opened by a single click in Files reads as provisional until it is pinned. */
+.cd-tab.preview .cd-tab-name { font-style:italic; }

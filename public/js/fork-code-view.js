@@ -5,11 +5,13 @@
 // module loads in the plain-Node fake-DOM tests.
 //
 // The view falls back to the core renderText (the exact behaviour before this module) when the bundle cannot
-// load, no language matches, any line is over ~10k characters or the file is over ~5 MB. `.txt` and `.log`
-// never leave renderText. Read-along and "read this tab" take the document text from `node._readText`, because
-// CodeMirror renders only the lines on screen.
+// load, no language matches (unless the file was opened from Files to edit: `item.edit`, then it is an
+// unhighlighted editor), any line is over ~10k characters or the file is over ~5 MB. `.txt` and `.log` leave
+// renderText only for such an `item.edit`; markdown keeps its rendered viewer (fork-markdown-edit.js adds an
+// Edit control that builds this view in the same tab). Read-along and "read this tab" take the document text
+// from `node._readText`, because CodeMirror renders only the lines on screen.
 //
-// Editing (read-only by default, an Edit toggle in the tab toolbar) saves through POST /api/content/<id>/save,
+// Editing (read-only by default, started by an Edit toggle in the tab toolbar or at once for a file opened from Files) saves through POST /api/content/<id>/save,
 // a route that takes the file from the engine's content entry, never from this page (src/fork/content-edit.js).
 // Only file-backed previews up to 1 MiB with one kind of line ending can be edited.
 import { h } from "./util.js";
@@ -18,6 +20,7 @@ import { renderText } from "./ui/content-renderers.js";
 import { repaintDock } from "./ui/content-dock.js";
 import { recoverEditor } from "./ui/files.js";
 import { toast } from "./ui/toast.js";
+import { pinDocument } from "./fork-doc-tabs.js";
 
 export const LIMITS = { chars: 5 * 1024 * 1024, line: 10000 };
 const PLAIN_TEXT = /\.(txt|log)$/i;
@@ -49,8 +52,15 @@ const ICON = (inner) => '<svg width="14" height="14" viewBox="0 0 24 24" fill="n
 const PENCIL = ICON('<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>');
 const DISK = ICON('<path d="M5 4h11l3 3v13H5z"/><path d="M8 4v5h7V4"/><path d="M8 20v-6h8v6"/>');
 const WRAP_KEY = "clideck.codeWrap";
-const wrapPref = () => { try { return localStorage.getItem(WRAP_KEY) === "1"; } catch { return false; } };
-const saveWrapPref = (on) => { try { localStorage.setItem(WRAP_KEY, on ? "1" : "0"); } catch {} };
+// Line wrap is one preference per browser: every open code view follows it, so toggling it in one tab repaints the others.
+let wrapOn = null;
+const wrapPref = () => { if (wrapOn === null) { try { wrapOn = localStorage.getItem(WRAP_KEY) === "1"; } catch { wrapOn = false; } } return wrapOn; };
+const wrapViews = new Set();
+function setWrapPref(on) {
+  wrapOn = on;
+  try { localStorage.setItem(WRAP_KEY, on ? "1" : "0"); } catch {}
+  for (const apply of wrapViews) apply(on);
+}
 const WRAP = ICON('<path d="M3 6h18"/><path d="M3 12h13a3 3 0 0 1 0 6h-4"/><path d="M14 15l-2 3 2 3"/><path d="M3 18h5"/>');
 const MAX_EDIT_BYTES = 1024 * 1024;       // the server's save limit (src/files.js MAX_TEXT_BYTES)
 const lf = (text) => text.replace(/\r\n?/g, "\n");
@@ -78,10 +88,11 @@ function attachEditing(item, controller, ui, text) {
   const saveButton = h("button", "cd-viewer-action cv-save", DISK); saveButton.type = "button";
   saveButton.title = "Save (Ctrl+S)"; saveButton.setAttribute("aria-label", "Save"); saveButton.hidden = true; saveButton.disabled = true;
   const wrapButton = h("button", "cd-viewer-action cv-wrap", WRAP); wrapButton.type = "button";
-  let wrapped = wrapPref();
-  const paintWrap = () => { wrapButton.setAttribute("aria-pressed", String(wrapped)); wrapButton.classList.toggle("on", wrapped); wrapButton.title = wrapped ? "Line wrap: on" : "Line wrap: off"; wrapButton.setAttribute("aria-label", wrapButton.title); };
-  paintWrap();
-  wrapButton.addEventListener("click", () => { wrapped = !wrapped; saveWrapPref(wrapped); controller.setWrap(wrapped); paintWrap(); controller.focus(); });
+  const paintWrap = (on) => { wrapButton.setAttribute("aria-pressed", String(on)); wrapButton.classList.toggle("on", on); wrapButton.title = on ? "Line wrap: on" : "Line wrap: off"; wrapButton.setAttribute("aria-label", wrapButton.title); };
+  const applyWrap = (on) => { controller.setWrap(on); paintWrap(on); };
+  paintWrap(wrapPref());
+  wrapViews.add(applyWrap);
+  wrapButton.addEventListener("click", () => { setWrapPref(!wrapPref()); controller.focus(); });
   tools.append(wrapButton, editButton, saveButton);
   host._viewerTools = tools;
 
@@ -105,7 +116,10 @@ function attachEditing(item, controller, ui, text) {
   };
   const say = (message, tone = "") => { flash = { text: message, tone }; paint(); };
   const refuse = (reason) => { idle = "Read-only \u00b7 " + reason; editButton.disabled = true; flash = null; paint(); };
-  host._onDirty = () => { if (dirty()) flash = null; item.dirty = dirty(); paint(); repaintDock(); };
+  host._onDirty = () => {
+    if (dirty()) { flash = null; pinDocument(item); }   // an edit keeps a Files preview tab from being replaced
+    item.dirty = dirty(); paint(); repaintDock();
+  };
 
   if (!item.sourcePath) refuse("Sent inline: no file to save to.");
   else if (new TextEncoder().encode(text).length > MAX_EDIT_BYTES) refuse("Over 1 MiB: opened read-only.");
@@ -128,6 +142,7 @@ function attachEditing(item, controller, ui, text) {
     keep.addEventListener("click", () => {
       const disk = diskChange; controller.focus(); hideBanner();   // focus first: a hidden focused button would drop it
       base = { revision: disk.revision, eol: eolOf(disk.text), text: lf(disk.text) };
+      controller.markSaved(base.text);   // the disk is the baseline now, so undoing back to the old text still reads as unsaved
       say("Keeping your version · Save overwrites the file", "dirty");
     });
     banner.append(message, reload, keep); banner.hidden = false;
@@ -139,12 +154,15 @@ function attachEditing(item, controller, ui, text) {
     const fail = (message, code) => Object.assign(new Error(message), { code });
     if (disk.writable === false) throw fail(disk.reason === "too_large" ? "Over 1 MiB: opened read-only." : "Not UTF-8 text: opened read-only.", disk.reason);
     if (new Set(disk.text.match(/\r\n|\r|\n/g) || []).size > 1) throw fail("Mixed line endings: edit it elsewhere to keep them.", "mixed_eol");
+    // A save replaces the file, which would split a hard link from its twins. The engine refuses the write too;
+    // looking here refuses before anything is typed, and again before every save.
+    if (disk.links > 1) throw fail("Hard-linked file: edit it elsewhere to keep the link.", "hard_link");
     return disk;
   }
-  const NOT_EDITABLE = new Set(["too_large", "not_text", "mixed_eol", "read_only"]);
+  const NOT_EDITABLE = new Set(["too_large", "not_text", "mixed_eol", "hard_link", "read_only"]);
 
-  async function startEditing() {
-    if (busy || disposed) return;
+  async function startEditing({ focus = true } = {}) {
+    if (busy || disposed || editing || editButton.disabled) return;
     busy = true; say("Checking the file…");
     try {
       const disk = await readDisk();
@@ -152,9 +170,8 @@ function attachEditing(item, controller, ui, text) {
       base = { revision: disk.revision, eol: eolOf(disk.text), text: lf(disk.text) };
       if (base.text !== controller.text()) controller.setText(base.text);   // it changed since this tab was drawn
       controller.setEditable(true); editing = true; flash = null;
-      busy = false; paint(); controller.focus();
+      busy = false; paint(); if (focus) controller.focus();
     } catch (error) {
-      busy = false;
       if (NOT_EDITABLE.has(error.code)) refuse(error.message); else say(error.message || "Could not reach the engine.", "bad");
     } finally { busy = false; }
   }
@@ -182,16 +199,16 @@ function attachEditing(item, controller, ui, text) {
     busy = true; say("Saving…");
     try {
       const disk = await readDisk();                              // look again before writing
-      if (disk.revision !== base.revision) { busy = false; showBanner(disk); paint(); return; }
+      if (disposed) return;
+      if (disk.revision !== base.revision) { showBanner(disk); return; }
       const value = controller.text();
       const result = await api("POST", saveUrl, { sessionId: item.sessionId, text: value.replace(/\n/g, base.eol), revision: base.revision });
       base = { ...base, revision: result.revision, text: value };
       hideBanner();
-      if (controller.text() === value) controller.markSaved();   // anything typed during the save stays dirty
-      item.dirty = dirty(); busy = false; say("Saved"); repaintDock();
+      controller.markSaved(value);   // the disk holds `value`; anything typed during the save stays unsaved
+      item.dirty = dirty(); say("Saved"); repaintDock();
     } catch (error) {
-      busy = false;
-      if (error.code === "conflict") { try { showBanner(await readDisk()); paint(); } catch (again) { say(again.message, "bad"); } }
+      if (error.code === "conflict") { try { const disk = await readDisk(); if (!disposed) showBanner(disk); } catch (again) { say(again.message, "bad"); } }
       else { say(error.message || "Could not save.", "bad"); toast({ type: "error", body: "Could not save " + (item.name || "the file") + ": " + (error.message || "unknown error") }); }
     } finally { busy = false; paint(); }
   }
@@ -204,7 +221,7 @@ function attachEditing(item, controller, ui, text) {
     checking = true;
     try {
       const disk = await readDisk();
-      if (!editing || busy || disk.revision === base.revision) return;
+      if (disposed || !editing || busy || disk.revision === base.revision) return;
       if (dirty()) showBanner(disk); else { adopt(disk); say("Reloaded: the file changed on disk."); }
     } catch {}
     finally { checking = false; }
@@ -226,19 +243,27 @@ function attachEditing(item, controller, ui, text) {
     return discardApproved;
   };
   return {
+    start: startEditing,
     dispose() {
       disposed = true;
+      wrapViews.delete(applyWrap);
       host.removeEventListener("keydown", onSaveKey); tools.removeEventListener("keydown", onSaveKey);
       window.removeEventListener("focus", onFocus); window.removeEventListener("beforeunload", beforeUnload);
       document.removeEventListener("visibilitychange", onVisible);
       if (observer) observer.disconnect();
-      if (dirty() && !discardApproved) { try { recoverEditor(item.sourcePath || item.name, controller.text(), base ? base.eol : "\n"); } catch {} }
+      if (dirty() && !discardApproved) { try { recoverEditor(item.sourcePath || item.name, controller.text(), base ? base.eol : "\n", "This tab closed before you saved."); } catch {} }
       item.dirty = false;
     },
   };
 }
 
-function buildCode(item, report) {
+// `edit` (default: `item.edit`) asks for the editor to open already editable (a file opened from Files, or a
+// Markdown tab switched to Edit), and for a file with no recognised language to open unhighlighted instead of
+// falling back to the read-only plain view. `focus` says whether editing takes the keyboard (default: not in a
+// Files preview tab, which leaves it in Files).
+export function buildCode(item, report, options = {}) {
+  const edit = options.edit === undefined ? item.edit === true : options.edit;
+  const focus = options.focus === undefined ? item.preview !== true : options.focus;
   const host = h("div", "cd-code");
   host.appendChild(h("div", "cd-loading", "Loading…"));
   let controller = null, disposed = false, editing = null;
@@ -248,16 +273,16 @@ function buildCode(item, report) {
     if (controller) { try { controller.destroy(); } catch {} controller = null; }
   };
   const plain = (text) => {
-    host.className = "cd-render"; host._readText = undefined; host._codeView = undefined;
+    host.className = "cd-render"; host._readText = undefined; host._codeView = undefined; host._focus = undefined;
     if (host._viewerTools) { host._viewerTools = undefined; repaintDock(); }
     host.replaceChildren(renderText(text));
   };
 
   const textPromise = fetch(item.url).then((r) => { if (r.ok === false) throw new Error("HTTP " + r.status); return r.text(); });
   const bundlePromise = loadBundle().catch(() => null);
-  Promise.all([textPromise, bundlePromise]).then(async ([text, bundle]) => {
+  host._ready = Promise.all([textPromise, bundlePromise]).then(async ([text, bundle]) => {
     if (disposed) return;
-    if (!bundle || typeof bundle.openView !== "function" || heavyReason(text) || !bundle.matchLanguage(item.name)) { plain(text); return; }
+    if (!bundle || typeof bundle.openView !== "function" || heavyReason(text) || (!bundle.matchLanguage(item.name) && !edit)) { plain(text); return; }
     const parent = h("div", "cv-editor");
     const meta = h("div", "cv-meta");
     const label = h("span", "cv-lang");
@@ -267,7 +292,7 @@ function buildCode(item, report) {
     host.replaceChildren(meta, banner, parent);
     try {
       controller = await bundle.openView({
-        parent, doc: text, name: item.name, wrap: wrapPref(),
+        parent, doc: text, name: item.name, wrap: wrapPref(), plain: edit,
         onChange: () => { if (host._onDirty) host._onDirty(); },
         onSave: () => { if (host._save) host._save(); },
       });
@@ -276,8 +301,10 @@ function buildCode(item, report) {
     label.textContent = controller.language + " · " + lineWord(controller.lines());
     host._readText = () => controller.text();
     host._codeView = controller;
+    host._focus = () => controller.focus();   // Ctrl+Alt+. and tab moves land in the editor, not on the wrapper
     editing = attachEditing(item, controller, { host, note, banner }, text);
     repaintDock();
+    if (edit) await editing.start({ focus });
   }).catch((error) => {
     if (disposed) return;
     const box = h("div", "cd-error"); box.setAttribute("role", "alert");
@@ -293,6 +320,6 @@ export function initCodeView() {
   if (!original || typeof original.build !== "function") return;
   registerCoreViewer({
     kind: "text", icon: original.icon,
-    build: (item, fail) => (PLAIN_TEXT.test(String(item.name || "")) ? original.build(item, fail) : buildCode(item, fail)),
+    build: (item, fail) => (PLAIN_TEXT.test(String(item.name || "")) && item.edit !== true ? original.build(item, fail) : buildCode(item, fail)),
   });
 }

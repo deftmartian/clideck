@@ -24,7 +24,7 @@ const PLAYBACK_CHARS = 1_200;
 const MAX_AUDIO_BYTES = 64 * 1024 * 1024;
 const MAX_WAV_SAMPLES = Math.floor((MAX_AUDIO_BYTES - 44) / 2);
 const DEFAULTS = Object.freeze({
-  voice: 'female-2', shortcut: 'F5', language: 'en', normalization: 'english', quality: 12,
+  voice: 'female-2', shortcut: 'Ctrl+Alt+KeyR', language: 'en', normalization: 'english', quality: 12,
   playbackRate: 1,
 });
 

@@ -15,6 +15,7 @@ const { randomUUID } = require('crypto');
 const { basename, join, resolve, sep } = require('path');
 const { Worker } = require('worker_threads');
 const { ensurePrivateDataDir } = require('./private-data-dir');
+const { migrateShortcutDefaults } = require('./fork/plugin-shortcut-migration');   // fork
 const {
   PLUGIN_API_VERSION,
   PLUGIN_ID_RE,
@@ -196,6 +197,7 @@ class PluginManager {
   async start() {
     if (this.started) return;
     this.started = true;
+    migrateShortcutDefaults(this.configStore, this.dataDir);   // fork: one-time move off the old F4 / F5 defaults
     for (const candidate of this.discover()) {
       const record = this.makeRecord(candidate);
       if (this.records.has(record.manifest.id)) {

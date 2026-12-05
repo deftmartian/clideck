@@ -1,6 +1,6 @@
 import { finishedDraft } from './public/grammar.js';
 
-const DEFAULT_SHORTCUT = 'F4';
+const DEFAULT_SHORTCUT = 'Ctrl+Alt+KeyM';
 let state = 'off'; // off | loading | dictating | finishing | error | closing
 let sessionId = '';
 let streamId = '';
@@ -15,7 +15,7 @@ let finishResolve = null;
 let finishTimer = null;
 
 function listeningHint() {
-  return `Dictating · press ${activationShortcut} again to paste and stop`;
+  return `Dictating · press ${activationShortcut.replace(/\bKey([A-Z])$/, '$1').replace(/\bDigit(\d)$/, '$1')} again to paste and stop`;
 }
 
 function composer(stateName, hint) {

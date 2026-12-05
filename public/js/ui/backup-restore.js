@@ -3,8 +3,9 @@ import { h } from "../util.js";
 import { store } from "../store.js";
 import { send } from "../ws.js";
 import { toast } from "./toast.js";
+import { reloadApp } from "../fork-reload.js";   // fork: reload without the unload prompt
 
-const KEYS = { "clideck.ctrlVPaste": "behavior", "clideck.theme": "appearance", "clideck.sidebarW": "appearance", "clideck.collapsed": "appearance", "clideck.mru-provider": "agents" };
+const KEYS = { "clideck.ctrlVPaste": "behavior", "clideck.trimCopyShortcut": "behavior", "clideck.theme": "appearance", "clideck.sidebarW": "appearance", "clideck.collapsed": "appearance", "clideck.mru-provider": "agents" };
 const pickerKey = /^clideck\.picker\.[a-z][a-z0-9-]{0,62}\.[a-z][a-z0-9-]{0,62}\.recent$/;
 const sectionFor = (key) => KEYS[key] || (pickerKey.test(key) ? "plugins" : null);
 let active = null, transferBusy = false;
@@ -184,7 +185,7 @@ function showError(state, message) { state.error.textContent = message; state.er
 async function restoreSelected() {
   const state = active;
   if (!state || state.busy || state.submit.disabled) return;
-  if (state.committed) { location.reload(); return; }
+  if (state.committed) { reloadApp(); return; }
   state.busy = true; state.error.hidden = true; state.submit.disabled = true; state.submit.textContent = "Restoring…";
   state.body.inert = true; state.cancel.disabled = true; state.closeButton.disabled = true;
   try {
@@ -198,7 +199,7 @@ async function restoreSelected() {
       state.body.replaceChildren(label("Restore complete", "restore-status"), ...result.warnings.map(w => label(w, "restore-warning")));
       state.count.textContent = "";
       state.submit.textContent = "Done"; state.submit.disabled = false;
-    } else location.reload();
+    } else reloadApp();
   } catch (error) {
     if (state.committed) {
       showError(state, "Data was restored, but browser preferences could not be applied. Reload to continue.");
@@ -215,7 +216,7 @@ function closeRestore() {
   const state = active; if (!state || state.busy) return;
   active = null; document.removeEventListener("keydown", onKey, true);
   state.overlay.remove(); document.body.classList.remove("cd-modal-open");
-  if (state.committed) { location.reload(); return; }
+  if (state.committed) { reloadApp(); return; }
   if (document.body.contains(state.opener)) state.opener.focus();
   else document.querySelector('[data-sec="data"] button:last-of-type')?.focus();
 }

@@ -357,6 +357,30 @@ try {
   await page.locator('.cv-wrap').click();
   assert.equal(await overflows(), true, 'wrap off again');
 
+  // 10b. A clean buffer reloaded because the file changed keeps its scroll position and cursor.
+  const scrollPath = join(work, 'scroll.py');
+  const scrollBody = Array.from({ length: 600 }, (_, i) => `v${i} = ${i}`).join('\n') + '\n';
+  writeFileSync(scrollPath, scrollBody);
+  await show('scroll.py');
+  await tab('scroll.py').waitFor();
+  await page.locator(`${doc} .cm-line`).first().waitFor();
+  await page.locator('.cv-edit').click();
+  await page.locator(`${doc} .cv-note`, { hasText: /^Editing/ }).waitFor();
+  await page.locator(`${doc} .cm-scroller`).evaluate((n) => { n.scrollTop = 3000; });
+  await settle(300);
+  await page.locator(`${doc} .cm-line`).nth(4).click();
+  const place = () => page.evaluate(() => ({ top: document.querySelector('.cd-code:not([hidden]) .cm-scroller').scrollTop, line: (getSelection().anchorNode?.parentElement?.closest('.cm-line') || getSelection().anchorNode?.closest?.('.cm-line'))?.textContent || '' }));
+  const placed = await place();
+  assert.ok(placed.top > 2000 && /^v\d+ = \d+$/.test(placed.line), 'scrolled and placed the cursor: ' + JSON.stringify(placed));
+  writeFileSync(scrollPath, scrollBody + 'tail = 1\n');
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await page.locator(`${doc} .cv-note`, { hasText: /^Reloaded/ }).waitFor();
+  await settle(300);
+  const kept = await place();
+  assert.ok(Math.abs(kept.top - placed.top) <= 2, `a clean reload keeps the scroll position (${placed.top} -> ${kept.top})`);
+  assert.equal(kept.line, placed.line, 'a clean reload keeps the cursor on its line');
+  await page.locator('.cv-edit').click();   // back to read-only
+
   // 11. Languages with grammar quirks: markdown (GFM, fenced code) and diff shown as text, a Go file. No console noise.
   writeFileSync(join(work, 'notes.md'), '# Title\n\n~~gone~~ and `code`\n\n```js\nconst a = "x";\n```\n');
   writeFileSync(join(work, 'change.diff'), '--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old  \n+new\n');

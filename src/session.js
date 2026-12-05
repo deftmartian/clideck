@@ -9,12 +9,21 @@ const { migrateLegacyHooks } = require('./legacy-hooks');
 const { hasNonemptyFile, waitForNonemptyFile } = require('./transcript-file');
 const { augmentedPath } = require('./custom-command');
 const { nativeProfile } = require('./session-archive');
+const lifecycle = require('./fork/lifecycle');
+const { pasteSafe } = require('./fork/prompt-text');
+const { clampTerminalSize } = require('./fork/terminal-size');
 
 const BRACKETED_PASTE_START = '\x1b[200~';
 const BRACKETED_PASTE_END = '\x1b[201~';
 const TRANSCRIPT_READY_TIMEOUT_MS = 5000;
 const CLOSE_GRACE_MS = 1500;
 const OUTPUT_BATCH_MS = 16;
+// Fork: the browser wants 16 ms output frames, but screen parsing and provider analysis are 6x dearer
+// per flush than upstream's 100 ms cadence assumed. Output stays at 16 ms; analysis runs at most this often.
+const SCREEN_BATCH_MS = 100;
+// Only prompts still visible in the 2,000-line screen can match, and every flush builds a Set from them.
+const MAX_USER_PROMPTS = 64;
+const RESUME_OVERLAP = 512;
 const USER_ACTIVITY_GRACE_MS = 4000;
 // xterm sends focus/device/cursor/colour reports through the same onData path as
 // keystrokes. They still belong on the PTY, but cannot take ownership of a turn.
@@ -55,8 +64,7 @@ class AgentSession extends EventEmitter {
       this.projectId = options.projectId || null;
     }
     this.cwd = options.cwd || process.cwd();
-    this.cols = Math.min(500, Math.max(20, Number(options.cols || 120)));
-    this.rows = Math.min(300, Math.max(5, Number(options.rows || 40)));
+    ({ cols: this.cols, rows: this.rows } = clampTerminalSize(options.cols || 120, options.rows || 40));
     this.port = options.port;
     this.serverUrl = options.serverUrl || `http://127.0.0.1:${this.port}`;
     this.muted = options.muted === true;
@@ -102,7 +110,13 @@ class AgentSession extends EventEmitter {
     this.terminalModeTail = '';
     this.bracketedPasteMode = false;
     this.outputBatchMs = Number(options.outputBatchMs ?? OUTPUT_BATCH_MS);
+    this.screenBatchMs = Number(options.screenBatchMs ?? options.outputBatchMs ?? SCREEN_BATCH_MS);
+    this.lastScreenFlushAt = 0;
+    this.screenTimer = null;
     this.closeKillTimer = null;
+    this.forceKill = null;
+    this.killGraceMs = Number(options.killGraceMs ?? lifecycle.KILL_GRACE_MS);
+    this.killReapMs = Number(options.killReapMs ?? lifecycle.REAP_WAIT_MS);
     this.launchOptions = options.providerOptions || {};
     this.launchCleanup = () => {};
     this.terminal = null;
@@ -212,18 +226,20 @@ class AgentSession extends EventEmitter {
     if (this.outputTimer) return;
     const delay = this.outputBatchMs - (Date.now() - this.lastOutputFlushAt);
     if (delay <= 0) {
-      this.flushPending();
+      this.flushPending(false);
       return;
     }
-    this.outputTimer = setTimeout(() => this.flushPending(), delay);
+    this.outputTimer = setTimeout(() => this.flushPending(false), delay);
     this.outputTimer.unref?.();
   }
 
-  flushPending() {
+  // `force` (the default) also analyses the screen now; the output timer passes false so analysis is throttled.
+  flushPending(force = true) {
     const hadOutput = Boolean(this.outputBuffer);
     this.flushOutput();
     this.flushTerminalModes();
-    this.flushScreen();
+    if (force || !this.screenBuffer || Date.now() - this.lastScreenFlushAt >= this.screenBatchMs) this.flushScreen();
+    else this.scheduleScreenFlush();
     if (hadOutput) this.lastOutputFlushAt = Date.now();
   }
 
@@ -236,8 +252,21 @@ class AgentSession extends EventEmitter {
     this.emit('event', { type: 'output', sessionId: this.id, data });
   }
 
+  scheduleScreenFlush() {
+    if (this.screenTimer) return;
+    const delay = Math.max(0, this.screenBatchMs - (Date.now() - this.lastScreenFlushAt));
+    this.screenTimer = setTimeout(() => {
+      this.screenTimer = null;
+      if (!this.closed) this.flushScreen();
+    }, delay);
+    this.screenTimer.unref?.();
+  }
+
   flushScreen() {
     if (!this.screenBuffer) return;
+    clearTimeout(this.screenTimer);
+    this.screenTimer = null;
+    this.lastScreenFlushAt = Date.now();
     const data = this.screenBuffer;
     this.screenBuffer = '';
     this.screen.write(data);
@@ -383,9 +412,13 @@ class AgentSession extends EventEmitter {
   handleOutput(data) {
     if (this.closed) return;
     this.queueOutput(data, Boolean(this.provider.screen));
-    if (!this.resumeHandle && this.provider.captureResumeHandle) {
-      this.resumeOutput = `${this.resumeOutput}${data}`.slice(-64 * 1024);
+    // Fork: scan each new chunk plus a short overlap (a handle split across chunks), not the last 64 KiB. A
+    // command that never prints a handle then costs one pass over its output, for its whole life, and a resume
+    // line printed on exit is still found however much came before it.
+    if (!this.resumeHandle && this.provider.captureResumeHandle && this.provider.canResume !== false) {
+      this.resumeOutput = `${this.resumeOutput}${data}`;
       const handle = this.provider.captureResumeHandle(this.resumeOutput);
+      this.resumeOutput = this.resumeOutput.slice(-RESUME_OVERLAP);
       if (handle) {
         this.resumeHandle = handle;
         this.emit('resume-metadata', { handle });
@@ -675,7 +708,8 @@ class AgentSession extends EventEmitter {
     return true;
   }
 
-  submitPrompt(prompt, retryWhenIdle, { origin = 'agent', requestId = randomUUID() } = {}) {
+  submitPrompt(text, retryWhenIdle, { origin = 'agent', requestId = randomUUID() } = {}) {
+    const prompt = pasteSafe(text);   // fork: a prompt cannot end its own bracketed paste
     this.rawInputOrigin = '';
     let resolve;
     const completion = new Promise(done => { resolve = done; });
@@ -683,6 +717,7 @@ class AgentSession extends EventEmitter {
     const pending = { completion, resolve, prompt, echo, submitted: false, newTurn: retryWhenIdle };
     this.pendingSubmission = pending;
     this.userPrompts.push(prompt);
+    if (this.userPrompts.length > MAX_USER_PROMPTS) this.userPrompts.splice(0, this.userPrompts.length - MAX_USER_PROMPTS);
     if (this.provider.userText) {
       this.pendingPromptEchoes.push(echo);
       if (this.pendingPromptEchoes.length > 32) this.pendingPromptEchoes.shift();
@@ -777,8 +812,7 @@ class AgentSession extends EventEmitter {
   resize(cols, rows) {
     if (!this.terminal || this.closed) return;
     this.flushScreen();
-    const nextCols = Math.min(500, Math.max(20, Number(cols || this.cols)));
-    const nextRows = Math.min(300, Math.max(5, Number(rows || this.rows)));
+    const { cols: nextCols, rows: nextRows } = clampTerminalSize(cols || this.cols, rows || this.rows);
     // Even an unchanged PTY resize can make Codex clear its scrollback.
     if (nextCols === this.cols && nextRows === this.rows) return;
     this.cols = nextCols;
@@ -850,6 +884,7 @@ class AgentSession extends EventEmitter {
     }
     try {
       this.terminal.kill();
+      lifecycle.armForceKill(this, this.killGraceMs, this.killReapMs);
     } catch {
       this.handleExit(null, null);
     }
@@ -910,6 +945,8 @@ class AgentSession extends EventEmitter {
     this.recordedPromptIds.clear();
     clearTimeout(this.outputTimer);
     this.outputTimer = null;
+    clearTimeout(this.screenTimer);
+    this.screenTimer = null;
     clearTimeout(this.submitTimer);
     clearTimeout(this.submitRetryTimer);
     this.clearPendingInput();
@@ -917,6 +954,7 @@ class AgentSession extends EventEmitter {
     this.activityTimer = null;
     clearTimeout(this.closeKillTimer);
     this.closeKillTimer = null;
+    lifecycle.clearForceKill(this);
     this.stopContextMonitor();
     this.stopContextMonitor = () => {};
     if (!this.restarting) this.finalizeTurn({ reportUnsuccessful: false });

@@ -107,26 +107,24 @@ class ReplayRing {
       && endSeq <= this.endSeq;
   }
 
-  slice(startSeq, endSeq = this.endSeq) {
-    if (!this.contains(startSeq, endSeq)) return null;
-    if (startSeq === endSeq) return '';
-    const parts = [];
-    for (let index = this.head; index < this.chunks.length; index += 1) {
-      const chunk = this.chunks[index];
-      if (chunk.endSeq <= startSeq) continue;
-      if (chunk.startSeq >= endSeq) break;
-      const from = Math.max(startSeq, chunk.startSeq) - chunk.startSeq;
-      const to = Math.min(endSeq, chunk.endSeq) - chunk.startSeq;
-      parts.push(chunk.data.slice(from, to));
+  // Index of the first retained chunk that ends after `seq` (chunks are contiguous and ordered), so a lookup
+  // near the tail does not walk the whole ring.
+  indexAt(seq) {
+    let low = this.head;
+    let high = this.chunks.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (this.chunks[mid].endSeq <= seq) low = mid + 1;
+      else high = mid;
     }
-    return parts.length === 1 ? parts[0] : parts.join('');
+    return low;
   }
 
   byteLengthBetween(startSeq, endSeq = this.endSeq) {
     if (!this.contains(startSeq, endSeq)) return null;
     if (startSeq === endSeq) return 0;
     let bytes = 0;
-    for (let index = this.head; index < this.chunks.length; index += 1) {
+    for (let index = this.indexAt(startSeq); index < this.chunks.length; index += 1) {
       const chunk = this.chunks[index];
       if (chunk.endSeq <= startSeq) continue;
       if (chunk.startSeq >= endSeq) break;
@@ -141,18 +139,13 @@ class ReplayRing {
     return bytes;
   }
 
-  suffix(maxCodeUnits) {
-    const start = Math.max(this.startSeq, this.endSeq - Math.max(0, Number(maxCodeUnits) || 0));
-    return this.slice(start, this.endSeq) || '';
-  }
-
   *segments(startSeq, endSeq = this.endSeq, maxBytes = this.maxBytes) {
     if (!this.contains(startSeq, endSeq)) return;
     let pending = '';
     let pendingBytes = 0;
     let pendingStart = startSeq;
     let pendingEnd = startSeq;
-    for (let index = this.head; index < this.chunks.length; index += 1) {
+    for (let index = this.indexAt(startSeq); index < this.chunks.length; index += 1) {
       const chunk = this.chunks[index];
       if (chunk.endSeq <= startSeq) continue;
       if (chunk.startSeq >= endSeq) break;

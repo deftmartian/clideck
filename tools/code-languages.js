@@ -1,10 +1,11 @@
-// The code view's language table: @codemirror/language-data with three adjustments.
+// The code view's language table: @codemirror/language-data with these adjustments.
 //  - Markdown loads with GFM (tables, strikethrough, task lists) and highlighted fenced code.
-//  - Diff (language-data calls it "diff") the legacy mode emits a token named "error" that is not a highlight tag, which logs an "Unknown
-//    highlighting tag" console warning; mapping it to `invalid` silences that.
-//  - Go: qualified calls (fmt.Errorf) read as calls and method declarations as definitions.
-//  - JS/TS/JSX/TSX: class method names read as function definitions.
-// The tag patches are checked against the real parsers in test/fork/code-languages.test.js.
+//  - Diff (language-data calls it "diff"): the legacy mode emits a token named "error" that is not a highlight tag,
+//    which logs an "Unknown highlighting tag" console warning; mapping it to `invalid` silences that.
+//  - Tag patches for Go, JS/TS/JSX/TSX, Python, Rust, CSS and YAML (calls, definitions, decorators, custom properties,
+//    plain scalars), and SQL (common functions and window words), each listed below with its reason.
+//  - Shell and Dockerfile use our own tokenizers (tools/code-shell.js, tools/code-dockerfile.js), not the legacy modes.
+// The patches are checked against the real parsers in test/fork/code-languages.test.js.
 import { LanguageDescription, LanguageSupport, StreamLanguage } from "@codemirror/language";
 import { languages as stock } from "@codemirror/language-data";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
