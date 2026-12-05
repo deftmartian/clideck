@@ -2,7 +2,7 @@
 
 The maintenance record for the fork: what it changes and why, what to check when
 rebasing onto the next upstream release, how to verify, and the deployment
-boundary. The fork is `2.7.0-fork.16` on upstream `6bf390a` (CliDeck 2.7.0, tag
+boundary. The fork is `2.7.0-fork.17` on upstream `6bf390a` (CliDeck 2.7.0, tag
 `v2.7.0`). The v2 engine and plugin SDK replace v1; Autopilot is retired.
 
 Order: rebase procedure, rebase hotspots, verification, deployment, the fork's
@@ -844,6 +844,15 @@ A few lines each: the remaining `src/` and `public/js/` files in the diffstat,
 fork behaviour (`drop-it`, `paste-it`, `user-activity-it`, `ws-scheme-it`).
 
 ## Releases
+
+### 2.7.0-fork.17
+
+A small follow-up to fork.16: the Files dock can leave the session's working folder.
+
+- Files dock: navigate above the session's working folder. An Up button in the dock header (Alt+ArrowUp, or Backspace in the tree) moves
+  the dock's root to its parent, keeping the folder you came from open and selected; a Session folder button
+  returns. The root is kept per session in memory and a reload starts back at the working folder. Header Attach
+  still uploads to the working folder.
 
 ### 2.7.0-fork.16
 

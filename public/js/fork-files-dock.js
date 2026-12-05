@@ -37,6 +37,7 @@ const ICONS = {
   folder: svg(FOLDER_PATH), file: svg(FILE_PATH + '<path d="M14 3v5h5"/>'),
   link: svg('<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3A4 4 0 0 0 11 18.7l1-1"/>'),
   chevron: svg('<path d="M9 6l6 6-6 6"/>'),
+  up: svg('<path d="M12 19V5"/><path d="M6 11l6-6 6 6"/>'), home: svg('<path d="M4 11l8-7 8 7"/><path d="M6 10v10h12V10"/><path d="M10 20v-5h4v5"/>'),
   refresh: svg('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>'),
   newFolder: svg(FOLDER_PATH + '<path d="M12 10v6M9 13h6"/>'), newFile: svg(FILE_PATH + '<path d="M12 11v6M9 14h6"/>'),
   upload: svg('<path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M5 20h14"/>'), download: svg('<path d="M12 4v12"/><path d="M7 11l5 5 5-5"/><path d="M5 20h14"/>'),
@@ -84,7 +85,9 @@ async function request(sessionId, action, fields) {
 }
 
 // ── state ──────────────────────────────────────────────────────────────────────────────────────────
-const states = new Map();   // session id -> { sid, root, dirs, expanded, selected, scroll, status, busy, rows }
+// The root starts at the session's working folder (`cwd`) and Up / Session folder move it, kept per session while
+// you switch sessions. It is not persisted: a reload starts every session back at its working folder.
+const states = new Map();   // session id -> { sid, cwd, root, dirs, expanded, selected, scroll, status, busy, rows }
 let dock = null;            // the DOM (built by initFilesDock)
 let current = null;         // the state being shown
 let prefHidden = read(PREF_HIDDEN) === '1';
@@ -104,12 +107,53 @@ export const dockShowing = () => !!dock && (isMobile() ? drawerOpen : !isCollaps
 function stateFor(session) {
   let state = states.get(session.id);
   if (!state) {
-    state = { sid: session.id, root: session.cwd, dirs: new Map(), expanded: new Set(), selected: null, scroll: 0, status: '', busy: false, rows: new Map(), refreshing: false };
+    state = { sid: session.id, cwd: session.cwd, root: session.cwd, dirs: new Map(), expanded: new Set(), selected: null, scroll: 0, status: '', busy: false, rows: new Map(), refreshing: false };
     states.set(session.id, state);
   }
   return state;
 }
 const rootBase = (state) => state.dirs.get(state.root)?.base || state.root;
+const atFsRoot = (state) => parentOf(rootBase(state)) === rootBase(state);
+const atSessionFolder = (state) => state.root === state.cwd;
+
+// Moves the root to `target` (its parent, or the session folder) once that folder has listed: an unreadable folder
+// leaves the root as it was and says why. Expanded folders are absolute paths, so they survive the move. Going up,
+// the folder we came from stays open and selected (it is a row now); going back, nothing is selected, so the
+// root itself is the target folder. (An old root that is a dot-folder has no row in the parent unless hidden
+// files are shown; the selection then falls to nothing.)
+async function reroot(state, target, { from } = {}) {
+  if (state.navigating || state.busy) return;
+  state.navigating = true;
+  try {
+    let result;
+    try { result = await request(state.sid, 'list', { path: target, showHidden: prefHidden }); }
+    catch (error) { setStatus(state, `${baseName(target)}: ${error.message}`); return; }
+    if (states.get(state.sid) !== state) return;
+    const oldRoot = state.dirs.get(state.root);
+    let dir = state.dirs.get(target);
+    if (!dir) { dir = { entries: null, base: target, sig: '', loading: false, error: '', truncated: false, seq: 0 }; state.dirs.set(target, dir); }
+    dir.seq++;
+    Object.assign(dir, { entries: result.entries, base: result.path, sig: signature(result.entries) + (result.truncated ? '!' : ''), loading: false, error: '', truncated: !!result.truncated });
+    if (from) {
+      state.expanded.add(from);
+      if (oldRoot && !state.dirs.has(from)) state.dirs.set(from, oldRoot);
+    }
+    state.root = target; state.selected = from || null; state.status = ''; state.cursor = 0;
+    const hadFocus = !!dock && dock.tree.contains(document.activeElement);
+    settle(state);
+    const row = from && state.rows.get(from);
+    if (current === state && dock) {
+      if (row && hadFocus) select(state, from, { focus: true }); else if (row) reveal(state, row); else dock.tree.scrollTop = 0;
+      renderTree(); paintToolbar();
+      // A control that just went away (the Session folder button, Up at the top) must not drop focus on the page.
+      const at = document.activeElement;
+      if (at && dock.root.contains(at) && (at.disabled || at.hidden)) focusTree();
+    } else state.scroll = row ? row.i * rowHeight() : 0;
+    void refreshState(state, { force: true });
+  } finally { state.navigating = false; }
+}
+function goUp(state) { if (state && !atFsRoot(state)) return reroot(state, parentOf(rootBase(state)), { from: rootBase(state) }); }
+function goSessionFolder(state) { if (state && !atSessionFolder(state)) return reroot(state, state.cwd); }
 
 // The folder an action works in: the selected folder, a selected file's folder, otherwise the root.
 function targetDir(state) {
@@ -226,7 +270,7 @@ function flatten(state) {
   else {
     walk(state.root, 1, new Set([root.base]), null);
     if (!list.length) note('This folder is empty.', 1);
-    if (root.truncated) note('Showing the first 5,000 entries of the working folder.', 1);
+    if (root.truncated) note('Showing the first 5,000 entries of this folder.', 1);
   }
   return { items, list };
 }
@@ -261,6 +305,7 @@ function paint() {
   if (!dock || !current) return;
   const state = current;
   dock.title.textContent = baseName(rootBase(state)); dock.title.title = rootBase(state);
+  dock.buttons.session.title = `Back to the session folder: ${state.cwd}`;
   dock.status.textContent = state.status;
   paintToolbar();
   renderTree();
@@ -385,10 +430,12 @@ function paintToolbar() {
   const busy = !!state?.busy;
   for (const [name, node] of Object.entries(dock.buttons)) {
     let disabled = !state || busy;
+    if (name === 'up') disabled = disabled || atFsRoot(state);
     if (!disabled && ['download', 'rename', 'move', 'delete', 'insert'].includes(name)) disabled = !row;
     if (!disabled && name === 'download') disabled = row.entry.kind === 'directory';
     node.disabled = disabled;
   }
+  dock.buttons.session.hidden = !state || atSessionFolder(state);
   dock.buttons.hidden.setAttribute('aria-pressed', String(prefHidden)); dock.buttons.hidden.classList.toggle('is-on', prefHidden);
   dock.panel.classList.toggle('fdock-busy', busy);
 }
@@ -557,7 +604,11 @@ function contextMenu(state, event, path) {
 // ── keyboard ───────────────────────────────────────────────────────────────────────────────────────
 function onTreeKey(event) {
   const state = current;
-  if (!state || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (!state || event.ctrlKey || event.metaKey) return;
+  if (event.altKey) {
+    if (event.key === 'ArrowUp' && !event.shiftKey) { event.preventDefault(); void goUp(state); }
+    return;
+  }
   const list = state.list || [];
   // Keys act on the selection, or on the focused row when nothing is selected yet.
   const at = state.selected || event.target?.closest?.('.fdock-row')?.getAttribute('data-path');
@@ -566,6 +617,10 @@ function onTreeKey(event) {
   switch (event.key) {
     case 'ArrowDown': event.preventDefault(); go(list[index + 1] || (index < 0 ? list[0] : null)); break;
     case 'ArrowUp': go(list[index - 1]); break;
+    case 'Backspace':
+      // Not while a rename / new-item form is open (the slot holds it), and not for a modified press.
+      if (event.shiftKey || dock.slot.firstChild) break;
+      event.preventDefault(); void goUp(state); break;
     case 'Home': go(list[0]); break;
     case 'End': go(list[list.length - 1]); break;
     case 'PageDown': case 'PageUp': {
@@ -795,7 +850,6 @@ function build(main) {
   const collapse = el('button'); collapse.type = 'button'; collapse.className = 'fdock-btn fdock-collapse';
   collapse.title = withChord('Hide Files', FIXED_CHORDS.files); collapse.setAttribute('aria-label', 'Hide Files'); collapse.append(icon('collapse'));
   collapse.onclick = () => toggleFilesDock();
-  head.append(title, collapse);
   const bar = el('div', undefined, 'fdock-bar'); bar.setAttribute('role', 'toolbar'); bar.setAttribute('aria-label', 'Files actions');
   const bar2 = el('div', undefined, 'fdock-bar fdock-bar-sel'); bar2.setAttribute('role', 'toolbar'); bar2.setAttribute('aria-label', 'Selected item');
   const slot = el('div', undefined, 'fdock-slot');
@@ -806,6 +860,12 @@ function build(main) {
   const upload = el('input'); upload.type = 'file'; upload.multiple = true; upload.hidden = true; upload.setAttribute('aria-label', 'Upload files');
   Object.assign(dock, { handle, expandStrip: strip, panel, title, slot, tree, sizer, status, upload, toggle: collapse });
   const guard = () => current;
+  // Up and Session folder sit in the header around the folder name: no extra row, and Session folder showing is
+  // itself the sign that the dock is above the session's working folder.
+  const upButton = toolButton('up', 'Up one folder', 'up', () => guard() && void goUp(current), 'fdock-nav-btn');
+  upButton.setAttribute('aria-keyshortcuts', 'Alt+ArrowUp Backspace');
+  const homeButton = toolButton('session', 'Session folder', 'home', () => guard() && void goSessionFolder(current), 'fdock-nav-btn');
+  head.append(upButton, title, homeButton, collapse);
   bar.append(
     toolButton('newFile', 'New file', 'newFile', () => guard() && create(current, 'file')),
     toolButton('newFolder', 'New folder', 'newFolder', () => guard() && create(current, 'directory')),
@@ -849,7 +909,7 @@ function dropTarget(root) {
     if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
     event.preventDefault(); event.stopPropagation();
     // Over the collapsed strip nothing would show the upload, so it is refused rather than done unseen.
-    if (!dockShowing()) { if (type === 'drop') toast.info({ title: 'Files are hidden', body: 'Open Files to upload into the working folder.' }); return; }
+    if (!dockShowing()) { if (type === 'drop') toast.info({ title: 'Files are hidden', body: 'Open Files to upload into the current folder.' }); return; }
     if (!current) return;
     if (type === 'drop') {
       mark(null);

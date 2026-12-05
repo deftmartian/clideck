@@ -149,6 +149,35 @@ try {
   await treeRow('renamed.txt').waitFor();
   assert.ok(existsSync(join(work, 'renamed.txt')) && !existsSync(join(work, 'readme.txt')), 'the file was renamed on disk');
 
+  // 7b. Navigating above the session folder: Up shows the parent with the old root selected and open; Alt+ArrowUp
+  // does the same from the tree; Session folder comes back.
+  const titleText = () => page.locator('.fdock-title').textContent();
+  const upButton = page.getByRole('button', { name: 'Up one folder' }), homeButton = page.getByRole('button', { name: 'Session folder' });
+  assert.equal(await titleText(), 'work');
+  assert.equal(await homeButton.isVisible(), false, 'Session folder is hidden at the session folder');
+  await upButton.click();
+  await treeRow('other').waitFor();
+  assert.equal(await titleText(), dir.split('/').pop(), 'the title is the parent folder');
+  assert.equal(await page.locator('.fdock-title').getAttribute('title'), dir, 'the tooltip is the full path');
+  assert.equal(await treeRow('work').getAttribute('aria-selected'), 'true', 'the old root is selected');
+  assert.equal(await treeRow('work').getAttribute('aria-expanded'), 'true', 'and still open');
+  await treeRow('renamed.txt').waitFor();
+  assert.equal(await homeButton.isVisible(), true, 'Session folder shows once above it');
+  assert.match(await homeButton.getAttribute('title'), /session folder: .*work$/, 'Session folder names where it goes');
+  await homeButton.click();
+  await treeRow('renamed.txt').waitFor();
+  await page.waitForFunction(() => document.querySelector('.fdock-title').textContent === 'work');
+  assert.equal(await treeRow('other').count(), 0, 'the parent listing is gone');
+  assert.equal(await homeButton.isVisible(), false, 'Session folder hides again');
+  await treeRow('docs').click();   // focus the tree (this collapses docs)
+  await page.keyboard.press('Alt+ArrowUp');
+  await treeRow('other').waitFor();
+  assert.equal(await treeRow('work').getAttribute('aria-selected'), 'true', 'Alt+ArrowUp selects the old root too');
+  await page.waitForFunction(() => document.activeElement?.closest('.fdock-tree'), null, { timeout: 5000 });
+  await homeButton.click();
+  await page.waitForFunction(() => document.querySelector('.fdock-title').textContent === 'work');
+  await treeRow('renamed.txt').waitFor();
+
   // 8. The width is dragged, clamped, and survives a reload along with the open state.
   const handleBox = await page.locator('.fdock-handle').boundingBox();
   const before = await dockWidth();

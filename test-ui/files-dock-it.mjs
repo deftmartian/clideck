@@ -31,6 +31,12 @@ const disk = {
   "/proj/src/lib": [{ name: "x.js", kind: "file", size: 4 }],
   "/proj/docs": [],
   "/other": [{ name: "o.txt", kind: "file", size: 1 }],
+  "/": [{ name: "proj", kind: "directory" }, { name: "other", kind: "directory" }, { name: "etc", kind: "directory" }, { name: "w", kind: "directory" }],
+  "/w": [{ name: "a", kind: "directory" }, { name: "docs", kind: "directory" }, { name: "b.txt", kind: "file", size: 2 }],
+  "/w/a": [{ name: "lib", kind: "directory" }, { name: "main.js", kind: "file", size: 12 }],
+  "/w/a/lib": [{ name: "x.js", kind: "file", size: 4 }],
+  "/w/docs": [],
+  "/locked/inner": [{ name: "k.txt", kind: "file", size: 1 }],   // its parent, /locked, cannot be listed
 };
 const requests = [];
 let listLog = [];
@@ -407,6 +413,74 @@ ok("a changed listing patches in place: the same row element is reused", row("f2
   ok("and the whole change lands in under 250 ms even in the fake DOM", ms < 250);
 }
 store.select("S1"); await tick();
+
+// ── going above the session folder: Up, Session folder, per-session roots ──
+store.applyEvent({ type: "session.created", sessionId: "S5", provider: "shell", name: "Five", cwd: "/w/a", live: true, pid: 5 });
+store.applyEvent({ type: "session.created", sessionId: "S6", provider: "shell", name: "Six", cwd: "/other", live: true, pid: 6 });
+store.applyEvent({ type: "session.created", sessionId: "S7", provider: "shell", name: "Seven", cwd: "/locked/inner", live: true, pid: 7 });
+store.select("S5"); await tick();
+const title = () => root.querySelector(".fdock-title").textContent;
+const click = (label) => button(label)._fire("click");
+{
+  const up = button("Up one folder"), home = button("Session folder");
+  ok("Up has a label, a title and aria-keyshortcuts; the dock starts at the session folder", !!up && up.title === "Up one folder" && /Alt\+ArrowUp/.test(up.getAttribute("aria-keyshortcuts")) && title() === "a" && names().join() === "lib,main.js" && home.hidden === true && up.disabled === false);
+  bubbleFire(row("lib"), "click"); await tick();
+  click("Up one folder"); await tick();
+  ok("Up re-roots at the parent", title() === "w" && root.querySelector(".fdock-title").title === "/w" && names().join() === "a,lib,x.js,main.js,docs,b.txt");
+  ok("the folder we came from stays expanded (with its own open folder) and is selected", row("a").getAttribute("aria-expanded") === "true" && selected() === "a" && row("lib").getAttribute("aria-expanded") === "true");
+  ok("above the session folder the dock offers the way back, named in its tooltip, in the header beside the title", button("Session folder").hidden === false && /session folder: /.test(button("Session folder").title) && button("Session folder").parentNode === root.querySelector(".fdock-head"));
+  ok("the tree keeps aria-setsize and aria-posinset", row("a").getAttribute("aria-setsize") === "3" && row("a").getAttribute("aria-posinset") === "1" && row("b.txt").getAttribute("aria-posinset") === "3");
+  click("Up one folder"); await tick();
+  ok("Up again reaches the filesystem root, with the previous root selected", title() === "/" && names().slice(0, 4).join() === "proj,other,etc,w" && selected() === "w" && row("w").getAttribute("aria-expanded") === "true");
+  ok("and Up is disabled there", button("Up one folder").disabled === true);
+  const before = listLog.length;
+  click("Up one folder"); key("ArrowUp", { altKey: true }); key("Backspace"); await tick();
+  ok("Up, Alt+Up and Backspace at / do nothing", title() === "/" && listLog.length === before);
+  click("Session folder"); await tick();
+  ok("Session folder returns to the session folder, hides itself, and nothing inside is selected", title() === "a" && selected() === null && button("Session folder").hidden === true);
+  ok("the folder open before is still open (expanded folders are absolute paths)", row("lib").getAttribute("aria-expanded") === "true");
+  // Each session keeps its own root.
+  key("ArrowUp", { altKey: true }); await tick();
+  ok("Alt+ArrowUp in the tree goes up", title() === "w" && selected() === "a");
+  store.select("S6"); await tick();
+  ok("another session is at its own folder", title() === "other" && button("Session folder").hidden === true);
+  click("Up one folder"); await tick(); store.select("S5"); await tick();
+  ok("each session keeps its own root", title() === "w");
+  store.select("S6"); await tick();
+  ok("(the other one is at the filesystem root)", title() === "/");
+  store.select("S5"); await tick();
+  // Polling follows the view.
+  listLog = [];
+  ok("(a poll is pending)", await firePoll()); await tick();
+  ok("a poll lists only folders in view (the root and its open folders)", listLog.length > 0 && listLog.every((p) => ["/w", "/w/a", "/w/a/lib"].includes(p)) && !listLog.includes("/other") && !listLog.includes("/"));
+  click("Session folder"); await tick(); listLog = [];
+  await firePoll(); await tick();
+  ok("after going back down, nothing above the new root is polled", listLog.length > 0 && listLog.every((p) => p === "/w/a" || p === "/w/a/lib"));
+  // Backspace.
+  key("Backspace"); await tick();
+  ok("Backspace in the tree goes up", title() === "w");
+  click("Session folder"); await tick();
+  bubbleFire(row("main.js"), "click"); await tick();
+  key("F2"); await tick();
+  const form = root.querySelector(".fdock-slot").firstChild;
+  ok("(a rename field is open)", !!form && !!form.querySelector("input"));
+  key("Backspace"); await tick();
+  ok("Backspace does nothing while a rename field is open", title() === "a");
+  form._fire("keydown", { key: "Escape" }); await tick();
+  key("Backspace", { shiftKey: true }); await tick();
+  ok("and Shift+Backspace is left alone", title() === "a");
+  // The dock's own actions work in the selected folder or the root, wherever the root is.
+  click("Up one folder"); await tick();
+  const sent = requests.length; click("New folder"); await tick();
+  const makeForm = root.querySelector(".fdock-slot").firstChild;
+  type(makeForm, "fresh"); await tick();
+  ok("New folder (nothing selected beyond the old root) works in the selected folder", requests.slice(sent).some((r) => r.action === "create" && r.path === "/w/a" && r.name === "fresh"));
+  // An unreadable parent leaves the root alone.
+  store.select("S7"); await tick();
+  click("Up one folder"); await tick();
+  ok("an unreadable parent shows the error and leaves the root unchanged", title() === "inner" && /ENOENT/.test(root.querySelector(".fdock-status").textContent) && button("Session folder").hidden === true && names().join() === "k.txt" && button("Up one folder").disabled === false);
+  store.select("S1"); await tick();
+}
 
 // ── dropping files on the collapsed strip ──
 toggleFilesDock(); await tick();
