@@ -349,3 +349,35 @@ test('lock ownership is only refuted by a known, later start time', () => {
   assert.equal(lockOwnerReplaced(lock, () => null), false, 'unknown start time trusts the pid');
   assert.equal(lockOwnerReplaced({ pid: 7 }, at('2026-06-01T00:00:00.000Z')), false, 'no startedAt, no verdict');
 });
+
+test('SIGKILL escalation takes the whole process group, including a child that traps HUP', async () => {
+  const { leadsProcessGroup } = require('../../src/fork/lifecycle');
+  const marker = join(tmpdir(), `clideck-grandchild-${process.pid}-${Date.now()}`);
+  const provider = {
+    id: 'test-hup-group', command: 'sh',
+    createLaunch: () => ({ command: 'sh', args: ['-c', `trap "" HUP; sleep 300 & echo $! > ${marker}; wait`] }),
+  };
+  const session = new AgentSession({ provider, port: 4100, cwd: tmpdir(), killGraceMs: 150 });
+  session.start();
+  const pid = session.terminal.pid;
+  let child = 0;
+  try {
+    assert.equal(leadsProcessGroup(pid), true);
+    assert.equal(leadsProcessGroup(1), false);
+    for (let i = 0; i < 100 && !child; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      try { child = Number(require('node:fs').readFileSync(marker, 'utf8')); } catch {}
+    }
+    assert.ok(child > 1, 'the grandchild started');
+    session.killTerminal();
+    assert.equal(await settleWithin(session.waitForClose(), 4000), true);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    let alive = true;
+    try { process.kill(child, 0); } catch { alive = false; }
+    assert.equal(alive, false, 'the child that ignores HUP must not survive its session');
+  } finally {
+    try { process.kill(-pid, 'SIGKILL'); } catch {}
+    try { if (child > 1) process.kill(child, 'SIGKILL'); } catch {}
+    rmSync(marker, { force: true });
+  }
+});

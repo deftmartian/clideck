@@ -7,6 +7,26 @@ const KILL_GRACE_MS = 3000;
 const REAP_WAIT_MS = 2000;
 const SHUTDOWN_WAIT_MS = 10000;
 
+const { readFileSync } = require('fs');
+const { spawnSync } = require('child_process');
+
+// True only when `pid` leads its own process group (node-pty starts every PTY with setsid). Signalling -pid
+// without this check could hit an unrelated group if the pid had been reused, or a fake pid in a test.
+function leadsProcessGroup(pid) {
+  if (!Number.isInteger(pid) || pid <= 1 || process.platform === 'win32') return false;
+  try {
+    if (process.platform === 'linux') {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');   // state ppid pgrp session ...
+      return Number(fields[2]) === pid && Number(fields[3]) === pid;
+    }
+    const out = spawnSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 });
+    return Number(String(out.stdout).trim()) === pid;
+  } catch {
+    return false;
+  }
+}
+
 // node-pty's kill() sends SIGHUP once. A process that ignores it (`trap '' HUP`) would keep the session open
 // forever, and shutdown, restart and project delete all wait on that. Escalate to SIGKILL after a grace
 // period, then give the kernel a moment to deliver the exit before the session is closed without one.
@@ -17,6 +37,9 @@ function armForceKill(session, graceMs = KILL_GRACE_MS, reapMs = REAP_WAIT_MS) {
   timers.first = setTimeout(() => {
     timers.first = null;
     if (session.closed) return;
+    // The whole group: a child that also ignores SIGHUP would otherwise outlive its session.
+    const pid = session.terminal?.pid;
+    if (leadsProcessGroup(pid)) { try { process.kill(-pid, 'SIGKILL'); } catch {} }
     try { session.terminal?.kill('SIGKILL'); } catch {}
     timers.second = setTimeout(() => {
       timers.second = null;
@@ -63,6 +86,8 @@ function installCrashHandlers(server, runtime = process, log = console.error) {
     try { server.serverLock?.release(); } catch {}
     runtime.exit(1);
   });
+  // Policy: a rejection is logged, not fatal. The engine hosts live agent sessions and one stray rejection
+  // (a plugin, a failed fetch) must not end them; an uncaught exception, which leaves state undefined, does.
   runtime.on('unhandledRejection', (reason) => {
     log(`CliDeck unhandled rejection: ${reason?.stack || reason}`);
   });
@@ -76,5 +101,6 @@ module.exports = {
   clearForceKill,
   guardListener,
   installCrashHandlers,
+  leadsProcessGroup,
   settleWithin,
 };
