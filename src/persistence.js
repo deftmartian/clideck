@@ -507,5 +507,4 @@ module.exports = {
   DEFAULT_DATA_DIR,
   DEFAULT_HISTORY_LIMIT,
   SessionPersistence,
-  retentionMessage,
 };

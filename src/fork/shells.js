@@ -55,7 +55,6 @@ function resumeShellsOnStart(server) {
 }
 
 module.exports = {
-  isDirectory,
   recordShellCwd,
   resumeShellsOnStart,
   seedShellHistory,

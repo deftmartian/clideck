@@ -95,9 +95,9 @@ test('different subscriptions receive no cross-session output and same-session s
   one.messages.length = two.messages.length = three.messages.length = 0;
 
   a.replayRing.append('A', a.outputSeq); a.outputSeq += 1;
-  f.stream.queueOutput('a', 'A', 0, 1);
+  f.stream.deliverOutput('a');
   b.replayRing.append('B', b.outputSeq); b.outputSeq += 1;
-  f.stream.queueOutput('b', 'B', 0, 1);
+  f.stream.deliverOutput('b');
 
   assert.deepEqual(messages(one, 'output').map(item => item.data), ['A']);
   assert.deepEqual(messages(two, 'output').map(item => item.data), ['B']);
@@ -148,26 +148,26 @@ test('resume current, delta, generation changes, and buffer gaps use one recover
   const ws = new FakeSocket();
   f.stream.register(ws);
 
-  await f.stream.subscribe(ws, { id: 'a', replay: 'resume', cursor: { generation: 'g1', seq: 6 } });
-  assert.equal(messages(ws, 'session.subscribed').at(-1).mode, 'current');
+  await f.stream.subscribe(ws, { id: 'a', strategy: 'auto', cursor: { generation: 'g1', seq: 6 } });
+  assert.equal(messages(ws, 'session.sync').at(-1).mode, 'current');
   assert.equal(messages(ws, 'output').length, 0);
   assert.equal(messages(ws, 'session.snapshot').length, 0);
   ws.messages.length = 0;
-  await f.stream.subscribe(ws, { id: 'a', replay: 'resume', cursor: { generation: 'g1', seq: 3 } });
+  await f.stream.subscribe(ws, { id: 'a', strategy: 'auto', cursor: { generation: 'g1', seq: 3 } });
   assert.equal(messages(ws, 'output')[0].data, 'def');
-  assert.equal(messages(ws, 'session.subscribed')[0].mode, 'delta');
+  assert.equal(messages(ws, 'session.sync')[0].mode, 'delta');
 
   ws.messages.length = 0;
-  await f.stream.subscribe(ws, { id: 'a', replay: 'resume', cursor: { generation: 'old', seq: 6 } });
+  await f.stream.subscribe(ws, { id: 'a', strategy: 'auto', cursor: { generation: 'old', seq: 6 } });
   assert.equal(messages(ws, 'session.snapshot').length, 1);
-  assert.equal(messages(ws, 'session.subscribed')[0].mode, 'snapshot');
+  assert.equal(messages(ws, 'session.sync')[0].mode, 'snapshot');
 
   session.replayRing = new ReplayRing(3);
   session.replayRing.append('abcdef', 0);
   ws.messages.length = 0;
-  await f.stream.subscribe(ws, { id: 'a', replay: 'resume', cursor: { generation: 'g1', seq: 1 } });
+  await f.stream.subscribe(ws, { id: 'a', strategy: 'auto', cursor: { generation: 'g1', seq: 1 } });
   assert.equal(messages(ws, 'session.snapshot').length, 1);
-  assert.equal(messages(ws, 'session.subscribed')[0].reason, 'buffer-gap');
+  assert.equal(messages(ws, 'session.sync')[0].reason, 'buffer-gap');
 });
 
 test('adaptive synchronization chooses snapshots only when materially cheaper', async t => {
@@ -182,14 +182,14 @@ test('adaptive synchronization chooses snapshots only when materially cheaper', 
   await f.stream.subscribe(ws, {
     id: 'a', strategy: 'auto', cursor: { generation: 'g1', seq: 0 },
   });
-  assert.equal(messages(ws, 'session.subscribed').at(-1).mode, 'snapshot');
+  assert.equal(messages(ws, 'session.sync').at(-1).mode, 'snapshot');
 
   f.captures.set('a', async () => ({ data: 's'.repeat(80 * 1024), atSeq: session.outputSeq, cols: 80, rows: 24 }));
   ws.messages.length = 0;
   await f.stream.subscribe(ws, {
     id: 'a', strategy: 'auto', cursor: { generation: 'g1', seq: 0 },
   });
-  assert.equal(messages(ws, 'session.subscribed').at(-1).mode, 'delta');
+  assert.equal(messages(ws, 'session.sync').at(-1).mode, 'delta');
   assert.equal(messages(ws, 'output').map(message => message.data).join(''), middle);
 
   const large = 'l'.repeat(300 * 1024);
@@ -201,7 +201,7 @@ test('adaptive synchronization chooses snapshots only when materially cheaper', 
   await f.stream.subscribe(ws, {
     id: 'a', strategy: 'auto', cursor: { generation: 'g1', seq: 0 },
   });
-  assert.equal(messages(ws, 'session.subscribed').at(-1).mode, 'delta');
+  assert.equal(messages(ws, 'session.sync').at(-1).mode, 'delta');
 
   f.captures.set('a', async () => ({ data: 's'.repeat(100 * 1024), atSeq: session.outputSeq, cols: 80, rows: 24 }));
   f.stream._stateFor(ws).consumptionBytesPerMs = null;
@@ -209,7 +209,7 @@ test('adaptive synchronization chooses snapshots only when materially cheaper', 
   await f.stream.subscribe(ws, {
     id: 'a', strategy: 'auto', cursor: { generation: 'g1', seq: 0 },
   });
-  assert.equal(messages(ws, 'session.subscribed').at(-1).mode, 'snapshot');
+  assert.equal(messages(ws, 'session.sync').at(-1).mode, 'snapshot');
 
   // The sustained-rate estimate is deliberately conservative: a middling
   // per-frame ACK rate must not bless a large delta that will miss the 300 ms
@@ -219,7 +219,7 @@ test('adaptive synchronization chooses snapshots only when materially cheaper', 
   await f.stream.subscribe(ws, {
     id: 'a', strategy: 'auto', cursor: { generation: 'g1', seq: 0 },
   });
-  assert.equal(messages(ws, 'session.subscribed').at(-1).mode, 'snapshot');
+  assert.equal(messages(ws, 'session.sync').at(-1).mode, 'snapshot');
 
   f.captures.set('a', async () => ({
     data: 's'.repeat(180 * 1024), atSeq: session.outputSeq, cols: 80, rows: 24,
@@ -229,7 +229,7 @@ test('adaptive synchronization chooses snapshots only when materially cheaper', 
   await f.stream.subscribe(ws, {
     id: 'a', strategy: 'auto', cursor: { generation: 'g1', seq: 0 },
   });
-  assert.equal(messages(ws, 'session.subscribed').at(-1).mode, 'delta');
+  assert.equal(messages(ws, 'session.sync').at(-1).mode, 'delta');
 });
 
 test('output produced during snapshot capture follows the snapshot exactly once', async t => {
@@ -244,7 +244,7 @@ test('output produced during snapshot capture follows the snapshot exactly once'
   await Promise.resolve();
   session.replayRing.append('after', session.outputSeq);
   session.outputSeq += 5;
-  f.stream.queueOutput('a', 'after', 6, 11);
+  f.stream.deliverOutput('a');
   release({ data: 'snapshot-before', atSeq: 6, cols: 80, rows: 24 });
   await pending;
   await new Promise(resolve => setImmediate(resolve));
@@ -282,7 +282,7 @@ test('backpressured clients stop terminal delivery and request resynchronization
   ws.messages.length = 0;
   ws.bufferedAmount = BACKLOG_HIGH_WATER + 1;
   session.replayRing.append('x', session.outputSeq); session.outputSeq += 1;
-  f.stream.queueOutput('a', 'x', 0, 1);
+  f.stream.deliverOutput('a');
   assert.equal(messages(ws, 'output').length, 0);
   ws.bufferedAmount = 0;
   await new Promise(resolve => setTimeout(resolve, 130));
@@ -299,8 +299,8 @@ test('failed terminal sends do not advance the client cursor', async t => {
   await f.stream.subscribe(ws, { id: 'a', replay: 'snapshot' });
   ws.failNextSend = true;
   session.replayRing.append('x', session.outputSeq); session.outputSeq += 1;
-  f.stream.queueOutput('a', 'x', 0, 1);
-  assert.equal(f.stream._stateFor(ws).nextSeq, 0);
+  f.stream.deliverOutput('a');
+  assert.equal(f.stream._stateFor(ws).sentSeq, 0);
 });
 
 test('a recoverable delivery gap replays from the ring without another snapshot', async t => {
@@ -312,19 +312,18 @@ test('a recoverable delivery gap replays from the ring without another snapshot'
   await f.stream.subscribe(ws, { id: 'a', replay: 'snapshot' });
   const state = f.stream._stateFor(ws);
   state.sentSeq = 0;
-  state.nextSeq = 0;
   ws.messages.length = 0;
 
   session.replayRing.append('D', session.outputSeq);
   session.outputSeq += 1;
-  f.stream.queueOutput('a', 'D', 3, 4);
+  f.stream.deliverOutput('a');
 
   assert.deepEqual(messages(ws, 'output').map(message => [message.data, !!message.replay]), [
     ['abc', true],
     ['D', false],
   ]);
   assert.equal(messages(ws, 'session.resyncRequired').length, 0);
-  assert.equal(state.nextSeq, 4);
+  assert.equal(state.sentSeq, 4);
 });
 
 test('large terminal output is emitted as UTF-8-safe bounded frames', async t => {
@@ -338,7 +337,7 @@ test('large terminal output is emitted as UTF-8-safe bounded frames', async t =>
   const data = `${'🙂'.repeat(9000)}${'x'.repeat(40000)}`;
   session.replayRing.append(data, session.outputSeq);
   session.outputSeq += data.length;
-  f.stream.queueOutput('a', data, 0, data.length);
+  f.stream.deliverOutput('a');
   const output = messages(ws, 'output');
   assert.ok(output.length >= 3);
   assert.equal(output.map(item => item.data).join(''), data);
@@ -359,7 +358,7 @@ test('withheld acknowledgements stop at application credit while control remains
   const data = 'x'.repeat(APPLICATION_CREDIT_BYTES * 2);
   session.replayRing.append(data, 0);
   session.outputSeq = data.length;
-  f.stream.queueOutput('a', data, 0, data.length);
+  f.stream.deliverOutput('a');
 
   const delivered = messages(ws, 'output').reduce(
     (total, message) => total + Buffer.byteLength(message.data), 0,
@@ -384,7 +383,7 @@ test('a cumulative acknowledgement resumes pumping and stale stream acknowledgem
   const data = 'x'.repeat(APPLICATION_CREDIT_BYTES * 2);
   session.replayRing.append(data, 0);
   session.outputSeq = data.length;
-  f.stream.queueOutput('a', data, 0, data.length);
+  f.stream.deliverOutput('a');
   const firstWindow = messages(ws, 'output');
   const last = firstWindow.at(-1);
   assert.equal(f.stream.acknowledge(ws, {
@@ -419,24 +418,14 @@ test('ring rollover during a stalled client requests exactly one bounded resynch
 
   session.replayRing.append('a'.repeat(64), 0);
   session.outputSeq = 64;
-  f.stream.queueOutput('a', 'a'.repeat(64), 0, 64);
+  f.stream.deliverOutput('a');
   session.replayRing.append('b'.repeat(65), 64);
   session.outputSeq = 129;
-  f.stream.queueOutput('a', 'b'.repeat(65), 64, 129);
+  f.stream.deliverOutput('a');
 
   assert.equal(messages(ws, 'session.resyncRequired').length, 1);
   assert.equal(messages(ws, 'session.resyncRequired')[0].reason, 'buffer-gap');
   assert.equal(f.stream._stateFor(ws).phase, 'awaiting-resubscribe');
-});
-
-test('transport statistics expose numeric diagnostics only', () => {
-  const f = fixture();
-  try {
-    const ws = new FakeSocket();
-    f.stream.register(ws);
-  } finally {
-    f.stream.stop();
-  }
 });
 
 test('compression is selective for recovery and large control frames', () => {
@@ -447,14 +436,24 @@ test('compression is selective for recovery and large control frames', () => {
   assert.equal(shouldCompressFrame('control', CONTROL_COMPRESSION_MIN_BYTES), true);
 });
 
-test('a control frame crossing high water closes with 1013', async t => {
+test('a control frame on a socket already past high water closes with 1013', async t => {
   const f = fixture();
   t.after(() => f.stream.stop());
   const ws = new FakeSocket();
   f.stream.register(ws);
-  ws.bufferedAmount = BACKLOG_HIGH_WATER - 2;
-  assert.equal(f.stream.sendControl(ws, { type: 'control', value: 'large enough' }), false);
+  ws.bufferedAmount = BACKLOG_HIGH_WATER + 1;
+  assert.equal(f.stream.sendControl(ws, { type: 'control', value: 'x' }), false);
   assert.equal(ws.closeCode, 1013);
+});
+
+test('one control message over 1 MiB is sent on an idle socket (search cache, long history)', async t => {
+  const f = fixture();
+  t.after(() => f.stream.stop());
+  const ws = new FakeSocket();
+  f.stream.register(ws);
+  assert.equal(f.stream.sendControl(ws, { type: 'transcript.cache', value: 'x'.repeat(BACKLOG_HIGH_WATER + 10) }), true);
+  assert.equal(ws.closeCode ?? null, null);
+  assert.equal(messages(ws, 'transcript.cache').length, 1);
 });
 
 test('idle stream for over 30s does not trigger false-positive ack-stall on fresh output', async t => {
@@ -471,7 +470,7 @@ test('idle stream for over 30s does not trigger false-positive ack-stall on fres
   state.lastAckAt = Date.now() - ACK_STALL_MS - 5000;
   session.replayRing.append('hello', 0);
   session.outputSeq = 5;
-  f.stream.queueOutput('a', 'hello', 0, 5);
+  f.stream.deliverOutput('a');
   await new Promise(resolve => setTimeout(resolve, 150));
   assert.equal(messages(ws, 'session.resyncRequired').length, 0, 'freshly sent frame must not stall');
   state.inFlight[0].sentAt = Date.now() - ACK_STALL_MS - 1;
@@ -520,7 +519,7 @@ test('isCurrent rejects stale planning snapshot after backpressure interrupts ph
   const b = f.sessions.get('b');
   b.replayRing.append('x', b.outputSeq);
   b.outputSeq += 1;
-  f.stream.queueOutput('b', 'x', b.outputSeq - 1, b.outputSeq);
+  f.stream.deliverOutput('b');
   assert.equal(f.stream._stateFor(ws).phase, 'network-backpressured');
   release({ data: 'late-snap', atSeq: 4, cols: 80, rows: 24 });
   assert.equal(await pending, false);
@@ -537,27 +536,44 @@ test('beginDelta marks missed bytes replay:true and post-target live bytes repla
   await f.stream.subscribe(ws, { id: 'a', strategy: 'auto', cursor: { generation: 'g1', seq: 0 } });
   session.replayRing.append('LIVE', session.outputSeq);
   session.outputSeq += 4;
-  f.stream.queueOutput('a', 'LIVE', 6, 10);
+  f.stream.deliverOutput('a');
   assert.deepEqual(messages(ws, 'output').map(m => [m.data, m.replay]), [
     ['missed', true],
     ['LIVE', false],
   ]);
 });
 
-test('oversize snapshot error falls back to bounded snapshot without resyncRequired loop', async t => {
+test('a failed snapshot asks the client to resubscribe instead of streaming without one', async t => {
   const f = fixture();
   t.after(() => f.stream.stop());
-  const session = f.add('a', 'hello', 'g1');
-  f.captures.set('a', async () => { throw new Error('terminal snapshot exceeds 1 MiB without scrollback'); });
+  f.add('a', 'hello', 'g1');
+  f.captures.set('a', async () => { throw new Error('terminal capture is disposed'); });
   const ws = new FakeSocket();
   f.stream.register(ws);
-  assert.equal(await f.stream.subscribe(ws, { id: 'a', strategy: 'snapshot' }), true);
-  assert.equal(messages(ws, 'session.resyncRequired').length, 0);
-  assert.equal(messages(ws, 'session.snapshot').length, 1);
-  await new Promise(resolve => setImmediate(resolve));
-  ws.messages.length = 0;
-  session.replayRing.append('live', session.outputSeq);
-  session.outputSeq += 4;
-  f.stream.queueOutput('a', 'live', 5, 9);
-  assert.deepEqual(messages(ws, 'output').map(m => m.data), ['live']);
+  assert.equal(await f.stream.subscribe(ws, { id: 'a', strategy: 'snapshot' }), false);
+  assert.equal(messages(ws, 'session.resyncRequired').length, 1);
+  assert.equal(messages(ws, 'session.snapshot').length, 0);
+});
+
+test('typing takes ownership and applies that browser size; a same-session resync keeps ownership', async t => {
+  const f = fixture();
+  t.after(() => f.stream.stop());
+  f.add('a');
+  const one = new FakeSocket();
+  const two = new FakeSocket();
+  f.stream.register(one); f.stream.register(two);
+  await f.stream.subscribe(one, { id: 'a', strategy: 'snapshot', claimResize: true, cols: 100, rows: 30 });
+  await f.stream.subscribe(two, { id: 'a', strategy: 'snapshot', claimResize: false, cols: 140, rows: 40 });
+  assert.equal(f.stream._resizeOwner('a'), one);
+  // `two` is not the owner: its pane resize is refused but remembered.
+  assert.equal(f.stream.resize(two, { id: 'a', cols: 150, rows: 41 }), false);
+  f.stream.claimResize(two, 'a', true);   // what an `input` message does
+  assert.equal(f.stream._resizeOwner('a'), two);
+  assert.deepEqual(f.resizes.at(-1), { id: 'a', cols: 150, rows: 41 });
+
+  // A resync of the same session by its owner (no claim) keeps ownership.
+  await f.stream.subscribe(two, { id: 'a', strategy: 'snapshot', claimResize: false, cols: 150, rows: 41 });
+  assert.equal(f.stream._resizeOwner('a'), two);
+  assert.equal(f.stream.resize(two, { id: 'a', cols: 160, rows: 42 }), true);
+  assert.equal(f.stream.resize(one, { id: 'a', cols: 90, rows: 20 }), false);
 });

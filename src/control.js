@@ -1,5 +1,6 @@
 const { isValidConfigPatch } = require('./config-store');
 const { MAX_RESOLVE_PATHS } = require('./content-store');
+const { MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS } = require('./fork/terminal-size');
 
 const MAX_CONTROL_TEXT = 1024 * 1024;
 const MAX_CONTROL_BYTES = 16 * 1024 * 1024;
@@ -9,7 +10,7 @@ const CONTROL_TYPES = new Set([
   'engine.update.install',
   'session.create',
   'session.history.get',
-  'session.subscribe', 'session.unsubscribe', 'session.ack', 'session.claimResize', 'transcript.cache.get',
+  'session.subscribe', 'session.unsubscribe', 'session.ack', 'transcript.cache.get',
   'prompt',
   'prompt.answer',
   'prompt.cancel',
@@ -81,13 +82,13 @@ function hasValidControlFields(message) {
   if (message.type === 'config.get') return hasValidRequestId(message);
   if (message.type === 'checkAvailability') return true;
   if (message.type === 'transcript.cache.get') return true;
-  if (['session.subscribe', 'session.unsubscribe', 'session.ack', 'session.claimResize'].includes(message.type)) {
+  if (['session.subscribe', 'session.unsubscribe', 'session.ack'].includes(message.type)) {
     if (!isString(message.id, 200)) return false;
     if (message.slot !== undefined && !isString(message.slot, 16)) return false;
-    if (message.type === 'session.subscribe') return isDimension(message.cols, 20, 500)
-      && isDimension(message.rows, 5, 300)
+    if (message.type === 'session.subscribe') return isDimension(message.cols, MIN_COLS, MAX_COLS)
+      && isDimension(message.rows, MIN_ROWS, MAX_ROWS)
       && (message.claimResize === undefined || typeof message.claimResize === 'boolean')
-      && (message.strategy === undefined || ['auto', 'delta', 'snapshot'].includes(message.strategy))
+      && (message.strategy === undefined || ['auto', 'snapshot'].includes(message.strategy))
       && (message.cursor === undefined || (message.cursor && isString(message.cursor.generation, 200)
         && Number.isSafeInteger(message.cursor.seq) && message.cursor.seq >= 0));
     if (message.type === 'session.ack') return Number.isSafeInteger(message.streamId) && message.streamId >= 0
@@ -142,8 +143,8 @@ function hasValidControlFields(message) {
       && (message.commandId === undefined || isString(message.commandId, 100))
       && (message.name === undefined || isString(message.name, 200, true))
       && (message.cwd === undefined || isString(message.cwd, 4096))
-      && (message.cols === undefined || isDimension(message.cols, 20, 500))
-      && (message.rows === undefined || isDimension(message.rows, 5, 300))
+      && (message.cols === undefined || isDimension(message.cols, MIN_COLS, MAX_COLS))
+      && (message.rows === undefined || isDimension(message.rows, MIN_ROWS, MAX_ROWS))
       && (message.theme === undefined || isTheme(message.theme))
       && (message.projectId === undefined || isProjectId(message.projectId))
       && (message.sideOf === undefined || isString(message.sideOf, MAX_SESSION_ID));
@@ -184,7 +185,7 @@ function hasValidControlFields(message) {
       && (message.userActivity === undefined || typeof message.userActivity === 'boolean');
   }
   if (message.type === 'resize') {
-    return isDimension(message.cols, 20, 500) && isDimension(message.rows, 5, 300);
+    return isDimension(message.cols, MIN_COLS, MAX_COLS) && isDimension(message.rows, MIN_ROWS, MAX_ROWS);
   }
   if (message.type === 'session.rename') return isString(message.name, 200, true);
   if (message.type === 'session.resume') {
@@ -194,8 +195,8 @@ function hasValidControlFields(message) {
   if (message.type === 'session.restart') {
     return (message.theme === undefined || isTheme(message.theme))
       && (message.touchUi === undefined || typeof message.touchUi === 'boolean')
-      && (message.cols === undefined || isDimension(message.cols, 20, 500))
-      && (message.rows === undefined || isDimension(message.rows, 5, 300));
+      && (message.cols === undefined || isDimension(message.cols, MIN_COLS, MAX_COLS))
+      && (message.rows === undefined || isDimension(message.rows, MIN_ROWS, MAX_ROWS));
   }
   if (message.type === 'session.mute') return typeof message.muted === 'boolean';
   if (message.type === 'session.readAloud') return typeof message.enabled === 'boolean';

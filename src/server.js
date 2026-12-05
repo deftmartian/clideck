@@ -304,11 +304,12 @@ class HeadlessServer {
 
   broadcast(event) {
     this.pluginManager?.emitCoreEvent?.(event);
-    const message = JSON.stringify(event);
+    // Serialized once, lazily: fork sockets skip output events and production has no other kind.
+    let message;
     for (const client of this.clients) {
       if (client.forkTransport) {
-        if (event.type !== 'output') this.forkTransport.stream.sendControl(client, event);
-      } else if (client.readyState === WebSocket.OPEN) client.send(message);
+        if (event.type !== 'output') this.forkTransport.stream.sendControlRaw(client, message ??= JSON.stringify(event));
+      } else if (client.readyState === WebSocket.OPEN) client.send(message ??= JSON.stringify(event));
     }
   }
 
@@ -1564,7 +1565,7 @@ class HeadlessServer {
       }
     }
     else if (message.type === 'input') {
-      if (socket.forkTransport) this.forkTransport.stream.claimResize(socket, session.id);
+      if (socket.forkTransport) this.forkTransport.stream.claimResize(socket, session.id, true);   // fork: typing takes the PTY size too
       if (message.userActivity === true) session.markUserActivity();
       if (!message.data && !message.frames && !message.paths?.length) return;
       let ok = true, error;

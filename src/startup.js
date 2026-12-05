@@ -30,10 +30,6 @@ function alreadyRunningLine(url, isTTY) {
   return `CliDeck is already running at ${isTTY ? terminalLink(url) : url}`;
 }
 
-function nonLoopbackWarning(host) {
-  return `[SECURITY WARNING] clideck-next is listening on non-loopback host ${host} without authentication.`;
-}
-
 // Do not hold up startup for the registry or turn a network failure into a launch
 // failure. Source checkouts and installed packages need different update advice.
 async function notifyUpdate({ currentVersion, output = process.stdout, sourceCheckout = false,
@@ -51,7 +47,6 @@ async function notifyUpdate({ currentVersion, output = process.stdout, sourceChe
 module.exports = {
   notifyUpdate,
   alreadyRunningLine,
-  nonLoopbackWarning,
   openUrlHint,
   startupBanner,
   terminalLink,

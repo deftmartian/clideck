@@ -1,7 +1,10 @@
+'use strict';
+
 const { randomUUID } = require('crypto');
 const { ServerCapture } = require('./server-capture');
 const { ReplayRing } = require('./replay-ring');
 const { createSessionStream } = require('./session-stream');
+const { clampTerminalSize } = require('./terminal-size');
 
 const PROTOCOL = 'fork-v6';
 const FEATURES = Object.freeze(['slots']);
@@ -30,8 +33,8 @@ class ForkTransport {
     session.outputSeq = 0;
     session.replayRing = new ReplayRing(2 * 1024 * 1024);
     session.capture = new ServerCapture({
-      cols: Math.min(500, Math.max(20, session.cols)),
-      rows: Math.min(300, Math.max(5, session.rows)),
+      cols: session.cols,   // already clamped by AgentSession
+      rows: session.rows,
       onReply: data => { if (!session.closed) session.terminal?.write(data); },
       onPause: () => session.terminal?.pause?.(),
       onResume: () => session.terminal?.resume?.(),
@@ -42,17 +45,13 @@ class ForkTransport {
     const start = session.outputSeq;
     session.outputSeq += data.length;
     session.replayRing.append(data, start);
-    session.capture.write(data, session.outputSeq, { suppressReplies: replay }).catch(() => {
-      // A corrupt capture cannot be used as a recovery snapshot.
-      for (const socket of this.clients) {
-        if (this.stream._slotsOf(socket).some(state => state.sessionId === session.id)) socket.close(1011, 'terminal capture failed');
-      }
-    });
-    this.stream.queueOutput(session.id, data, start, session.outputSeq);
+    session.capture.write(data, session.outputSeq, { suppressReplies: replay });
+    this.stream.deliverOutput(session.id);
   }
 
-  register(socket) { this.clients.add(socket); this.stream.register(socket); }
-  unregister(socket) { this.stream.unregister(socket); this.clients.delete(socket); }
+  // The stream owns `clients` (it is the same Set).
+  register(socket) { this.stream.register(socket); }
+  unregister(socket) { this.stream.unregister(socket); }
   detach(session) { this.stream.clearSession(session.id); session.capture?.dispose(); }
   start() { this.stream.start(); }
   stop() { this.stream.stop(); }
@@ -79,12 +78,11 @@ class ForkTransport {
     if (socket.historyLoading) { socket.nextHistory = {sessionId,requestId}; return; }
     socket.historyLoading = true;
     const capture = new ServerCapture({
-      cols: Math.min(500, Math.max(20, Number.isSafeInteger(entry.cols) ? entry.cols : 80)),
-      rows: Math.min(300, Math.max(5, Number.isSafeInteger(entry.rows) ? entry.rows : 24)),
+      ...clampTerminalSize(Number.isSafeInteger(entry.cols) ? entry.cols : 80, Number.isSafeInteger(entry.rows) ? entry.rows : 24),
     });
     try {
       const history = this.server.persistence.historyTail(sessionId);
-      await capture.write(history, history.length, { suppressReplies: true });
+      capture.write(history, history.length, { suppressReplies: true });   // snapshot() waits for it
       const snapshot = await capture.snapshot(300);
       if (socket.historyRequest === requestId) this.send(socket, {
         type: 'session.history', id: sessionId, requestId, data: snapshot.data,
@@ -117,7 +115,6 @@ class ForkTransport {
     }
     else if (message.type === 'session.ack') this.stream.acknowledge(socket, { ...message, id });
     else if (message.type === 'resize') this.stream.resize(socket, { ...message, id });
-    else if (message.type === 'session.claimResize') this.stream.claimResize(socket, id);
     else return false;
     return true;
   }

@@ -13,7 +13,7 @@ const { join } = require('path');
 const { SessionPersistence } = require('../src/persistence');
 const { ServerLock } = require('../src/server-lock');
 const { HeadlessServer, installShutdownHandlers, main } = require('../src/server');
-const { alreadyRunningLine, nonLoopbackWarning, startupBanner } = require('../src/startup');
+const { alreadyRunningLine, startupBanner } = require('../src/startup');
 const { TranscriptStore } = require('../src/transcript-store');
 
 test('startup refuses non-loopback hosts before creating engine state', async () => {
@@ -124,7 +124,6 @@ test('startup banner preserves plain logs and renders the legacy terminal screen
     alreadyRunningLine(values.url, false),
     'CliDeck is already running at http://127.0.0.1:4100',
   );
-  assert.match(nonLoopbackWarning('0.0.0.0'), /SECURITY WARNING.*without authentication/);
 });
 
 test('SIGTERM shutdown flushes registry and synchronous transcripts before exit', async () => {

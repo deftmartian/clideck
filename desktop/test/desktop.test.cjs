@@ -110,7 +110,7 @@ test('real engine survives launcher exit, reuses its lock and runs a shell witho
       let event; try { event = JSON.parse(raw); } catch { return; }
       if (event.type === 'session.created') {
         ws.send(JSON.stringify({ type: 'session.subscribe', id: event.sessionId, strategy: 'snapshot', claimResize: true, cols: 80, rows: 24 }));
-      } else if (event.type === 'session.subscribed' && !sentInput) {
+      } else if (event.type === 'session.sync' && !sentInput) {
         sentInput = true;
         ws.send(JSON.stringify({ type: 'input', sessionId: event.id, data: "printf 'DESKTOP_%s\\n' 'SURVIVED'\r" }));
       } else if (event.type === 'session.snapshot') {

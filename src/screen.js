@@ -259,7 +259,8 @@ class Screen {
       // 2.1.3xx probes for kitty graphics with an APC query; printed, its payload landed on the input
       // prompt line, so the session never looked idle.
       if (this.state === 'string' || this.state === 'osc') {
-        // Like xterm: ST (ESC \\) or BEL ends the string; CAN/SUB abort it; an ESC that does not
+        // ST (ESC \\) ends the string. BEL also ends it here, although xterm lets BEL end only an OSC: being
+        // lenient costs nothing in a heuristic parser. CAN/SUB abort it; an ESC that does not
         // start ST begins a new sequence, so an unterminated string cannot swallow later output.
         if (this.oscEscape) {
           if (character === '\x1b') continue;
