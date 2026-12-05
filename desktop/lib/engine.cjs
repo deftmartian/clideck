@@ -7,6 +7,7 @@ const net = require('node:net');
 const { spawn, execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { localEngineUrl } = require('./policy.cjs');
+const { lockOwnerReplaced } = require('./lock-owner.cjs');
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 function alive(pid) {
@@ -16,6 +17,8 @@ function alive(pid) {
 function readLock(dataDir) {
   try { return JSON.parse(fs.readFileSync(path.join(dataDir, 'server.lock'), 'utf8')); } catch { return null; }
 }
+// A lock names a running engine only if its pid is alive and was not reused after the lock was written.
+const holds = lock => Boolean(lock) && alive(lock.pid) && !lockOwnerReplaced(lock);
 async function preferredPort(dataDir, previous) {
   let port = previous?.port;
   if (!port) {
@@ -99,7 +102,7 @@ class Engine {
     this.publish({ state: this.state.url ? 'reconnecting' : 'starting', error: undefined });
     const existing = readLock(this.dataDir);
     let spawned = null;
-    if (!(existing && alive(existing.pid))) {
+    if (!holds(existing)) {
       const runtime = await this.runtime();
       const env = await this.environment();
       const port = await preferredPort(this.dataDir, existing);
@@ -128,7 +131,7 @@ class Engine {
       if (spawned && !alive(spawned.pid)) throw new Error('The engine could not start. Open its log for details.');
       await delay(150);
     } while (Date.now() < deadline);
-    throw new Error(existing && alive(existing.pid)
+    throw new Error(holds(existing)
       ? 'An engine is already running but is not responding. It was left running to protect your sessions.'
       : 'The engine is taking longer than expected. Check its log, then retry.');
   }
@@ -142,7 +145,7 @@ class Engine {
         if (this.state.state !== 'ready' || lock.url !== this.state.url) this.publish({ state: 'ready', url: lock.url, pid: lock.pid, error: undefined });
       } else {
         this.healthFailures++;
-        const stopped = !lock || !alive(lock.pid);
+        const stopped = !holds(lock);
         const state = stopped || this.healthFailures >= 3 ? 'error' : 'reconnecting';
         if (this.state.state !== state) this.publish({ state, error: stopped
           ? 'The engine has stopped. Start it again to access your saved sessions.'

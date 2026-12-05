@@ -144,6 +144,21 @@ test('an unresponsive live lock is not replaced with a second engine', { timeout
   assert.equal(readLock(directory).pid, process.pid);
 });
 
+test('a lock whose pid was reused by another process does not block starting an engine', { timeout: 5000 }, async t => {
+  const { spawn } = require('node:child_process');
+  const child = spawn('sleep', ['30'], { stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  await new Promise(resolve => child.once('spawn', resolve));
+  const directory = await temporary(t);
+  await fs.writeFile(path.join(directory, 'server.lock'), JSON.stringify({ pid: child.pid, url: 'http://127.0.0.1:1',
+    startedAt: new Date(Date.now() - 3600_000).toISOString() }));
+  const engine = new Engine({ dataDir: directory, profile: directory, timeout: 100,
+    runtime: () => { throw new Error('would start a new engine'); } });
+  const state = await engine.start();
+  assert.equal(state.state, 'error');
+  assert.match(state.error, /would start a new engine/, 'the stale lock must not count as a running engine');
+});
+
 test('engine health reports a stopped engine and bounds unresponsive reconnection', async t => {
   const directory = await temporary(t);
   const engine = new Engine({ dataDir: directory, profile: directory });
