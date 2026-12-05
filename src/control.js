@@ -159,8 +159,9 @@ function hasValidControlFields(message) {
   }
   if (message.type === 'content.open') {
     const path = isString(message.path, 4096)
-      && message.name === undefined && message.kind === undefined && message.data === undefined;
-    const payload = message.path === undefined
+      && message.name === undefined && message.kind === undefined && message.data === undefined
+      && (message.split === undefined || typeof message.split === 'boolean');   // fork: a Files click opens beside the terminal
+    const payload = message.path === undefined && message.split === undefined
       && isString(message.name, 255)
       && isString(message.kind, 32)
       && typeof message.data === 'string'

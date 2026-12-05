@@ -32,14 +32,16 @@ export function matchLanguage(name) {
   return description ? description.name : null;
 }
 
-// Resolves with a controller; rejects if no pack matches or its chunk cannot load (the caller falls back).
+// Resolves with a controller; rejects if its language chunk cannot load (the caller falls back). A name with no
+// matching language rejects too, unless `plain` is set: then the view is an unhighlighted text editor (files the
+// user opened from Files to edit, such as notes, logs and extensionless files).
 //   onChange(dirty)  fires when the buffer starts or stops differing from the last saved text
 //   onSave()         Ctrl/Cmd+S (always swallowed, so the browser never offers to save the page)
 // Read-only until setEditable(true); then history (undo/redo), Tab indents, and Ctrl+H opens find-and-replace.
-export async function openView({ parent, doc, name, onChange, onSave, wrap = false }) {
+export async function openView({ parent, doc, name, onChange, onSave, wrap = false, plain = false }) {
   const description = LanguageDescription.matchFilename(languages, String(name || ""));
-  if (!description) throw new Error("no language for " + name);
-  const support = await description.load();
+  if (!description && !plain) throw new Error("no language for " + name);
+  const support = description ? await description.load() : null;
   const editable = new Compartment();
   const wrapping = new Compartment();
   let wrapOn = !!wrap;
@@ -53,8 +55,8 @@ export async function openView({ parent, doc, name, onChange, onSave, wrap = fal
     extensions: [
       lineNumbers(), foldGutter({ openText: "\u2304", closedText: "\u203a" }), highlightActiveLine(), highlightActiveLineGutter(), highlightSpecialChars(), drawSelection(),
       history(), indentOnInput(), bracketMatching(), highlightSelectionMatches(),
-      syntaxHighlighting(codeHighlight), codeTheme, support, markField,
-      ...(description.name === "YAML" ? [yamlConstants] : []),
+      syntaxHighlighting(codeHighlight), codeTheme, ...(support ? [support] : []), markField,
+      ...(description && description.name === "YAML" ? [yamlConstants] : []),
       search({ top: true }), searchPhrases, searchCounter,
       keymap.of([
         { key: "Mod-s", run: () => { if (onSave) onSave(); return true; }, preventDefault: true },
@@ -83,7 +85,7 @@ export async function openView({ parent, doc, name, onChange, onSave, wrap = fal
     if (now !== dirty) { dirty = now; if (onChange) onChange(dirty); }
   };
   return {
-    language: description.name,
+    language: description ? description.name : "Plain text",
     text: () => view.state.doc.toString(),
     lines: () => view.state.doc.lines,
     isDirty: () => dirty,

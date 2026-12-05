@@ -382,7 +382,7 @@ class HeadlessServer {
           message.kind,
           message.name,
         );
-      this.publishContent(entry.id, content);
+      this.publishContent(entry.id, content, false, { split: message.path !== undefined && message.split === true });
       return true;
     } catch (error) {
       const known = error instanceof ContentError;
