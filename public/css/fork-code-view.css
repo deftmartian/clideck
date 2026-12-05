@@ -20,6 +20,7 @@
   --code-match-bg:color-mix(in srgb, var(--working) 22%, transparent);
   --code-match-border:color-mix(in srgb, var(--working) 60%, transparent);
   --code-match-current-bg:var(--working); --code-match-current-fg:var(--code-bg);
+  --code-readalong:color-mix(in srgb, #f0be4d 26%, transparent);   /* the host's read-along cue */
 }
 :root[data-theme="light"] {
   --code-keyword:#942f1c; --code-function:#1653ce; --code-type:#6e0a72; --code-string:#005d4a;
