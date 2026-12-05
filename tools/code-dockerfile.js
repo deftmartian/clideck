@@ -45,7 +45,7 @@ export const dockerLanguage = StreamLanguage.define({
         state.cont = continued;   // Docker drops comment lines inside a continued instruction
         return directive ? "directive" : "note";
       }
-      if (!state.instr && stream.match(INSTRUCTIONS)) return instruction(state, stream.current());
+      if (!state.instr && stream.match(INSTRUCTIONS)) return instruction(state, stream.current().trim());
     }
     if (stream.eatSpace()) { if (stream.eol() && /\\\s*$/.test(stream.string)) state.cont = true; return null; }
     if (stream.eol()) return null;
@@ -54,7 +54,7 @@ export const dockerLanguage = StreamLanguage.define({
       if (stream.match(INSTRUCTIONS)) return instruction(state, stream.current());
     }
     const instr = state.instr;
-    if (state.bodyPending && !state.flag && !stream.match(/^--/, false)) {
+    if (state.bodyPending && !state.flag && !stream.match(/^(?:--|\\\s*$)/, false)) {
       state.bodyPending = false;
       if (stream.peek() !== "[") state.sh = shellMode.startState();   // exec form ([...]) stays as it is
     }

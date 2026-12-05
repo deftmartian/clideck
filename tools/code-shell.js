@@ -19,6 +19,8 @@ export const tokenTable = {
   operator: t.operator,
 };
 
+const MAX_DEPTH = 64;
+
 // Keywords that start a new command after them.
 const OPENERS = new Set(["if", "then", "else", "elif", "while", "until", "do", "time", "!"]);
 const CLOSERS = new Set(["fi", "done", "esac"]);
@@ -31,7 +33,8 @@ export const shellMode = {
     const top = state.stack[state.stack.length - 1];
     // Frames that nest commands or expressions (cmd, bq, arr, arith, arithp) remember the `assign`/`expect` they were
     // opened with, so `X=$(date) make` and `arr=(a b) make` still see `make` as the command. Quotes keep no memory.
-    const open = (frame) => { state.stack.push(frame); state.saved.push({ assign: state.assign, expect: state.expect }); state.assign = false; };
+    // The nesting is capped: a file of unclosed `(` must not grow the state (copied per line) without limit.
+    const open = (frame) => { if (state.stack.length >= MAX_DEPTH) { state.assign = false; return; } state.stack.push(frame); state.saved.push({ assign: state.assign, expect: state.expect }); state.assign = false; };
     const close = () => { const s = state.saved.pop(); state.stack.pop(); state.assign = s.assign; state.expect = s.assign && s.expect; };
     const math = top === "arith" || top === "arithp";
     if (stream.sol()) {
@@ -78,10 +81,10 @@ export const shellMode = {
     if (stream.match("$((")) { open("arith"); state.expect = false; return "punct"; }
     if (stream.match("$(")) { open("cmd"); state.expect = true; return "punct"; }
     // `((expr))` as a command (or after `for`): arithmetic, so `<<` inside it is a shift, not a heredoc.
-    if ((state.expect || state.wait === "forvar") && !math && stream.match(/^\(\((?=.*\)\))/)) { open("arith"); state.expect = false; return "punct"; }
-    if (stream.match(/^\$(?:\{[^}]*\}|[A-Za-z_]\w*|[0-9?@*#!$-])/)) { if (!state.assign) state.expect = false; state.assign = false; return "var"; }
+    if ((state.expect || state.wait === "forvar") && !math && stream.match(/^\(\((?=.{0,200}\)\))/)) { open("arith"); state.expect = false; return "punct"; }
+    if (stream.match(/^\$(?:\{[^}]*\}|[A-Za-z_]\w*|[0-9?@*#!$-])/)) { if (!state.assign) state.expect = false; return "var"; }
     if (stream.match(/^\\$/)) { state.cont = true; return "punct"; }
-    if (stream.match(/^\\./)) { state.expect = false; return null; }
+    if (stream.match(/^\\./)) { if (!state.assign) state.expect = false; return null; }
     const heredoc = !math && stream.match(/^<<(-?)\s*(?:'([^']*)'|"([^"]*)"|([A-Za-z_]\w*))/);
     if (heredoc) { state.pending = { tag: heredoc[2] || heredoc[3] || heredoc[4], strip: heredoc[1] === "-" }; return "operator"; }
     if (stream.match(/^&>>?/)) { state.assign = false; return "operator"; }   // &> file: a redirect, not a separator
@@ -111,16 +114,16 @@ export const shellMode = {
     }
     if (stream.eat("}")) { state.expect = false; return "punct"; }
     if (stream.match(/^(?:\[\[?|\]\]?)/)) { state.expect = false; return "punct"; }
-    if (stream.eat("=")) return "operator";
+    if (stream.match(/^\+?=/)) return "operator";
     if (!state.expect || state.wait) {
       if (stream.match(/^--?[A-Za-z0-9][\w-]*/)) return "flag";
     }
-    if (stream.match(/^\d+(?![\w./-])/)) { if (!state.assign) state.expect = false; state.assign = false; return "numeric"; }
+    if (stream.match(/^\d+(?![\w./-])/)) { if (!state.assign) state.expect = false; return "numeric"; }
     if (stream.match(/^[A-Za-z_]\w*(?=\+?=)/)) { state.assign = true; return "var"; }   // assignment; leaves `expect` as it was (VAR=x cmd)
     const word = stream.match(/^[^\s|&;()<>$"'`\\=#{}[\]]+/);
     if (!word) { stream.next(); return null; }
     const text = word[0];
-    if (state.assign) { state.assign = false; return null; }   // the value of VAR=value: `expect` is untouched
+    if (state.assign) return null;   // the value of VAR=value: `expect` is untouched
     if (state.pat && text !== "esac") return null;                                  // a case pattern
     if (state.fn) { state.fn = false; state.expect = false; return "fndef"; }
     if (state.wait === "forvar") { state.wait = "in"; state.caseIn = false; return "var"; }

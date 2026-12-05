@@ -347,3 +347,42 @@ test('Dockerfile: ONBUILD hands its instruction on', async () => {
   assert.equal(classOf(list, '--chown'), 'attr');
   assert.equal(classOf(list, 'A'), 'def-prop');
 });
+
+test('Shell: multi-part assignment values, += arrays and escapes keep the command position', async () => {
+  const run = async (source) => commandsOf((await roles('a.sh', source)).list);
+  assert.deepEqual(await run('PATH=$PATH:/usr/local/bin make all\n'), ['make']);
+  assert.deepEqual(await run('OUT=$DIR/file.txt\nls\n'), ['ls']);
+  assert.deepEqual(await run('x=a#b; ls\n'), ['ls']);
+  assert.deepEqual(await run('A=1\\ 2 make\n'), ['make']);
+  assert.deepEqual(await run('args+=(--foo x)\nls\n'), ['ls']);
+  assert.deepEqual(await run('N=5 M=$N make\n'), ['make']);
+});
+
+test('Dockerfile: indented instructions and a backslash straight after RUN flags', async () => {
+  let { list } = await roles('Dockerfile', 'FROM x\n  RUN make && ls\n\tENV A=1\n');
+  assert.deepEqual(commandsOf(list), ['make', 'ls']);
+  assert.equal(classOf(list, 'A'), 'def-prop');
+  ({ list } = await roles('Dockerfile', 'RUN --mount=type=cache,target=/c \\\n    apt-get update && ls\nEXPOSE 80\n'));
+  assert.deepEqual(commandsOf(list), ['apt-get', 'ls']);
+  assert.equal(classOf(list, 'EXPOSE'), 'keyword');
+});
+
+test('Shell: unclosed parentheses and long (( lines stay fast and bounded', async () => {
+  const time = async (source) => { const t0 = Date.now(); await roles('a.sh', source); return Date.now() - t0; };
+  assert.ok(await time('echo $(\n'.repeat(10000)) < 5000, 'unclosed $( on 10k lines');
+  assert.ok(await time('(\n'.repeat(10000)) < 5000, 'unclosed ( on 10k lines');
+  assert.ok(await time('((x;'.repeat(100000) + '\n') < 5000, 'a 400 KB line of (( without ))');
+  const { list } = await roles('a.sh', 'echo $(\n'.repeat(200) + 'ls\n');
+  assert.ok(list.length > 0);
+});
+
+test('Shell: the nesting state is capped however many parentheses stay open', async () => {
+  const { StringStream } = await import('@codemirror/language');
+  const { shellMode } = await import('../../tools/code-shell.js');
+  const state = shellMode.startState();
+  for (const line of ['echo $(', '(', 'a=(', '$((', '`'].flatMap((l) => Array(2000).fill(l))) {
+    const stream = new StringStream(line, 2, 2);
+    while (!stream.eol()) { shellMode.token(stream, state); stream.start = stream.pos; }
+  }
+  assert.ok(state.stack.length <= 64 && state.saved.length <= 64, 'stack ' + state.stack.length);
+});
