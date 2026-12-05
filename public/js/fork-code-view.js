@@ -49,8 +49,15 @@ const ICON = (inner) => '<svg width="14" height="14" viewBox="0 0 24 24" fill="n
 const PENCIL = ICON('<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>');
 const DISK = ICON('<path d="M5 4h11l3 3v13H5z"/><path d="M8 4v5h7V4"/><path d="M8 20v-6h8v6"/>');
 const WRAP_KEY = "clideck.codeWrap";
-const wrapPref = () => { try { return localStorage.getItem(WRAP_KEY) === "1"; } catch { return false; } };
-const saveWrapPref = (on) => { try { localStorage.setItem(WRAP_KEY, on ? "1" : "0"); } catch {} };
+// Line wrap is one preference per browser: every open code view follows it, so toggling it in one tab repaints the others.
+let wrapOn = null;
+const wrapPref = () => { if (wrapOn === null) { try { wrapOn = localStorage.getItem(WRAP_KEY) === "1"; } catch { wrapOn = false; } } return wrapOn; };
+const wrapViews = new Set();
+function setWrapPref(on) {
+  wrapOn = on;
+  try { localStorage.setItem(WRAP_KEY, on ? "1" : "0"); } catch {}
+  for (const apply of wrapViews) apply(on);
+}
 const WRAP = ICON('<path d="M3 6h18"/><path d="M3 12h13a3 3 0 0 1 0 6h-4"/><path d="M14 15l-2 3 2 3"/><path d="M3 18h5"/>');
 const MAX_EDIT_BYTES = 1024 * 1024;       // the server's save limit (src/files.js MAX_TEXT_BYTES)
 const lf = (text) => text.replace(/\r\n?/g, "\n");
@@ -78,10 +85,11 @@ function attachEditing(item, controller, ui, text) {
   const saveButton = h("button", "cd-viewer-action cv-save", DISK); saveButton.type = "button";
   saveButton.title = "Save (Ctrl+S)"; saveButton.setAttribute("aria-label", "Save"); saveButton.hidden = true; saveButton.disabled = true;
   const wrapButton = h("button", "cd-viewer-action cv-wrap", WRAP); wrapButton.type = "button";
-  let wrapped = wrapPref();
-  const paintWrap = () => { wrapButton.setAttribute("aria-pressed", String(wrapped)); wrapButton.classList.toggle("on", wrapped); wrapButton.title = wrapped ? "Line wrap: on" : "Line wrap: off"; wrapButton.setAttribute("aria-label", wrapButton.title); };
-  paintWrap();
-  wrapButton.addEventListener("click", () => { wrapped = !wrapped; saveWrapPref(wrapped); controller.setWrap(wrapped); paintWrap(); controller.focus(); });
+  const paintWrap = (on) => { wrapButton.setAttribute("aria-pressed", String(on)); wrapButton.classList.toggle("on", on); wrapButton.title = on ? "Line wrap: on" : "Line wrap: off"; wrapButton.setAttribute("aria-label", wrapButton.title); };
+  const applyWrap = (on) => { controller.setWrap(on); paintWrap(on); };
+  paintWrap(wrapPref());
+  wrapViews.add(applyWrap);
+  wrapButton.addEventListener("click", () => { setWrapPref(!wrapPref()); controller.focus(); });
   tools.append(wrapButton, editButton, saveButton);
   host._viewerTools = tools;
 
@@ -128,6 +136,7 @@ function attachEditing(item, controller, ui, text) {
     keep.addEventListener("click", () => {
       const disk = diskChange; controller.focus(); hideBanner();   // focus first: a hidden focused button would drop it
       base = { revision: disk.revision, eol: eolOf(disk.text), text: lf(disk.text) };
+      controller.markSaved(base.text);   // the disk is the baseline now, so undoing back to the old text still reads as unsaved
       say("Keeping your version · Save overwrites the file", "dirty");
     });
     banner.append(message, reload, keep); banner.hidden = false;
@@ -154,7 +163,6 @@ function attachEditing(item, controller, ui, text) {
       controller.setEditable(true); editing = true; flash = null;
       busy = false; paint(); controller.focus();
     } catch (error) {
-      busy = false;
       if (NOT_EDITABLE.has(error.code)) refuse(error.message); else say(error.message || "Could not reach the engine.", "bad");
     } finally { busy = false; }
   }
@@ -182,16 +190,16 @@ function attachEditing(item, controller, ui, text) {
     busy = true; say("Saving…");
     try {
       const disk = await readDisk();                              // look again before writing
-      if (disk.revision !== base.revision) { busy = false; showBanner(disk); paint(); return; }
+      if (disposed) return;
+      if (disk.revision !== base.revision) { showBanner(disk); return; }
       const value = controller.text();
       const result = await api("POST", saveUrl, { sessionId: item.sessionId, text: value.replace(/\n/g, base.eol), revision: base.revision });
       base = { ...base, revision: result.revision, text: value };
       hideBanner();
-      if (controller.text() === value) controller.markSaved();   // anything typed during the save stays dirty
-      item.dirty = dirty(); busy = false; say("Saved"); repaintDock();
+      controller.markSaved(value);   // the disk holds `value`; anything typed during the save stays unsaved
+      item.dirty = dirty(); say("Saved"); repaintDock();
     } catch (error) {
-      busy = false;
-      if (error.code === "conflict") { try { showBanner(await readDisk()); paint(); } catch (again) { say(again.message, "bad"); } }
+      if (error.code === "conflict") { try { const disk = await readDisk(); if (!disposed) showBanner(disk); } catch (again) { say(again.message, "bad"); } }
       else { say(error.message || "Could not save.", "bad"); toast({ type: "error", body: "Could not save " + (item.name || "the file") + ": " + (error.message || "unknown error") }); }
     } finally { busy = false; paint(); }
   }
@@ -204,7 +212,7 @@ function attachEditing(item, controller, ui, text) {
     checking = true;
     try {
       const disk = await readDisk();
-      if (!editing || busy || disk.revision === base.revision) return;
+      if (disposed || !editing || busy || disk.revision === base.revision) return;
       if (dirty()) showBanner(disk); else { adopt(disk); say("Reloaded: the file changed on disk."); }
     } catch {}
     finally { checking = false; }
@@ -228,11 +236,12 @@ function attachEditing(item, controller, ui, text) {
   return {
     dispose() {
       disposed = true;
+      wrapViews.delete(applyWrap);
       host.removeEventListener("keydown", onSaveKey); tools.removeEventListener("keydown", onSaveKey);
       window.removeEventListener("focus", onFocus); window.removeEventListener("beforeunload", beforeUnload);
       document.removeEventListener("visibilitychange", onVisible);
       if (observer) observer.disconnect();
-      if (dirty() && !discardApproved) { try { recoverEditor(item.sourcePath || item.name, controller.text(), base ? base.eol : "\n"); } catch {} }
+      if (dirty() && !discardApproved) { try { recoverEditor(item.sourcePath || item.name, controller.text(), base ? base.eol : "\n", "This tab closed before you saved."); } catch {} }
       item.dirty = false;
     },
   };
@@ -248,7 +257,7 @@ function buildCode(item, report) {
     if (controller) { try { controller.destroy(); } catch {} controller = null; }
   };
   const plain = (text) => {
-    host.className = "cd-render"; host._readText = undefined; host._codeView = undefined;
+    host.className = "cd-render"; host._readText = undefined; host._codeView = undefined; host._focus = undefined;
     if (host._viewerTools) { host._viewerTools = undefined; repaintDock(); }
     host.replaceChildren(renderText(text));
   };
@@ -276,6 +285,7 @@ function buildCode(item, report) {
     label.textContent = controller.language + " · " + lineWord(controller.lines());
     host._readText = () => controller.text();
     host._codeView = controller;
+    host._focus = () => controller.focus();   // Ctrl+Alt+. and tab moves land in the editor, not on the wrapper
     editing = attachEditing(item, controller, { host, note, banner }, text);
     repaintDock();
   }).catch((error) => {

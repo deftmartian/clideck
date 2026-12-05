@@ -2,7 +2,7 @@
 // code-split: each language pack is its own chunk, fetched only when a file of that language is shown).
 // public/js/fork-code-view.js imports it by URL at runtime; nothing under public/js imports these packages,
 // so the fake-DOM tests (plain Node) never need them.
-import { EditorState, Compartment, StateEffect, StateField } from "@codemirror/state";
+import { EditorState, Compartment, StateEffect, StateField, Text } from "@codemirror/state";
 import { Decoration, EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, highlightSpecialChars } from "@codemirror/view";
 import { LanguageDescription, syntaxHighlighting, bracketMatching, indentOnInput, foldGutter, foldKeymap } from "@codemirror/language";
 import { languages } from "./code-languages.js";
@@ -74,17 +74,30 @@ export async function openView({ parent, doc, name, onChange, onSave, wrap = fal
   const state = make(doc);
   saved = state.doc;
   const view = new EditorView({ state, parent });
-  const settle = () => { saved = view.state.doc; if (dirty) { dirty = false; if (onChange) onChange(false); } };
+  // The baseline is what is on disk: the current buffer, or `text` when the host knows the disk differs from it
+  // ("Keep mine" after an outside change). Dirty is always buffer-versus-baseline, so undoing back to an old
+  // state never reads clean while the disk holds something else.
+  const settle = (text) => {
+    saved = text == null ? view.state.doc : Text.of(text.split("\n"));
+    const now = !saved.eq(view.state.doc);
+    if (now !== dirty) { dirty = now; if (onChange) onChange(dirty); }
+  };
   return {
     language: description.name,
-    view,
     text: () => view.state.doc.toString(),
     lines: () => view.state.doc.lines,
     isDirty: () => dirty,
-    // The buffer is now what is on disk.
+    // The buffer is now what is on disk; markSaved(text) says the disk holds `text` instead.
     markSaved: settle,
-    // Replace the whole document (a reload from disk): history and dirty state start over.
-    setText: (text) => { view.setState(make(text)); settle(); },
+    // Replace the whole document (a reload from disk): history and dirty state start over, but the cursor and the
+    // scroll position stay where they were (clamped to the new text), so a reload on focus does not jump to the top.
+    setText: (text) => {
+      const { anchor, head } = view.state.selection.main, scroll = view.scrollSnapshot();
+      view.setState(make(text));
+      const clamp = (at) => Math.min(at, view.state.doc.length);
+      view.dispatch({ selection: { anchor: clamp(anchor), head: clamp(head) }, effects: scroll });
+      settle();
+    },
     setWrap: (on) => { wrapOn = !!on; view.dispatch({ effects: wrapping.reconfigure(wrapOn ? EditorView.lineWrapping : []) }); },
     setEditable: (on) => { mode = on ? "edit" : "view"; view.dispatch({ effects: editable.reconfigure(modes[mode]) }); },
     // mark(from, to) paints the read-along cue and scrolls it into view; mark(null) clears it.

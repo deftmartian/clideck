@@ -64,12 +64,12 @@ export async function attachPickedFiles(session, files, directory = filesDirecto
   const view = views.get(session.id);
   if (view?.path === directory) void view.refresh();
 }
-export function recoverEditor(path, value, eol) {
+export function recoverEditor(path, value, eol, reason = 'The session closed.') {
   const overlay = el('div', undefined, 'files-recovery');
   const dialog = el('section'); dialog.setAttribute('role', 'dialog'); dialog.setAttribute('aria-modal', 'true');
   dialog.setAttribute('aria-label', 'Unsaved file recovery');
   const heading = el('h2', 'Unsaved file edits');
-  const explanation = el('p', `The session closed. Your edits to ${path} are still here. Copy or download them before closing this recovery window.`);
+  const explanation = el('p', `${reason} Your edits to ${path} are still here. Copy or download them before closing this recovery window.`);
   const text = el('textarea'); text.value = value; text.readOnly = true; text.setAttribute('aria-label', 'Recovered file text');
   const warn = event => { event.preventDefault(); event.returnValue = ''; };
   window.addEventListener('beforeunload', warn);
