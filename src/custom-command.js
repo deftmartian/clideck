@@ -1,6 +1,7 @@
 const { homedir } = require('os');
 const { delimiter, join } = require('path');
 
+const { isSafeCustomHandle } = require('./fork/resume-handle');
 const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
 
 function augmentedPath(current = process.env.PATH || '', home = homedir()) {
@@ -33,8 +34,6 @@ function parseCommand(value) {
   if (current) parts.push(current);
   return parts;
 }
-
-const SAFE_RESUME_HANDLE = /^[\w.:@/-]{1,256}$/;
 
 function captureToken(pattern, output) {
   if (!pattern) return '';
@@ -70,9 +69,10 @@ function createCustomCommandProvider(commandConfig) {
     captureResumeHandle(output) {
       // Fork: terminal output is untrusted text; only a plain token may become a launch argument.
       const handle = captureToken(sessionIdPattern, output);
-      return SAFE_RESUME_HANDLE.test(handle) ? handle : '';
+      return isSafeCustomHandle(handle) ? handle : '';
     },
     createLaunch({ command, resumeHandle }) {
+      if (resumeHandle && !isSafeCustomHandle(resumeHandle)) throw new Error('The saved resume handle is not a plain token; refusing to pass it to the command.');
       const resuming = resumeHandle && commandConfig.canResume && commandConfig.resumeCommand;
       // Fork: split first, then substitute inside each argument, so a handle (from terminal output or a
       // restored backup) can never become extra arguments.

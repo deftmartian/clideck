@@ -1,4 +1,5 @@
 const { statSync } = require('fs');
+const { isSafeResumeHandle } = require('./fork/resume-handle');
 
 function resumeHandleRequired(provider) {
   if (!provider) return false;
@@ -32,6 +33,12 @@ function resolveResume(provider, entry = {}) {
       code: 'missing_resume_handle',
       message: `Resume blocked for ${label}: no native conversation handle is saved. CliDeck will not start a new ${provider.id} conversation in this session. Start a new session to continue. Handles are not repaired automatically.`,
       warnings: [],
+    };
+  }
+  if (handle && !isSafeResumeHandle(handle)) {
+    return {
+      ok: false, resumed: false, handle: '', transcript, code: 'unsafe_resume_handle', warnings: [],
+      message: `Resume blocked for ${entry.name || entry.id || 'this session'}: the saved conversation handle is not a valid handle (it starts with a dash or holds control characters), so it was not passed to the CLI.`,
     };
   }
   const warnings = [];

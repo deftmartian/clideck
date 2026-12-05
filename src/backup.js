@@ -1,6 +1,7 @@
 const { existsSync } = require('fs');
 const { isValidConfigPatch, isValidProject } = require('./config-store');
 const { validateSettingValue } = require('./plugin-manifest');
+const { isSafeResumeHandle } = require('./fork/resume-handle');
 
 const MAX_BACKUP_BYTES = 8 * 1024 * 1024;
 const SECTIONS = {
@@ -65,6 +66,7 @@ function sessionDefinition(v) {
   requireValid(object(v) && id(v.id) && id(v.provider) && text(v.cwd) && v.cwd.length > 0,
     'Invalid session in backup.');
   const out = { id: v.id, provider: v.provider, cwd: v.cwd };
+  if (v.resumeHandle !== undefined) requireValid(text(v.resumeHandle) && (v.resumeHandle === '' || isSafeResumeHandle(v.resumeHandle)), 'Invalid session in backup.');
   for (const key of ['name', 'resumeHandle', 'transcriptPath', 'commandLabel', 'createdAt', 'lastActive']) {
     if (v[key] !== undefined) {
       requireValid(text(v[key]));
