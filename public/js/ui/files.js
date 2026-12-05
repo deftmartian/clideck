@@ -1,5 +1,5 @@
 import { store } from '../store.js';
-import { openContentPath, uploadFile } from '../ws.js';
+import { uploadFile } from '../ws.js';
 import { openWorkspaceTab, showTerminalTab } from './content-dock.js';
 import { registerRestorer } from '../fork-groups.js';
 import { openFolderPicker } from './folder-picker.js';
@@ -7,6 +7,7 @@ import { beginDraftAttachment, finishDraftAttachment, openTerminalDraft } from '
 import { toast } from './toast.js';
 
 import { stageFiles } from './attachments.js';
+import { closeDocumentsUnder, dirtyDocumentUnder, openFile } from '../fork-doc-tabs.js';
 
 const views = new Map();
 const el = (tag, text, className) => {
@@ -74,16 +75,18 @@ export function recoverEditor(path, value, eol, reason = 'The session closed.') 
   const warn = event => { event.preventDefault(); event.returnValue = ''; };
   window.addEventListener('beforeunload', warn);
   const actions = el('div', undefined, 'files-toolbar');
+  // Closing asks inline: a second step in the window itself, not a browser dialog.
+  const sure = el('div', undefined, 'files-toolbar files-form-hint-row'); sure.hidden = true;
+  const closeNow = button('Close anyway', () => { window.removeEventListener('beforeunload', warn); overlay.remove(); });
+  sure.append(el('span', 'Close without copying or downloading? The text cannot be recovered afterwards.', 'files-form-hint'),
+    closeNow, button('Keep window', () => { sure.hidden = true; text.focus(); }));
   actions.append(button('Download unsaved text', () => {
     const url = URL.createObjectURL(new Blob([value.replace(/\n/g, eol)], {type:'text/plain;charset=utf-8'}));
     const link = el('a'); link.href = url; link.download = path.split(/[\\/]/).pop() + '.unsaved.txt';
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }), button('Close recovery', () => {
-    if (!confirm('Close this recovery window? Copy or download your edits first.')) return;
-    window.removeEventListener('beforeunload', warn); overlay.remove();
-  }));
-  dialog.append(heading, explanation, text, actions); overlay.append(dialog); document.body.append(overlay); text.focus();
+  }), button('Close recovery', () => { sure.hidden = false; closeNow.focus(); }));
+  dialog.append(heading, explanation, text, actions, sure); overlay.append(dialog); document.body.append(overlay); text.focus();
 }
 export function initFiles() {
   const trigger = document.getElementById('th-files');
@@ -119,29 +122,18 @@ function buildFiles(session) {
   const slot = el('div', undefined, 'files-form-slot');
   const status = el('div', '', 'files-status'); status.setAttribute('role', 'status');
   const listing = el('div', undefined, 'files-list'); listing.setAttribute('role', 'listbox'); listing.setAttribute('aria-label', 'Folder contents');
-  const editor = el('div', undefined, 'files-editor'); editor.hidden = true;
-  const title = el('strong');
-  const text = el('textarea'); text.setAttribute('aria-label', 'File text'); text.spellcheck = false;
-  const save = button('Save', () => saveText());
-  const closeEdit = button('Close editor', () => closeEditor());
-  const editorBar = el('div', undefined, 'files-toolbar');
-  editorBar.append(title, save, closeEdit); editor.append(editorBar, text);
-  root.append(pathForm, crumbs, toolbar, actions, slot, status, listing, editor);
+  root.append(pathForm, crumbs, toolbar, actions, slot, status, listing);
   let path = session.cwd, parent = path, entries = [], selected = null, generation = 0, busy = false, disposed = false;
-  let edit = null, discardApproved = false;
   const view = { path, refresh: () => navigate(path) }; views.set(session.id, view);
-  const dirty = () => !!edit && text.value !== edit.text;
-  const beforeUnload = event => { if (dirty()) { event.preventDefault(); event.returnValue = ''; } };
-  window.addEventListener('beforeunload', beforeUnload);
+  // Files edits nothing itself: a file opens in a document tab (fork-doc-tabs.js), which owns the unsaved text.
   root._beforeClose = () => {
     if (busy) {
       toast.info({ title: 'Files is busy', body: 'Wait for the current operation to finish before closing.' });
       return false;
     }
-    discardApproved = !dirty() || confirm('Discard unsaved file edits?');
-    return discardApproved;
+    return true;
   };
-  root._dispose = () => { if (dirty() && !discardApproved) recoverEditor(edit.path, text.value, edit.eol); disposed = true; generation++; window.removeEventListener('beforeunload', beforeUnload); if (views.get(session.id) === view) views.delete(session.id); };
+  root._dispose = () => { disposed = true; generation++; if (views.get(session.id) === view) views.delete(session.id); };
   async function run(action) {
     if (disposed) return;
     if (busy) { toast.info({title:'Files is busy',body:'Wait for the current operation, then try again.'}); return; }
@@ -203,7 +195,7 @@ function buildFiles(session) {
       const size = el('span', entry.kind === 'directory' ? '' : formatSize(entry.size), 'files-size');
       const modified = el('span', formatDate(entry.modified), 'files-modified');
       row.append(icon(kind, `files-icon files-icon-${kind}`), label, size, modified);
-      row.onclick = () => select(entry);
+      row.onclick = () => { select(entry); if (entry.kind !== 'directory') open(entry, { pin: false }); };   // a click previews, a double-click pins
       row.ondblclick = () => open(entry);
       row.onkeydown = event => {
         const index = shown.indexOf(entry);
@@ -230,14 +222,12 @@ function buildFiles(session) {
   }
   filter.oninput = () => { paintEntries(); paintActions(); };
   function selectedPath(entry = selected) { return path.replace(/[\\/]+$/, '') + '/' + entry.name; }
-  function open(entry) {
+  function open(entry, { pin = true } = {}) {
     if (busy) return;
     if (entry.kind === 'directory') void navigate(selectedPath(entry));
-    else openContentPath(session.id, selectedPath(entry));
+    else openFile(session.id, selectedPath(entry), { pin });
   }
   function paintActions() {
-    save.disabled = busy;
-    closeEdit.disabled = busy;
     actions.replaceChildren();
     if (!selected) { actions.append(el('span', 'Select a file or folder', 'files-hint')); return; }
     const isDirectory = selected.kind === 'directory';
@@ -247,10 +237,6 @@ function buildFiles(session) {
     primary.append(button('Open', () => open(selected), undefined, 'files-open'));
     if (!isDirectory) primary.append(button('Download', () => download(selected), 'download'));
     primary.append(button('Insert path', () => insertPath()));
-    if (!isDirectory) {
-      const editButton = button('Edit text', () => editText());
-      editButton.disabled = selected.kind !== 'file' || selected.symlink; primary.append(editButton);
-    }
     const secondary = el('div', undefined, 'files-secondary');
     secondary.append(button('Rename', () => rename()), button('Move', () => move()), button('Delete', () => remove(), undefined, 'files-danger'));
     actions.append(summary, primary, secondary);
@@ -272,13 +258,22 @@ function buildFiles(session) {
     if (!finishDraftAttachment(ticket, selectedPath())) { status.textContent = 'The draft is full.'; return; }
     showTerminalTab(); openTerminalDraft({ focus: true });
   }
-  function nameForm(container, label, initial, submit) {
+  function nameForm(container, label, initial, submit, hint) {
     const form = el('form', undefined, 'files-name-form');
     const field = input(label); field.value = initial; field.placeholder = label;
     const done = button('Confirm', () => form.requestSubmit());
+    if (hint) form.append(el('span', hint, 'files-form-hint'));
     form.append(field, done, button('Cancel', () => form.remove()));
     form.onsubmit = event => { event.preventDefault(); if (field.value) submit(field.value, form); };
     container.replaceChildren(form); field.focus(); field.select();
+  }
+  // A yes/no question in the same slot, for what used to be a browser dialog.
+  function confirmForm(container, message, label, accept, decline) {
+    const form = el('form', undefined, 'files-name-form');
+    form.append(el('span', message, 'files-form-hint'), button(label, () => form.requestSubmit(), undefined, 'files-danger'),
+      button('Cancel', () => { form.remove(); if (decline) decline(); }));
+    form.onsubmit = event => { event.preventDefault(); form.remove(); accept(); };
+    container.replaceChildren(form); form.querySelectorAll('button')[1].focus();   // Cancel, not the destructive default
   }
   function create(kind) {
     if (busy) return;
@@ -288,69 +283,53 @@ function buildFiles(session) {
       await reloadAfterMutation();
     }));
   }
-  function affectsEditor(source) { return edit && (edit.path === source || edit.path.startsWith(source + '/')); }
+  // A document tab holding unsaved text for this file or folder must be saved or closed first; clean ones close after.
+  function guardOpenDocuments(source, action) {
+    const unsaved = dirtyDocumentUnder(session.id, source);
+    if (unsaved) throw new Error(`${unsaved.name} has unsaved changes. Save or close its tab before ${action}.`);
+  }
   function rename() {
     const source = selectedPath(), directory = path;
     const entry = selected;
     nameForm(slot, 'New name', entry.name, (name, form) => run(async () => {
-      if (affectsEditor(source) && dirty()) throw new Error('Save or close the editor before renaming this file.');
+      guardOpenDocuments(source, 'renaming it');
       await request(session.id, 'move', { path: source, destination: directory, name });
-      if (affectsEditor(source)) closeEditor({ allowWhileBusy: true }); form.remove(); await reloadAfterMutation();
+      closeDocumentsUnder(session.id, source); form.remove(); await reloadAfterMutation();
     }));
   }
   function move() {
     const source = selectedPath();
     openFolderPicker(path, destination => run(async () => {
-      if (affectsEditor(source) && dirty()) throw new Error('Save or close the editor before moving this file.');
+      guardOpenDocuments(source, 'moving it');
       await request(session.id, 'move', { path: source, destination });
-      if (affectsEditor(source)) closeEditor({ allowWhileBusy: true }); await reloadAfterMutation();
+      closeDocumentsUnder(session.id, source); await reloadAfterMutation();
     }));
   }
   function remove() {
     const source = selectedPath(), entry = selected;
-    const confirmation = prompt(`Delete ${entry.name}? This cannot be undone. Type its exact name:`);
-    if (confirmation !== entry.name) return;
-    run(async () => {
-      if (affectsEditor(source) && dirty()) throw new Error('Save or close the editor before deleting this file.');
-      try { await request(session.id, 'delete', { path: source, confirmName: confirmation }); }
+    nameForm(slot, 'Type the exact name to delete', '', (typed, form) => {
+      if (typed !== entry.name) { status.textContent = 'That is not the exact name. Nothing was deleted.'; return; }
+      form.remove(); void deleteEntry(source, entry, false);
+    }, `Delete ${entry.name}? This cannot be undone.`);
+  }
+  async function deleteEntry(source, entry, recursive) {
+    let notEmpty = false;
+    await run(async () => {
+      guardOpenDocuments(source, 'deleting it');
+      try { await request(session.id, 'delete', { path: source, confirmName: entry.name, ...(recursive && { recursive: true }) }); }
       catch (error) {
-        if (entry.kind !== 'directory' || !/ENOTEMPTY|not empty/i.test(error.message)) throw error;
-        if (!confirm(`Delete ${entry.name} and everything inside it? This cannot be undone.`)) { status.textContent = 'Deletion cancelled.'; return; }
-        await request(session.id, 'delete', { path: source, confirmName: confirmation, recursive: true });
+        if (recursive || entry.kind !== 'directory' || !/ENOTEMPTY|not empty/i.test(error.message)) throw error;
+        notEmpty = true; return;
       }
-      if (affectsEditor(source)) closeEditor({ allowWhileBusy: true }); await reloadAfterMutation();
+      closeDocumentsUnder(session.id, source); await reloadAfterMutation();
     });
+    if (notEmpty && !disposed) {
+      confirmForm(slot, `${entry.name} is not empty. Delete it and everything inside it? This cannot be undone.`, 'Delete everything',
+        () => void deleteEntry(source, entry, true), () => { status.textContent = 'Deletion cancelled.'; });
+    }
   }
   async function reloadAfterMutation() {
     await navigate(path, { allowWhileBusy: true });
-  }
-  function closeEditor({ allowWhileBusy = false } = {}) {
-    if (busy && !allowWhileBusy) return false;
-    if (dirty() && !confirm('Discard unsaved file edits?')) return false;
-    edit = null; editor.hidden = true; return true;
-  }
-  function editText() {
-    const source = selectedPath();
-    if (!closeEditor()) return;
-    run(async () => {
-      const result = await request(session.id, 'read', { path: source });
-      if (result.links > 1) throw new Error('Use another editor for hard-linked files to preserve their link relationships.');
-      const endings = [...new Set(result.text.match(/\r\n|\r|\n/g) || [])];
-      if (endings.length > 1) throw new Error('This file mixes line endings. Preview it here; use another editor to preserve them when editing.');
-      text.value = result.text;
-      edit = { ...result, path: source, text: text.value, eol: endings[0] || '\n' }; title.textContent = source; title.title = source;
-      editor.hidden = false; status.textContent = 'UTF-8 text · up to 1 MiB'; text.focus();
-    });
-  }
-  function saveText() {
-    if (!edit) return;
-    if (!dirty()) { status.textContent = 'No changes to save.'; return; }
-    const source = edit, value = text.value;
-    run(async () => {
-      const result = await request(session.id, 'save', { path: source.path, text: value.replace(/\n/g, source.eol), revision: source.revision });
-      if (edit === source) { edit.revision = result.revision; edit.text = value; }
-      status.textContent = 'Saved.';
-    });
   }
   async function uploadFiles(files) {
     if (!files.length) return;

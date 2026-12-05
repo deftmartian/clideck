@@ -126,6 +126,14 @@ export function showDocument(sid, contentId) {
   entry.activeId = contentId; glideNext = true; if (sid === store.activeId) renderDock(); return true;
 }
 
+// Fork: observers told of a document as it is recorded, before its body is built and its group chosen
+// (fork-doc-tabs.js marks Files previews here). Each gets (item, ev, entry).
+const presentHooks = [];
+export function onPresent(fn) { if (typeof fn === "function") presentHooks.push(fn); }
+// Fork: the session's documents, a document closed as the user would, and the Markdown shell.
+export function dockItems(sid) { const entry = docks.get(sid); return entry ? entry.items.filter((it) => !it.workspace) : []; }
+export function closeDocument(sid, id) { closeItem(sid, id); }
+
 // Record + show content for a session. Called by content-viewer for dock kinds. Returns nothing.
 export function presentInDock(ev) {
   // A document the user closed can still be in flight towards us: the engine starts replaying the moment the
@@ -142,6 +150,7 @@ export function presentInDock(ev) {
   // Only an engine that asks for it (reportErrors:true, agent-shown assets) understands content.renderFailed;
   // an older engine disconnects on unknown controls, so without the flag nothing is ever sent.
   item.reportErrors = ev.reportErrors === true;
+  for (const hook of presentHooks) hook(item, ev, entry);   // fork
   if (ev.replaces && ev.replaces !== ev.contentId) pendingFailures.delete(ev.replaces);
   if (item.reportErrors) flushPendingFailure(ev.sessionId, ev.contentId);
   else pendingFailures.delete(ev.contentId);
@@ -638,7 +647,7 @@ function terminalTab(on) {
   return tab;
 }
 function docTab(it, on, entry) {
-  const tab = h("div", "cd-tab" + (on ? " on" : ""));
+  const tab = h("div", "cd-tab" + (on ? " on" : "") + (it.preview ? " preview" : ""));   // fork: a preview tab is italic until pinned
   tab.dataset.itemId = it.id;
   tab.setAttribute("role", "tab"); tab.setAttribute("aria-selected", String(on));
   tab.append(it.workspace ? workspaceIcon(it) : spanIcon(it.kind));
@@ -651,6 +660,7 @@ function docTab(it, on, entry) {
   // Fork: middle-click closes a document tab. Tabs only: a terminal body is untouched, so Linux middle-click paste keeps working.
   tab.addEventListener("mousedown", (e) => { if (e.button === 1) e.preventDefault(); });
   tab.addEventListener("auxclick", (e) => { if (e.button !== 1) return; e.preventDefault(); e.stopPropagation(); closeItem(store.activeId, it.id); });
+  if (it.preview) tab.addEventListener("dblclick", () => { it.preview = false; renderDock(); });   // fork: double-click pins
   // The tab is where the document's IDENTITY lives, so its menu answers "what file is this?". Only a document
   // the engine sourced from disk has an answer; a payload the agent sent inline has no file, and the row says
   // so rather than quietly copying a /content URL that is not a path anyone can open.
@@ -859,7 +869,7 @@ function markdownShell(text, item) {
   // our chrome, not the author's text, so it must never appear in Source. Deliberately NOT uppercased: the
   // eyebrow shouts because it is a label, a colophon should not, and upper-casing would mangle the file name.
   const colophon = h("div", "md-colophon");
-  colophon.textContent = "clideck · Read-only view"
+  colophon.textContent = (item && item.sourcePath ? "clideck · Preview" : "clideck · Read-only view")
     + (item && item.name ? " · figures regenerated from " + item.name : "");
   rendered.appendChild(colophon);
   const source = h("pre", "md-src"); source.textContent = text;
@@ -1095,6 +1105,7 @@ function resetPluginViewerNodes() {
 
 // ── width: resizable + persisted (mirrors the sidebar client-pref pattern) ──
 export { renderableKind };
+export { markdownShell };
 export { markdownShell as __mdShellForTest };   // test seam: the toggle is worth asserting on the real shell
 // Test seam: a tombstone that is never retired would be a growing record of what the user closed, so its
 // clearing is asserted directly rather than inferred from what happens to be on screen.

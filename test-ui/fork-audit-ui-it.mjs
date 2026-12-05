@@ -145,11 +145,11 @@ try {
   ok("session:remove revokes preview Blob URL", Boolean(blobBefore && revokedUrls.includes(blobBefore)));
   ok("session:remove clears in-memory draft and attachments", getDraft("S1").draft === "" && getDraft("S1").attachments.length === 0);
 
-  // 5. Files UI busy-lock during reloadAfterMutation and closeEditor guard while saving
+  // 5. Files UI busy-lock during reloadAfterMutation; destructive confirmations are inline, not browser dialogs
   store.setConnected(true);
   store.applyEvent({ type: "session.created", sessionId: "S2", provider: "claude-code", cwd: "/proj", name: "Beta", live: true, pid: 11 });
   store.select("S2");
-  let resolveSave, resolveReload;
+  let resolveReload;
   let listCount = 0;
   globalThis.fetch = async (url, opts = {}) => {
     const body = JSON.parse(opts.body || "{}");
@@ -169,15 +169,10 @@ try {
         }),
       };
     }
-    if (body.action === "read") {
-      return { ok: true, json: async () => ({ ok: true, path: "/proj/a.txt", text: "hello", revision: "r1", eol: "\n" }) };
-    }
-    if (body.action === "save") {
-      await new Promise((r) => { resolveSave = r; });
-      return { ok: true, json: async () => ({ ok: true, path: "/proj/a.txt", revision: "r2" }) };
-    }
     return { ok: true, json: async () => ({ ok: true }) };
   };
+  globalThis.prompt = () => { throw new Error("prompt() used"); };
+  globalThis.confirm = () => { throw new Error("confirm() used"); };
 
   // Click header Files button to mount real Files workspace
   const filesBtn = document.getElementById("th-files");
@@ -187,36 +182,22 @@ try {
   const ws = [...paneBody.querySelectorAll(".files-workspace")].find((n) => !n._cls.has("files-stub"));
   ok("Files workspace rendered with listing", !!ws && listCount === 1);
 
-  // Open editor on a.txt
   const row = ws.querySelector(".files-row");
   row?._fire("click");
-  const editBtn = [...ws.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "Edit text");
-  editBtn?._fire("click");
-  await new Promise((r) => setTimeout(r, 15));
-  const editor = ws.querySelector(".files-editor");
-  const textarea = editor?.querySelector("textarea");
-  const saveBtn = [...(editor?.querySelectorAll("button") || [])].find((b) => b.getAttribute("aria-label") === "Save");
-  const closeEditBtn = [...(editor?.querySelectorAll("button") || [])].find((b) => b.getAttribute("aria-label") === "Close editor");
-  ok("Files editor opened on a.txt", !!(editor && !editor.hidden && textarea && saveBtn && closeEditBtn));
+  const labels = [...ws.querySelectorAll("button")].map((b) => b.getAttribute("aria-label"));
+  ok("the action bar has no Edit text and no textarea editor remains", !labels.includes("Edit text") && !ws.querySelector("textarea") && !ws.querySelector(".files-editor"));
 
-  // Trigger Save (in-flight): busy stays true, Close editor and _beforeClose are blocked
-  textarea.value = "hello updated";
-  saveBtn._fire("click");
-  await Promise.resolve();
-  ok("Files stays busy while saveText() is in flight", ws._cls.has("files-busy") && saveBtn.disabled === true && closeEditBtn.disabled === true);
-  closeEditBtn._fire("click");
-  ok("Close editor is blocked while saveText() is in flight", editor.hidden === false);
-  ok("_beforeClose returns false while busy", ws._beforeClose() === false);
-
-  // Finish saveText -> busy clears cleanly
-  resolveSave();
-  await new Promise((r) => setTimeout(r, 15));
-  ok("busy clears after saveText completes", !ws._cls.has("files-busy"));
-
-  // Trigger Delete -> enters reloadAfterMutation (2nd list call) where busy MUST stay true
-  globalThis.prompt = () => "a.txt";
+  // Delete -> an inline form asks for the exact name; confirming enters reloadAfterMutation (2nd list call),
+  // where busy MUST stay true
   const delBtn = [...ws.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "Delete");
   delBtn?._fire("click");
+  const form = ws.querySelector(".files-name-form");
+  ok("Delete opens an inline form (no prompt)", !!form && /a\.txt/.test(form.textContent));
+  const field = form.querySelector("input");
+  field.value = "wrong.txt"; form.onsubmit({ preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 15));
+  ok("a wrong name deletes nothing", listCount === 1 && /not the exact name/.test(ws.querySelector(".files-status").textContent));
+  field.value = "a.txt"; form.onsubmit({ preventDefault() {} });
   await new Promise((r) => setTimeout(r, 15));
   ok("reloadAfterMutation keeps busy=true while list reload is in flight",
     listCount === 2 && ws._cls.has("files-busy") && ws._beforeClose() === false);

@@ -567,12 +567,12 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
 - *Save route.* `src/fork/content-edit.js`: `POST /api/content/<id>/save
   {sessionId, text, revision}` plus the read above. The server takes the path
   from the content entry (never the client), refuses entries that are not
-  file-backed `text` (stdin payloads, markdown, ...), re-resolves through
+  file-backed `text` or `markdown` (stdin payloads, CSV, ...), re-resolves through
   `ContentStore.servable()` (the `getServable` confinement, throwing the reason:
   agent-shown files stay inside the session cwd, user-opened files keep their
   rules) and refuses a path that now resolves somewhere other than the file
   that was shown (a link swapped in). The write is `saveText` in
-  `src/files.js`, shared with the Files editor: SHA-256 revision check
+  `src/files.js`, also reached by `POST /api/files`: SHA-256 revision check
   (again before the rename), `O_NOFOLLOW`, hard-link refusal, atomic
   temp-and-rename keeping mode and owner, one mutation at a time (`Files.save`
   queues behind the other mutations), UTF-8 up to 1 MiB. Requests need a

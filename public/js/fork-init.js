@@ -10,6 +10,8 @@ import { initSideShells } from "./fork-side-terminal.js";
 import { initCodeView } from "./fork-code-view.js";
 import { initUnloadGuard } from "./fork-unload-guard.js";
 import { initChangesView } from "./fork-changes-view.js";
+import { initMarkdownEdit } from "./fork-markdown-edit.js";
+import { initDocTabs } from "./fork-doc-tabs.js";
 
 export function initFork() {
   initMobile();
@@ -21,5 +23,7 @@ export function initFork() {
   initCodeView();
   initUnloadGuard();
   initChangesView();
+  initMarkdownEdit();
+  initDocTabs();
   registerPwa();
 }

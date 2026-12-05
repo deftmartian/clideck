@@ -18,6 +18,7 @@ import { renderText } from "./ui/content-renderers.js";
 import { repaintDock } from "./ui/content-dock.js";
 import { recoverEditor } from "./ui/files.js";
 import { toast } from "./ui/toast.js";
+import { pinDocument } from "./fork-doc-tabs.js";
 
 export const LIMITS = { chars: 5 * 1024 * 1024, line: 10000 };
 const PLAIN_TEXT = /\.(txt|log)$/i;
@@ -113,7 +114,10 @@ function attachEditing(item, controller, ui, text) {
   };
   const say = (message, tone = "") => { flash = { text: message, tone }; paint(); };
   const refuse = (reason) => { idle = "Read-only \u00b7 " + reason; editButton.disabled = true; flash = null; paint(); };
-  host._onDirty = () => { if (dirty()) flash = null; item.dirty = dirty(); paint(); repaintDock(); };
+  host._onDirty = () => {
+    if (dirty()) { flash = null; pinDocument(item); }   // an edit keeps a Files preview tab from being replaced
+    item.dirty = dirty(); paint(); repaintDock();
+  };
 
   if (!item.sourcePath) refuse("Sent inline: no file to save to.");
   else if (new TextEncoder().encode(text).length > MAX_EDIT_BYTES) refuse("Over 1 MiB: opened read-only.");
@@ -148,12 +152,15 @@ function attachEditing(item, controller, ui, text) {
     const fail = (message, code) => Object.assign(new Error(message), { code });
     if (disk.writable === false) throw fail(disk.reason === "too_large" ? "Over 1 MiB: opened read-only." : "Not UTF-8 text: opened read-only.", disk.reason);
     if (new Set(disk.text.match(/\r\n|\r|\n/g) || []).size > 1) throw fail("Mixed line endings: edit it elsewhere to keep them.", "mixed_eol");
+    // A save replaces the file, which would split a hard link from its twins. The engine refuses the write too;
+    // looking here refuses before anything is typed, and again before every save.
+    if (disk.links > 1) throw fail("Hard-linked file: edit it elsewhere to keep the link.", "hard_link");
     return disk;
   }
-  const NOT_EDITABLE = new Set(["too_large", "not_text", "mixed_eol", "read_only"]);
+  const NOT_EDITABLE = new Set(["too_large", "not_text", "mixed_eol", "hard_link", "read_only"]);
 
-  async function startEditing() {
-    if (busy || disposed) return;
+  async function startEditing({ focus = true } = {}) {
+    if (busy || disposed || editing || editButton.disabled) return;
     busy = true; say("Checking the file…");
     try {
       const disk = await readDisk();
@@ -161,7 +168,7 @@ function attachEditing(item, controller, ui, text) {
       base = { revision: disk.revision, eol: eolOf(disk.text), text: lf(disk.text) };
       if (base.text !== controller.text()) controller.setText(base.text);   // it changed since this tab was drawn
       controller.setEditable(true); editing = true; flash = null;
-      busy = false; paint(); controller.focus();
+      busy = false; paint(); if (focus) controller.focus();
     } catch (error) {
       if (NOT_EDITABLE.has(error.code)) refuse(error.message); else say(error.message || "Could not reach the engine.", "bad");
     } finally { busy = false; }
@@ -234,6 +241,7 @@ function attachEditing(item, controller, ui, text) {
     return discardApproved;
   };
   return {
+    start: startEditing,
     dispose() {
       disposed = true;
       wrapViews.delete(applyWrap);
@@ -247,7 +255,13 @@ function attachEditing(item, controller, ui, text) {
   };
 }
 
-function buildCode(item, report) {
+// `edit` (default: `item.edit`) asks for the editor to open already editable (a file opened from Files, or a
+// Markdown tab switched to Edit), and for a file with no recognised language to open unhighlighted instead of
+// falling back to the read-only plain view. `focus` says whether editing takes the keyboard (default: not in a
+// Files preview tab, which leaves it in Files).
+export function buildCode(item, report, options = {}) {
+  const edit = options.edit === undefined ? item.edit === true : options.edit;
+  const focus = options.focus === undefined ? item.preview !== true : options.focus;
   const host = h("div", "cd-code");
   host.appendChild(h("div", "cd-loading", "Loading…"));
   let controller = null, disposed = false, editing = null;
@@ -264,9 +278,9 @@ function buildCode(item, report) {
 
   const textPromise = fetch(item.url).then((r) => { if (r.ok === false) throw new Error("HTTP " + r.status); return r.text(); });
   const bundlePromise = loadBundle().catch(() => null);
-  Promise.all([textPromise, bundlePromise]).then(async ([text, bundle]) => {
+  host._ready = Promise.all([textPromise, bundlePromise]).then(async ([text, bundle]) => {
     if (disposed) return;
-    if (!bundle || typeof bundle.openView !== "function" || heavyReason(text) || !bundle.matchLanguage(item.name)) { plain(text); return; }
+    if (!bundle || typeof bundle.openView !== "function" || heavyReason(text) || (!bundle.matchLanguage(item.name) && !edit)) { plain(text); return; }
     const parent = h("div", "cv-editor");
     const meta = h("div", "cv-meta");
     const label = h("span", "cv-lang");
@@ -276,7 +290,7 @@ function buildCode(item, report) {
     host.replaceChildren(meta, banner, parent);
     try {
       controller = await bundle.openView({
-        parent, doc: text, name: item.name, wrap: wrapPref(),
+        parent, doc: text, name: item.name, wrap: wrapPref(), plain: edit,
         onChange: () => { if (host._onDirty) host._onDirty(); },
         onSave: () => { if (host._save) host._save(); },
       });
@@ -288,6 +302,7 @@ function buildCode(item, report) {
     host._focus = () => controller.focus();   // Ctrl+Alt+. and tab moves land in the editor, not on the wrapper
     editing = attachEditing(item, controller, { host, note, banner }, text);
     repaintDock();
+    if (edit) await editing.start({ focus });
   }).catch((error) => {
     if (disposed) return;
     const box = h("div", "cd-error"); box.setAttribute("role", "alert");
@@ -303,6 +318,6 @@ export function initCodeView() {
   if (!original || typeof original.build !== "function") return;
   registerCoreViewer({
     kind: "text", icon: original.icon,
-    build: (item, fail) => (PLAIN_TEXT.test(String(item.name || "")) ? original.build(item, fail) : buildCode(item, fail)),
+    build: (item, fail) => (PLAIN_TEXT.test(String(item.name || "")) && item.edit !== true ? original.build(item, fail) : buildCode(item, fail)),
   });
 }
