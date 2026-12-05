@@ -17,6 +17,9 @@ const SLOTS = Object.freeze([MAIN_SLOT, 'side1', 'side2', 'side3']);
 const FAST_DELTA_BYTES = 64 * 1024;
 const MAX_DELTA_BYTES = 256 * 1024;
 const BACKLOG_HIGH_WATER = 1024 * 1024;
+// Control messages (a transcript cache, a long history) can legally be MBs; one that has just been sent is
+// still counted in bufferedAmount, so control traffic gets its own, much larger, overload limit.
+const CONTROL_BACKLOG_LIMIT = 32 * 1024 * 1024;
 const BACKLOG_RECOVERY = 256 * 1024;
 const ACK_STALL_MS = 30 * 1000;
 const HEARTBEAT_MS = 25 * 1000;
@@ -121,10 +124,12 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
   function sendRaw(ws, raw, kind, state = stateFor(ws)) {
     if (!ready(ws)) return false;
     const bytes = Buffer.byteLength(raw);
-    // A control message is judged by the backlog already queued, never by its own size: a legal message over
-    // 1 MiB (a transcript cache, a long history) must not close an idle socket. Stream frames stay bounded.
-    const projected = kind === 'control' ? Number(ws.bufferedAmount || 0) : projectedBacklog(ws, raw);
-    if (projected > BACKLOG_HIGH_WATER) {
+    // A control message is judged by the backlog already queued against CONTROL_BACKLOG_LIMIT, never by its
+    // own size. Stream frames stay bounded by the 1 MiB high-water mark.
+    const overloaded = kind === 'control'
+      ? Number(ws.bufferedAmount || 0) > CONTROL_BACKLOG_LIMIT
+      : projectedBacklog(ws, raw) > BACKLOG_HIGH_WATER;
+    if (overloaded) {
       if (kind !== 'control') {
         // The socket is shared: its backlog stalls every slot, so every subscribed slot resynchronizes.
         state.phase = 'network-backpressured';
@@ -699,6 +704,7 @@ module.exports = {
   BACKLOG_HIGH_WATER,
   BACKLOG_RECOVERY,
   BATCH_MAX_BYTES,
+  CONTROL_BACKLOG_LIMIT,
   CONTROL_COMPRESSION_MIN_BYTES,
   FAST_DELTA_BYTES,
   HEARTBEAT_MS,

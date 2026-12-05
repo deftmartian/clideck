@@ -5,6 +5,7 @@ const {
   ACK_STALL_MS,
   APPLICATION_CREDIT_BYTES,
   BACKLOG_HIGH_WATER,
+  CONTROL_BACKLOG_LIMIT,
   BATCH_MAX_BYTES,
   CONTROL_COMPRESSION_MIN_BYTES,
   createSessionStream,
@@ -441,7 +442,7 @@ test('a control frame on a socket already past high water closes with 1013', asy
   t.after(() => f.stream.stop());
   const ws = new FakeSocket();
   f.stream.register(ws);
-  ws.bufferedAmount = BACKLOG_HIGH_WATER + 1;
+  ws.bufferedAmount = CONTROL_BACKLOG_LIMIT + 1;
   assert.equal(f.stream.sendControl(ws, { type: 'control', value: 'x' }), false);
   assert.equal(ws.closeCode, 1013);
 });
@@ -576,4 +577,31 @@ test('typing takes ownership and applies that browser size; a same-session resyn
   assert.equal(f.stream._resizeOwner('a'), two);
   assert.equal(f.stream.resize(two, { id: 'a', cols: 160, rows: 42 }), true);
   assert.equal(f.stream.resize(one, { id: 'a', cols: 90, rows: 20 }), false);
+});
+
+test('on a real WebSocket a large control message does not make the next small one close the socket', async t => {
+  const { WebSocketServer, WebSocket } = require('ws');
+  const server = new WebSocketServer({ port: 0, host: '127.0.0.1',
+    perMessageDeflate: { threshold: 16 * 1024, serverNoContextTakeover: true, clientNoContextTakeover: true, zlibDeflateOptions: { level: 3 } } });
+  await new Promise(resolve => server.once('listening', resolve));
+  t.after(() => server.close());
+  const f = fixture();
+  t.after(() => f.stream.stop());
+  const connected = new Promise(resolve => server.once('connection', resolve));
+  const client = new WebSocket(`ws://127.0.0.1:${server.address().port}`);
+  t.after(() => client.terminate());
+  const received = [];
+  let closeCode = null;
+  client.on('message', raw => received.push(JSON.parse(raw).type));
+  client.on('close', code => { closeCode = code; });
+  const ws = await connected;
+  f.stream.register(ws);
+  // Incompressible 3 MiB, as a transcript cache of many sessions can be.
+  const noise = require('node:crypto').randomBytes(3 * 1024 * 1024).toString('base64');
+  assert.equal(f.stream.sendControl(ws, { type: 'transcript.cache', noise }), true);
+  assert.ok(ws.bufferedAmount > BACKLOG_HIGH_WATER, `buffered ${ws.bufferedAmount}`);
+  assert.equal(f.stream.sendControl(ws, { type: 'status' }), true);
+  for (let i = 0; i < 100 && received.length < 2; i += 1) await new Promise(resolve => setTimeout(resolve, 50));
+  assert.deepEqual(received, ['transcript.cache', 'status']);
+  assert.equal(closeCode, null);
 });
