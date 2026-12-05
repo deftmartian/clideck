@@ -296,11 +296,14 @@ root._dispose();
     return { ok: true, status: 200, json: async () => text("lag.js", "a\n", "b\n", { sig: "newer" }) };   // the file is always newer than the summary
   };
   const lag = view.buildChanges({ id: "S" }); document.body.appendChild(lag);
+  const summariesBefore = summaryRequests;                      // none yet: the first poll, then the one the newer file asks for, then ours
   await tick(30);
+  ok("the file opened as a diff, not an error card", !lag.querySelector(".chg-retry") && !!lag.querySelector('.chg-file[data-path="lag.js"] .cm-editor'));
+  const filesBefore = fileRequests;
   summaryFails = true;                                           // and from here on the summary cannot catch up
   await lag._changes.refresh(); await new Promise((resolve) => setTimeout(resolve, 600)); await tick(20);
-  ok("a file newer than a lagging or failing summary is loaded once, not in a loop (" + fileRequests + " file requests)", fileRequests <= 2);
-  ok("it asks for a fresh summary instead of reloading the file", summaryRequests >= 2);
+  ok("a file newer than a lagging or failing summary is loaded once, not in a loop (" + (fileRequests - filesBefore) + " more file requests)", fileRequests - filesBefore <= 1);
+  ok("it asks for a fresh summary instead of reloading the file, and keeps its diff", summaryRequests - summariesBefore >= 3 && !lag.querySelector(".chg-retry") && !!lag.querySelector('.chg-file[data-path="lag.js"] .cm-editor'));
   lag._dispose();
 }
 {

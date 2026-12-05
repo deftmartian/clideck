@@ -189,26 +189,26 @@ function buildChanges(session, { focus = false } = {}) {
     await load(section, false);
   }
 
-  async function load(section, refresh, force = "") {
+  async function load(section, isRefresh, force = "") {
     const id = ++section.seq;
     let data;
     try { data = await api("file", fileParams(section, force ? { format: force } : {})); }
     catch (error) { if (id === section.seq && !disposed) fail(section, error); return; }
     if (id !== section.seq || disposed) return;
-    try { await show(section, data, refresh, id); }
+    try { await show(section, data, isRefresh, id); }
     catch (error) { if (id === section.seq && !disposed) fail(section, error); }
   }
 
-  async function show(section, data, refresh, id) {
-    const changed = refresh && section.loadedSig && section.loadedSig !== data.sig;
+  async function show(section, data, isRefresh, id) {
+    const changed = isRefresh && section.loadedSig && section.loadedSig !== data.sig;
     const text = data.kind === "text";
     if (text) {
       let b = null;
       try { b = await bundle(); } catch {}
       if (id !== section.seq || disposed) return;
-      if (!b || typeof b.openDiff !== "function") { await load(section, refresh, "patch"); return; }
+      if (!b || typeof b.openDiff !== "function") { await load(section, isRefresh, "patch"); return; }
       const oldText = data.old == null ? "" : data.old, newText = data.new == null ? "" : data.new;
-      if (section.controller && refresh) {
+      if (section.controller && isRefresh) {
         section.controller.update(oldText, newText);
       } else {
         destroyBody(section);
@@ -216,7 +216,7 @@ function buildChanges(session, { focus = false } = {}) {
         let controller;
         try {
           controller = await b.openDiff({ parent: host, name: data.path, oldText, newText, mode: effectiveMode(), wrap: effectiveWrap(), onHeight: () => restore(lastAnchor) });
-        } catch { if (id === section.seq && !disposed) await load(section, refresh, "patch"); return; }
+        } catch { if (id === section.seq && !disposed) await load(section, isRefresh, "patch"); return; }
         if (id !== section.seq || disposed) { controller.destroy(); return; }
         section.controller = controller;
         const notes = noteBar(data);

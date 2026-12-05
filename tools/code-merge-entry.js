@@ -110,7 +110,7 @@ export async function openDiff({ parent, name, oldText, newText, mode = "unified
       realignQueued = false;
       if (split !== target) return;
       realigning = true;
-      try { target.measure(); } finally { realigning = false; }
+      try { if (typeof target.measure === "function") target.measure(); } finally { realigning = false; }
     });
   };
   const mount = (next) => {

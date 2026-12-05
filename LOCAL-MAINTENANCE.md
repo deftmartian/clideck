@@ -642,7 +642,7 @@ plugin's own header action. The plugin stays installed as a fallback.
 - *Split alignment.* `@codemirror/merge` drops a height change that arrives while its
   own measure is queued, which left the two panes' spacers sized from stale heights
   (panes 13-44 px apart on some loads). `openDiff` asks the merge view to measure
-  again after every height or viewport change. Both editors are `readOnly` and
+  again after every height or viewport change (`MergeView.measure()` is not in the library's typings: it exists in the pinned 6.13.0, the call is guarded, and an upgrade must re-run the split-alignment browser test). Both editors are `readOnly` and
   `editable:false` (no keyboard on phones).
 - *Refresh.* While the tab is visible the view polls `/summary` every 3 s; an
   unchanged `revision` repaints nothing. Only open files whose signature changed
