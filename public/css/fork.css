@@ -33,8 +33,12 @@
 .fp-overlay { z-index:710; }
 /* Toasts report errors raised inside dialogs; keep them above every modal and below the tour and audio player. */
 .toaster { z-index:850; }
-/* The engine banner and the PWA update banner both pin to the top edge; stack the second below the first. */
-body:has(.engine-banner:not([hidden])) #pwa-update-banner { top:42px; }
+/* The engine banner and the PWA update banner both pin to the top edge, and the engine banner's height varies (it
+   wraps on a phone). While the engine banner shows, the update banner and the connection notice move to the bottom
+   edge instead of guessing an offset. */
+body:has(.engine-banner:not([hidden])) #pwa-update-banner { top:auto; bottom:0; padding:10px 10px calc(10px + env(safe-area-inset-bottom)); }
+body:has(.engine-banner:not([hidden])) .connection-status { top:auto; bottom:0; border-top:1px solid var(--border); }
+body:has(.engine-banner:not([hidden])):has(#pwa-update-banner:not([hidden])) .connection-status { bottom:calc(60px + env(safe-area-inset-bottom)); }
 
 /* ---- Folder picker: dot-folders ---- */
 /* folder-picker.js marks them .is-dot (the global .hidden utility removed rows classed "hidden"). */
@@ -48,10 +52,12 @@ body:has(.engine-banner:not([hidden])) #pwa-update-banner { top:42px; }
 
 /* ---- Keyboard focus ---- */
 /* Controls revealed only on hover also appear for keyboard focus and on touch screens. */
-.term-head:focus-within .th-rename { opacity:.6; }
+.term-head:focus-within .th-rename:not(.editing) { opacity:.6; }
 .th-rename:focus-visible { opacity:1; }
 .group-head:focus-within .g-actions, .pl-row:focus-within .pl-row-actions { opacity:1; }
 .cd-tab:focus-within .cd-tab-x { opacity:.75; }
+.row:focus-within .r-menu-btn { display:grid; }
+.row:focus-within .r-time { display:none; }
 @media (hover:none) {
   .th-rename, .g-actions, .pl-row-actions, .cd-tab-x { opacity:.75; }
 }
@@ -67,7 +73,7 @@ body:has(.engine-banner:not([hidden])) #pwa-update-banner { top:42px; }
 /* Reduced motion: no endless or entrance animation and no transitions. Spinners and the engine progress bar are the
    only progress signal for a wait, so they keep moving. */
 @media (prefers-reduced-motion:reduce) {
-  *:not(.plg-spinner, .fp-spin, .si-spin, .dk-engine-bar i), *:not(.plg-spinner, .fp-spin, .si-spin, .dk-engine-bar i)::before, *:not(.plg-spinner, .fp-spin, .si-spin, .dk-engine-bar i)::after {
+  *:not(.plg-spinner, .fp-spin, .si-spin, .dk-engine-bar i, .cd-viewer-action.busy .cd-viewer-action-ic), *:not(.plg-spinner, .fp-spin, .si-spin, .dk-engine-bar i, .cd-viewer-action.busy .cd-viewer-action-ic)::before, *:not(.plg-spinner, .fp-spin, .si-spin, .dk-engine-bar i, .cd-viewer-action.busy .cd-viewer-action-ic)::after {
     animation-duration:.01ms !important; animation-iteration-count:1 !important; animation-delay:0s !important;
     transition-duration:.01ms !important; transition-delay:0s !important; scroll-behavior:auto !important;
   }
