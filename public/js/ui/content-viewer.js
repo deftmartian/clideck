@@ -13,6 +13,7 @@ import { store } from "../store.js";
 import { toast } from "./toast.js";
 import { shortId } from "../util.js";
 import { initContentDock, presentInDock, renderableKind, showDocument } from "./content-dock.js";
+import { isQuietOpen } from "../fork-doc-tabs.js";
 
 const IMG_ICON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="1.6"/><path d="M21 15l-5-5L5 21"/></svg>';
 const VID_ICON = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="14" height="14" rx="2"/><path d="M17 9l4-2v10l-4-2z"/></svg>';
@@ -33,6 +34,7 @@ export function initContentViewer() {
 const OPEN_HINT = { outside_scope: " Open it from a session whose folder contains it." };
 function onOpenFailed(sessionId, error) {
   const path = String((error && error.path) || "");
+  if (isQuietOpen(sessionId, path)) return;   // fork: a single click in Files reports in Files' status line
   const name = path.slice(path.lastIndexOf("/") + 1) || "That file";
   const msg = (error && error.message) || "Couldn’t open this content.";
   toast.error({

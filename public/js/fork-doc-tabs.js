@@ -19,13 +19,22 @@ const intents = new Map();   // "<session>\0<file name>" -> { path, preview, at 
 const base = (path) => String(path || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop();
 const keyOf = (sid, name) => sid + "\0" + name;
 
+// A single click that fails (a binary, an unreadable file) is not an error worth a toast: Files says so in its
+// status line instead. Double-click, Enter and Open stay loud.
+const quietFailure = new Set();
+export function onQuietFailure(fn) { quietFailure.add(fn); return () => quietFailure.delete(fn); }
+export function isQuietOpen(sid, path) {
+  const intent = intents.get(keyOf(sid, base(path)));
+  return !!intent && intent.preview && intent.path === path;
+}
+
 export function pinDocument(item) {
   if (item && item.preview) { item.preview = false; repaintDock(); }
 }
 
 // Open `path` for the session: in the preview tab, or pinned. A file that is already open is brought forward.
-export function openFile(sid, path, { pin = false } = {}) {
-  const name = base(path);
+// `name` is what the engine will call the document: a symlink is keyed by its target's name, not its own.
+export function openFile(sid, path, { pin = false, name = base(path) } = {}) {
   const open = dockItems(sid).find((item) => item.sourcePath === path);
   if (open) { if (pin) pinDocument(open); showDocument(sid, open.id); return true; }
   // The engine keeps one document per file name and would replace a same-named one underneath unsaved text.
@@ -67,7 +76,12 @@ export function initDocTabs() {
     });
   });
   store.on("content:openFailed", (sid, error) => {
-    const name = base(error && error.path);
-    if (name) intents.delete(keyOf(sid, name));
+    const path = String((error && error.path) || "");
+    const key = keyOf(sid, base(path));
+    const intent = intents.get(key);
+    if (intent && intent.path === path) {
+      intents.delete(key);
+      if (intent.preview) for (const fn of quietFailure) fn(sid, path, (error && error.message) || "Couldn't open this file.");
+    }
   });
 }

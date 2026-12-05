@@ -3,6 +3,7 @@
 // Markdown Edit / Preview toggle in one tab with unsaved text surviving it, read-only stdin Markdown, and no
 // browser dialogs anywhere in Files. The CodeMirror bundle and the engine are stand-ins.
 import { readFileSync } from "node:fs";
+import { XSS_CASES } from "./fixtures/markdown-xss-cases.mjs";
 import { installFakeDom, installFakeWs } from "./fakedom.mjs";
 const dom = installFakeDom();
 const ws = installFakeWs();
@@ -26,12 +27,13 @@ const bump = (path) => { revisions[path] = "r" + (++revN); };
 for (const path of Object.keys(files)) bump(path);
 const respond = (status, body) => ({ ok: status < 400, status, text: async () => String(body), json: async () => body });
 const requests = [];
+const contentFetches = [];
 globalThis.fetch = async (url, options = {}) => {
   url = String(url);
   const method = options.method || "GET";
   const body = options.body ? JSON.parse(options.body) : null;
   const content = /^\/content\/(\w+)/.exec(url);
-  if (content) return respond(200, files[contentPath[content[1]]] ?? "");
+  if (content) { contentFetches.push(contentPath[content[1]]); return respond(200, files[contentPath[content[1]]] ?? ""); }
   const edit = /^\/api\/content\/(\w+)\/(source|save)/.exec(url);
   if (edit) {
     requests.push({ method, url, body });
@@ -48,6 +50,9 @@ globalThis.fetch = async (url, options = {}) => {
       return respond(200, { ok: true, path: body.path, parent: sub ? "/proj" : "/", truncated: false,
         entries: sub ? [] : [
           { name: "sub", kind: "directory" },
+          { name: "huge.log", kind: "file", size: 80 * 1024 * 1024 },
+          { name: "blob.bin", kind: "file", size: 12 },
+          { name: "alias.py", kind: "link", symlink: true, target: "a.py", size: null },
           ...Object.keys(files).map((p) => ({ name: p.split("/").pop(), kind: "file", size: files[p].length, modified: 1 })),
         ] });
     }
@@ -62,7 +67,7 @@ const { initContentViewer } = await import("../public/js/ui/content-viewer.js");
 const { presentInDock, dockItems } = await import("../public/js/ui/content-dock.js");
 const { initCodeView, __setCodeBundleLoader } = await import("../public/js/fork-code-view.js");
 const { initMarkdownEdit } = await import("../public/js/fork-markdown-edit.js");
-const { initDocTabs } = await import("../public/js/fork-doc-tabs.js");
+const { initDocTabs, openFile } = await import("../public/js/fork-doc-tabs.js");
 const { initFiles, recoverEditor } = await import("../public/js/ui/files.js");
 const checks = [];
 const ok = (name, pass) => { checks.push([name, !!pass]); console.log((pass ? "  ok   " : "  FAIL ") + name); };
@@ -215,6 +220,91 @@ requests.length = 0;
 aEditor.onSave(); await tick();
 ok("a save re-checks the link count and refuses without writing", files["/proj/a.py"] === "a = 1\n" && !requests.some((r) => r.method === "POST") && /Hard-linked/.test(noteOf("a.py")));
 
+// ── 3b. a click only previews what it can show cheaply ──
+{
+  const before = opens().length, fetched = contentFetches.length;
+  row("huge.log")._fire("click"); row("alias.py")._fire("click"); await tick();
+  ok("a single click on an 80 MB file or a symlink only selects", opens().length === before && contentFetches.length === fetched && row("alias.py").getAttribute("aria-selected") === "true");
+  ok("the action bar still works on them", !!label("Download") && !!label("Delete"));
+  row("blob.bin")._fire("click"); await tick();
+  ok("a small binary is still asked of the engine", opens().at(-1).path === "/proj/blob.bin");
+  const refuse = () => store.applyEvent({ type: "session.created", sessionId: "S", cwd: "/proj", name: "Shell", live: true, pid: 1,
+    error: { code: "unsupported_type", operation: "content.open", path: "/proj/blob.bin", message: "This file is not UTF-8 text." } });
+  refuse();
+  ok("its refusal is quiet: no toast, the message is in Files' status line", !document.getElementById("toast-content-open:/proj/blob.bin") && /not UTF-8 text/.test(root.querySelector(".files-status").textContent));
+  row("blob.bin").ondblclick(); await tick();
+  refuse();
+  ok("a double-click on it still toasts the refusal", !!document.getElementById("toast-content-open:/proj/blob.bin"));
+}
+
+// ── 3c. open documents and renames, moves, deletes ──
+{
+  const typed = (name, form) => { form.querySelector("input").value = name; form.onsubmit({ preventDefault() {} }); };
+  const status = () => root.querySelector(".files-status").textContent;
+  ok("(setup) c.py has unsaved text", !!itemOf("c.py").dirty);
+  requests.length = 0;
+  row("c.py")._fire("click"); label("Rename")._fire("click");
+  typed("c2.py", root.querySelector(".files-name-form")); await tick();
+  ok("rename is refused while a tab holds unsaved text for the file", /unsaved changes/.test(status()) && !requests.some((r) => r.body?.action === "move") && !!itemOf("c.py"));
+  label("Delete")._fire("click");
+  typed("c.py", root.querySelector(".files-name-form")); await tick();
+  ok("so is delete", /unsaved changes/.test(status()) && !requests.some((r) => r.body?.action === "delete") && !!itemOf("c.py"));
+  ok("clean tabs exist for b.py", !!itemOf("b.py") && !itemOf("b.py").dirty);
+  row("b.py")._fire("click"); label("Rename")._fire("click");
+  typed("b2.py", root.querySelector(".files-name-form")); await tick();
+  ok("a clean document closes after its file is renamed", requests.some((r) => r.body?.action === "move") && !itemOf("b.py"));
+}
+
+// ── 3d. a same-named or symlinked file never replaces a dirty editor ──
+{
+  const before = opens().length;
+  ok("(setup) a.py is dirty", !!itemOf("a.py").dirty);
+  ok("another folder's a.py is refused", openFile("S", "/elsewhere/a.py") === false && opens().length === before && /Unsaved changes in a\.py/.test(document.body.textContent));
+  row("alias.py").ondblclick(); await tick();
+  ok("a symlink to a dirty file is refused by its target's name", opens().length === before);
+}
+
+// ── 3e. hostile Markdown typed in Edit renders inert in Preview ──
+{
+  const md = itemOf("notes.md");
+  const mdEditor = editors.find((e) => e.doc && e.doc.includes("TYPED UNSAVED")) || editors.at(-1);
+  const modeBtn = () => md.node._viewerTools.querySelector(".cv-mode");
+  const TAGS = ["p", "figure", "img", "figcaption", "a", "code", "em", "strong", "table", "thead", "tbody", "tr", "th", "td", "span", "div", "h1", "h2", "h3", "ul", "li", "ol", "pre", "hr", "br"];
+  const markup = (el, out = []) => { if (el.innerHTML) out.push(el.innerHTML); for (const c of el._kids || []) markup(c, out); return out; };
+  const decode = (t) => t.replace(/&(quot|#39|lt|gt|amp);/g, (_m, e) => ({ quot: '"', "#39": "'", lt: "<", gt: ">", amp: "&" }[e]));
+  const TAG = /<([a-zA-Z][^\s/>]*)((?:\s+[^\s"'<>\/=]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+))?)*)\s*\/?>/g;
+  const ATTR = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  const elementsOf = (html) => [...html.matchAll(TAG)].map((m) => ({ tag: m[1].toLowerCase(), attrs: Object.fromEntries([...m[2].matchAll(ATTR)].map((a) => [a[1].toLowerCase(), decode(a[2] ?? a[3] ?? a[4] ?? "")])) }));
+  if (modeBtn().getAttribute("aria-label") === "Edit") { modeBtn()._fire("click"); await tick(); }
+  let allInert = true, allExpected = true;
+  for (const c of XSS_CASES) {
+    mdEditor.type(c.md); await tick();
+    modeBtn()._fire("click"); await tick();            // Preview
+    const elements = markup(md.node.querySelector(".md-view")).flatMap(elementsOf);
+    if (elements.some((e) => Object.keys(e.attrs).some((k) => k.startsWith("on"))) || elements.some((e) => !TAGS.includes(e.tag))) { allInert = false; console.log("  inert? " + c.name); }
+    const imgs = elements.filter((e) => e.tag === "img").map((e) => ({ src: e.attrs.src, alt: e.attrs.alt }));
+    const links = elements.filter((e) => e.tag === "a").map((e) => e.attrs.href);
+    if (JSON.stringify(imgs) !== JSON.stringify(c.imgs) || JSON.stringify(links) !== JSON.stringify(c.links)) { allExpected = false; console.log("  expected? " + c.name); }
+    modeBtn()._fire("click"); await tick();            // back to Edit
+  }
+  ok("all " + XSS_CASES.length + " hostile inputs are inert in Preview after Edit", allInert);
+  ok("and render only the images and links the author wrote", allExpected);
+}
+
+// ── 3f. Ctrl+S in Preview ──
+{
+  const md = itemOf("notes.md");
+  const modeBtn = () => md.node._viewerTools.querySelector(".cv-mode");
+  if (modeBtn().getAttribute("aria-label") === "Preview") { modeBtn()._fire("click"); await tick(); }
+  const ed = editors.find((e) => e.doc === XSS_CASES.at(-1).md) || editors.at(-1);
+  ok("(setup) the Markdown buffer is dirty and previewing", ed.dirty && md.node.querySelector(".cd-code").hidden === true);
+  const key = { key: "s", ctrlKey: true, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  const before = requests.filter((r) => r.method === "POST" && /\/save$/.test(r.url)).length;
+  md.node._fire("keydown", key); await tick();
+  ok("Ctrl+S in Preview is swallowed, not the browser's Save Page", key.defaultPrevented === true);
+  ok("and saves the dirty buffer", requests.filter((r) => r.method === "POST" && /\/save$/.test(r.url)).length === before + 1 && files["/proj/notes.md"] === ed.doc.replace(/\r?\n/g, "\n"));
+}
+
 // ── 4. no browser dialogs ──
 const source = readFileSync(new URL("../public/js/ui/files.js", import.meta.url), "utf8");
 ok("files.js calls neither prompt() nor confirm()", !/(^|[^.\w])(prompt|confirm)\s*\(/.test(source.replace(/\/\/.*$/gm, "")));
@@ -225,6 +315,7 @@ const sure = overlay.querySelector(".files-form-hint-row");
 ok("the recovery window starts with its close confirmation hidden", sure.hidden === true);
 recoveryButton("Close recovery")._fire("click");
 ok("Close recovery asks inline", sure.hidden === false && !!document.querySelector(".files-recovery"));
+ok("and focuses the safe choice, not Close anyway", document.activeElement === recoveryButton("Keep window"));
 recoveryButton("Keep window")._fire("click");
 ok("Keep window dismisses the question and keeps the text", sure.hidden === true && !!document.querySelector(".files-recovery"));
 recoveryButton("Close recovery")._fire("click"); recoveryButton("Close anyway")._fire("click");

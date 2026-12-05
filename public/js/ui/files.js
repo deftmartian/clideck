@@ -7,7 +7,11 @@ import { beginDraftAttachment, finishDraftAttachment, openTerminalDraft } from '
 import { toast } from './toast.js';
 
 import { stageFiles } from './attachments.js';
-import { closeDocumentsUnder, dirtyDocumentUnder, openFile } from '../fork-doc-tabs.js';
+import { closeDocumentsUnder, dirtyDocumentUnder, onQuietFailure, openFile } from '../fork-doc-tabs.js';
+
+// A single click only previews a regular file the code view will take (its 5 MiB limit); anything else just
+// selects, so picking a file to download, rename or delete never loads it. Double-click, Enter and Open open all.
+const PREVIEW_MAX = 5 * 1024 * 1024;
 
 const views = new Map();
 const el = (tag, text, className) => {
@@ -78,14 +82,15 @@ export function recoverEditor(path, value, eol, reason = 'The session closed.') 
   // Closing asks inline: a second step in the window itself, not a browser dialog.
   const sure = el('div', undefined, 'files-toolbar files-form-hint-row'); sure.hidden = true;
   const closeNow = button('Close anyway', () => { window.removeEventListener('beforeunload', warn); overlay.remove(); });
+  const keep = button('Keep window', () => { sure.hidden = true; text.focus(); });
   sure.append(el('span', 'Close without copying or downloading? The text cannot be recovered afterwards.', 'files-form-hint'),
-    closeNow, button('Keep window', () => { sure.hidden = true; text.focus(); }));
+    closeNow, keep);
   actions.append(button('Download unsaved text', () => {
     const url = URL.createObjectURL(new Blob([value.replace(/\n/g, eol)], {type:'text/plain;charset=utf-8'}));
     const link = el('a'); link.href = url; link.download = path.split(/[\\/]/).pop() + '.unsaved.txt';
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }), button('Close recovery', () => { sure.hidden = false; closeNow.focus(); }));
+  }), button('Close recovery', () => { sure.hidden = false; keep.focus(); /* the safe choice, not the destructive one */ }));
   dialog.append(heading, explanation, text, actions, sure); overlay.append(dialog); document.body.append(overlay); text.focus();
 }
 export function initFiles() {
@@ -133,7 +138,10 @@ function buildFiles(session) {
     }
     return true;
   };
-  root._dispose = () => { disposed = true; generation++; if (views.get(session.id) === view) views.delete(session.id); };
+  const unsubscribe = onQuietFailure((sid, failedPath, message) => {
+    if (sid === session.id && !disposed) status.textContent = `${failedPath.split('/').pop()}: ${message}`;
+  });
+  root._dispose = () => { unsubscribe(); disposed = true; generation++; if (views.get(session.id) === view) views.delete(session.id); };
   async function run(action) {
     if (disposed) return;
     if (busy) { toast.info({title:'Files is busy',body:'Wait for the current operation, then try again.'}); return; }
@@ -195,7 +203,7 @@ function buildFiles(session) {
       const size = el('span', entry.kind === 'directory' ? '' : formatSize(entry.size), 'files-size');
       const modified = el('span', formatDate(entry.modified), 'files-modified');
       row.append(icon(kind, `files-icon files-icon-${kind}`), label, size, modified);
-      row.onclick = () => { select(entry); if (entry.kind !== 'directory') open(entry, { pin: false }); };   // a click previews, a double-click pins
+      row.onclick = () => { select(entry); if (entry.kind === 'file' && !entry.symlink && entry.size <= PREVIEW_MAX) open(entry, { pin: false }); };   // a click previews, a double-click pins
       row.ondblclick = () => open(entry);
       row.onkeydown = event => {
         const index = shown.indexOf(entry);
@@ -225,7 +233,7 @@ function buildFiles(session) {
   function open(entry, { pin = true } = {}) {
     if (busy) return;
     if (entry.kind === 'directory') void navigate(selectedPath(entry));
-    else openFile(session.id, selectedPath(entry), { pin });
+    else openFile(session.id, selectedPath(entry), { pin, name: entry.target || entry.name });
   }
   function paintActions() {
     actions.replaceChildren();

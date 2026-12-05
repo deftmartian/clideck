@@ -258,3 +258,17 @@ test('content.open accepts a boolean split for a path open and nothing else', ()
   assert.equal(open({ split: 'yes' }), false);
   assert.equal(hasValidControlFields({ type: 'content.open', sessionId: 's', name: 'n.md', kind: 'markdown', data: '#', split: true }), false);
 });
+
+test('a listing names the target of a symlink, which is what the engine keys a document by', async () => {
+  const { Files } = require('../../src/files');
+  const dir = mkdtempSync(join(tmpdir(), 'clideck-links-'));
+  try {
+    writeFileSync(join(dir, 'real.md'), '# x\n');
+    symlinkSync(join(dir, 'real.md'), join(dir, 'alias.md'));
+    const listing = await new Files().request({ action: 'list', path: dir });
+    const alias = listing.entries.find((entry) => entry.name === 'alias.md');
+    assert.equal(alias.symlink, true);
+    assert.equal(alias.target, 'real.md');
+    assert.equal(listing.entries.find((entry) => entry.name === 'real.md').target, undefined);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

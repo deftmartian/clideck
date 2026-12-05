@@ -40,6 +40,7 @@ function buildMarkdown(item, fail) {
   // Read at every toolbar paint: the code view's own tools exist only once its bundle has loaded.
   Object.defineProperty(host, "_viewerTools", { get() { paint(); return tools; }, configurable: true });
 
+  previewHost.tabIndex = -1;   // focusable, so Ctrl+S has somewhere to land while previewing
   const renderPreview = (source) => { text = source; previewHost.replaceChildren(markdownShell(source, item)); };
   fetch(item.url).then((response) => { if (response.ok === false) throw new Error("HTTP " + response.status); return response.text(); })
     .then((source) => { if (!disposed) { renderPreview(source); paint(); repaintDock(); } })
@@ -74,9 +75,18 @@ function buildMarkdown(item, fail) {
     if (codeHost && typeof codeHost._readText === "function") renderPreview(codeHost._readText());   // the unsaved text
     mode = "preview"; previewHost.hidden = false; if (codeHost) codeHost.hidden = true;
     paint(); repaintDock();
+    previewHost.focus();
   }
   modeButton.addEventListener("click", () => { if (modeButton.disabled) return; if (mode === "edit") toPreview(); else toEdit(); });
 
+  // Ctrl/Cmd+S in Preview saves the editor's buffer when it is dirty, and never opens the browser's Save Page.
+  const onSaveKey = (event) => {
+    if (mode !== "preview" || !(event.ctrlKey || event.metaKey) || event.altKey || String(event.key).toLowerCase() !== "s") return;
+    event.preventDefault();
+    if (codeHost && typeof codeHost._save === "function") codeHost._save();
+  };
+  host.addEventListener("keydown", onSaveKey);
+  tools.addEventListener("keydown", onSaveKey);
   host._beforeClose = () => (codeHost && typeof codeHost._beforeClose === "function" ? codeHost._beforeClose() : true);
   host._focus = () => { if (mode === "edit" && codeHost && codeHost._focus) codeHost._focus(); };
   host._dispose = () => { disposed = true; if (codeHost && codeHost._dispose) codeHost._dispose(); codeHost = null; };
