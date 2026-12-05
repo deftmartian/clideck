@@ -239,3 +239,48 @@ test('the agent-error store resumes after a failed save once a save works', (t) 
   assert.equal(f.store.error, '');
   assert.equal(JSON.parse(require('node:fs').readFileSync(f.store.path, 'utf8')).records.length, 2);
 });
+
+const { appendFileSync, writeFileSync } = require('node:fs');
+const { createCodexTurnReader } = require('../../src/codex-turns');
+const { TranscriptStore } = require('../../src/transcript-store');
+
+test('a Codex task_complete over 256 KiB is still seen, and a throwing listener loses nothing', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'clideck-codex-fork-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'rollout.jsonl');
+  writeFileSync(path, '');
+  const seen = [];
+  const read = createCodexTurnReader(path, (event) => {
+    seen.push(event.turn_id);
+    if (event.turn_id === 'a') throw new Error('listener failed');
+  });
+  const line = (type, turn_id, extra = {}) => `${JSON.stringify({ type: 'event_msg', payload: { type, turn_id, ...extra } })}\n`;
+  appendFileSync(path, line('task_started', 'a') + line('task_complete', 'big', { last_agent_message: 'x'.repeat(1024 * 1024) })
+    + line('task_started', 'c'));
+  for (let i = 0; i < 20 && read(); i += 1);
+  assert.deepEqual(seen, ['a', 'big', 'c']);
+});
+
+test('getTurns without maxChars reads backwards and returns the same turns', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'clideck-transcript-fork-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new TranscriptStore({ dataDir: dir, validIds: ['s'] });
+  for (let i = 0; i < 400; i += 1) {
+    store.append('s', i % 2 ? 'agent' : 'user', `turn ${i} ${'y'.repeat(2000)}`);
+  }
+  const turns = store.getTurns('s', 3);
+  assert.deepEqual(turns.map((turn) => turn.text.slice(0, 8)), ['turn 397', 'turn 398', 'turn 399']);
+  assert.deepEqual(turns.map((turn) => turn.role), ['agent', 'user', 'agent']);
+});
+
+test('paging back over one very large entry does not go quadratic', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'clideck-transcript-huge-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new TranscriptStore({ dataDir: dir, validIds: ['s'] });
+  store.append('s', 'user', 'first');
+  store.append('s', 'agent', 'z'.repeat(48 * 1024 * 1024));
+  const started = Date.now();
+  const page = store.getPage('s', undefined, 5);
+  assert.equal(page.turns.length, 2);
+  assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
+});

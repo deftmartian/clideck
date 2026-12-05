@@ -59,23 +59,6 @@ function tailUtf8(value, limit) {
   return buffer.subarray(start).toString('utf8');
 }
 
-function parseEntries(path) {
-  if (!existsSync(path)) return [];
-  try {
-    return readFileSync(path, 'utf8').split('\n').filter(Boolean).flatMap((line) => {
-      try {
-        const entry = JSON.parse(line);
-        return (entry?.role === 'user' || entry?.role === 'agent')
-          && typeof entry.text === 'string' ? [entry] : [];
-      } catch {
-        return [];
-      }
-    });
-  } catch {
-    return [];
-  }
-}
-
 function parsePageBuffer(buffer, offset, beginsAtLine) {
   let start = 0;
   if (!beginsAtLine) {
@@ -103,7 +86,7 @@ function parsePageBuffer(buffer, offset, beginsAtLine) {
 function readBackward(path, end, enough, maxBytes = Infinity) {
   const fd = openSync(path, 'r');
   let position = end;
-  let buffer = Buffer.alloc(0);
+  let parts = [];   // fork: chunks are joined only when a parse needs them (one huge entry was quadratic)
   let records = [];
   let readBytes = 0;
   try {
@@ -114,7 +97,7 @@ function readBackward(path, end, enough, maxBytes = Infinity) {
       const read = readSync(fd, chunk, 0, length, position);
       readBytes += read;
       if (read !== length) throw new Error('Saved conversation changed while reading. Try again.');
-      buffer = Buffer.concat([chunk.subarray(0, read), buffer]);
+      parts.unshift(chunk.subarray(0, read));
       let beginsAtLine = position === 0;
       if (!beginsAtLine && readBytes < maxBytes) {
         const previous = Buffer.allocUnsafe(1);
@@ -122,7 +105,12 @@ function readBackward(path, end, enough, maxBytes = Infinity) {
         readBytes += previousRead;
         beginsAtLine = previousRead === 1 && previous[0] === 10;
       }
-      records = parsePageBuffer(buffer, position, beginsAtLine);
+      // A chunk with no newline that does not start a line cannot complete a record.
+      if (beginsAtLine || chunk.includes(10)) {
+        const buffer = Buffer.concat(parts);
+        parts = [buffer];
+        records = parsePageBuffer(buffer, position, beginsAtLine);
+      }
     }
   } finally {
     closeSync(fd);
@@ -201,25 +189,32 @@ class TranscriptStore {
     if (maxChars !== undefined && (!Number.isInteger(maxChars) || maxChars < 1 || maxChars > 64_000)) {
       throw new Error('maxChars must be an integer from 1 to 64000.');
     }
-    let entries;
-    if (maxChars === undefined) entries = parseEntries(path);
-    else {
-      if (!existsSync(path)) return [];
-      const size = statSync(path).size;
-      const { records } = readBackward(path, size, values => {
-        let chars = 0, groups = 0, role;
-        for (let i = values.length - 1; i >= 0; i--) {
-          const entry = values[i].entry;
-          chars += entry.text.length + (role === entry.role ? 1 : 0);
-          if (role !== entry.role) groups++;
-          role = entry.role;
-          if (chars >= maxChars || groups > limit) return true;
+    if (!existsSync(path)) return [];
+    const size = statSync(path).size;
+    // Fork: without maxChars the whole file was read and parsed synchronously; read backwards until
+    // enough turns are in hand, up to the longest line a search accepts.
+    const bounded = maxChars !== undefined;
+    const { records } = readBackward(path, size, values => {
+      if (!bounded) {
+        let groups = 0, role;
+        for (let i = values.length - 1; i >= 0 && groups <= limit; i--) {
+          if (role !== values[i].entry.role) groups++;
+          role = values[i].entry.role;
         }
-        return false;
-      }, 1024 * 1024);
-      if (size && !records.length) throw new Error('The latest conversation entry exceeds the bounded context read or is incomplete.');
-      entries = records.map(record => record.entry);
-    }
+        return groups > limit;
+      }
+      let chars = 0, groups = 0, role;
+      for (let i = values.length - 1; i >= 0; i--) {
+        const entry = values[i].entry;
+        chars += entry.text.length + (role === entry.role ? 1 : 0);
+        if (role !== entry.role) groups++;
+        role = entry.role;
+        if (chars >= maxChars || groups > limit) return true;
+      }
+      return false;
+    }, bounded ? 1024 * 1024 : MAX_SEARCH_LINE_BYTES);
+    if (bounded && size && !records.length) throw new Error('The latest conversation entry exceeds the bounded context read or is incomplete.');
+    const entries = records.map(record => record.entry);
     const turns = [];
     for (const entry of entries) {
       const previous = turns.at(-1);
