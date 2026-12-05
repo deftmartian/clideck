@@ -93,12 +93,13 @@ try {
   ws.clear(); mount._fire("compositionupdate", { type: "compositionupdate", isTrusted: false, target: terminal.textarea });
   ok("untrusted composition sends nothing", inputs().length === 0);
 
-  ws.clear(); terminal.dataHandler("x"); terminal.dataHandler("\x1b[12;40R"); terminal.dataHandler("\x1b[?62;c");
-  terminal.dataHandler("\x1b[?997;1n"); terminal.dataHandler("\x1b]4;0;rgb:0000/0000/0000\x07"); terminal.dataHandler("\x1b[?0u");
-  terminal.dataHandler("\x1b[?1;2c\x1b[?997;2n\x1b[?1;2u");
-  // Fork: the server's headless terminal owns query replies, so the browser drops CPR/DA/OSC4/997/kitty replies instead of sending them.
-  ok("raw xterm data is never marked, and protocol replies (including color-scheme, OSC 4, kitty flags and concatenated) are dropped",
+  // Fork: the browser terminal answers no query (createXterm silences them), so no reply reaches onData; what xterm
+  // raises on its own, the colour-scheme notification, is dropped, and real keys that look like reports pass.
+  ws.clear(); terminal.dataHandler("x"); terminal.dataHandler("\x1b[?997;1n"); terminal.dataHandler("\x1b[?997;2n\x1b[I");
+  ok("raw xterm data is never marked, and the colour-scheme notification is dropped",
     inputs().length === 1 && inputs().every((m) => !("userActivity" in m)) && inputs()[0].data === "x");
+  ws.clear(); terminal.dataHandler("\x1b[1;2R"); terminal.dataHandler("\x1b[1;5R");
+  ok("Shift/Ctrl+F3 (ESC [ 1 ; n R) is sent: it is a key, not a cursor report", inputs().map((m) => m.data).join("|") === "\x1b[1;2R|\x1b[1;5R");
   ws.clear(); terminal.dataHandler("\x1b[I"); terminal.dataHandler("\x1b[O"); terminal.dataHandler("\x1b[O\x1b[I\x1b[O");
   ok("pure focus-in/out reports (single or concatenated) are not sent, so focus can't cancel a phone reply", inputs().length === 0);
   ws.clear(); terminal.dataHandler("\x1b[Ia"); terminal.dataHandler("\x1b[A"); terminal.dataHandler("\x1b[200~\x1b[I\x1b[201~");

@@ -1,19 +1,49 @@
 const { build } = require('esbuild');
-const { cpSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync } = require('fs');
-const { resolve, join, extname, dirname } = require('path');
+const { execFileSync } = require('child_process');
+const { cpSync, mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, statSync } = require('fs');
+const { resolve, join, extname, dirname, relative } = require('path');
 const { gzipSync, brotliCompressSync, constants } = require('zlib');
+
+const root = resolve(__dirname, '..');
+// Fork: copy what git tracks under public/, so a stray local file (a scratch screenshot, an editor backup) never ships,
+// minus the README screenshots at the top level. Outside a git checkout every file is copied.
+function publicFilter() {
+  let tracked = null;
+  try {
+    tracked = new Set(execFileSync('git', ['ls-files', '-z', '--', 'public'], { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .split('\0').filter(Boolean).map(file => resolve(root, file)));
+  } catch { /* no git: copy everything */ }
+  if (tracked && !tracked.size) tracked = null;
+  const screenshot = /^clideck-[^/]*\.png$/;
+  return source => {
+    if (screenshot.test(relative(resolve(root, 'public'), source))) return false;
+    return !tracked || !statSync(source).isFile() || tracked.has(source);
+  };
+}
+// Replace a pattern in the page and fail loudly when it is absent: a silent no-op would ship an unbundled page.
+function swap(html, pattern, replacement, label) {
+  const result = html.replace(pattern, replacement);
+  if (result === html) throw new Error(`build-client: ${label} not found in public/index.html`);
+  return result;
+}
 
 async function buildClient(output = resolve(__dirname, '../dist/public')) {
   require('./sync-git-styles').syncGitStyles({check:true});
   rmSync(output, { recursive:true, force:true }); mkdirSync(output,{recursive:true});
-  cpSync(resolve(__dirname, '../public'),output,{recursive:true});
+  cpSync(resolve(root, 'public'),output,{recursive:true,filter:publicFilter()});
   mkdirSync(join(output,'vendor'),{recursive:true});
   const xterm = require.resolve('@xterm/xterm');
   for (const [name,source] of [
     ['xterm.css',resolve(dirname(xterm),'../css/xterm.css')],
     ['xterm-webgl.js',require.resolve('@xterm/addon-webgl')],['addon-unicode11.js',require.resolve('@xterm/addon-unicode11')],
-    ['mermaid.js',resolve(dirname(require.resolve('mermaid/package.json')),'dist/mermaid.min.js')],
   ]) cpSync(source,join(output,'vendor',name));
+  // Fork: mermaid goes through esbuild too. Its prebuilt dist/mermaid.min.js embeds its own DOMPurify (3.4.12 in
+  // mermaid 11.17), so the lockfile's copy never ran in the browser. Bundling the ESM entry ships the locked one.
+  // The client still loads /vendor/mermaid.js as a classic script that sets window.mermaid.
+  await build({
+    stdin:{ contents:"import mermaid from 'mermaid'; window.mermaid = mermaid;", resolveDir:root, sourcefile:'mermaid-entry.js' },
+    bundle:true, format:'iife', target:'es2020', minify:true, legalComments:'eof', outfile:join(output,'vendor','mermaid.js'),
+  });
   const result = await build({
     stdin:{ contents:"import { Terminal } from '@xterm/xterm'; window.Terminal = Terminal; import('./public/js/app.js');", resolveDir:resolve(__dirname,'..'), sourcefile:'client-entry.js' },
     bundle:true, format:'esm', target:'es2020', minify:true, metafile:true,
@@ -30,7 +60,8 @@ async function buildClient(output = resolve(__dirname, '../dist/public')) {
   });
   const script = Object.keys(result.metafile.outputs).find(path=>path.endsWith('.js'));
   let html=readFileSync(join(output,'index.html'),'utf8');
-  html=html.replace('<script src="/vendor/xterm.js"></script>','').replace(/<script type="module" src="\/js\/app.js"><\/script>/,`<script type="module" src="/build/${script.split('/').at(-1)}"></script>`);
+  html=swap(html,'<script src="/vendor/xterm.js"></script>','','xterm script tag');
+  html=swap(html,/<script type="module" src="\/js\/app.js"><\/script>/,`<script type="module" src="/build/${script.split('/').at(-1)}"></script>`,'app.js module tag');
   writeFileSync(join(output,'index.html'),html);
   function compress(dir) {
     for(const file of readdirSync(dir,{withFileTypes:true})) {
@@ -46,4 +77,4 @@ async function buildClient(output = resolve(__dirname, '../dist/public')) {
   return {output,script};
 }
 if(require.main===module)buildClient().then(result=>console.log(`Built ${result.output}`)).catch(error=>{console.error(error);process.exitCode=1;});
-module.exports={buildClient};
+module.exports={buildClient,swap};

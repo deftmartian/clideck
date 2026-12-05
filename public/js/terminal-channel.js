@@ -2,7 +2,10 @@
 // (terminal-stream.js) and transport side slots (terminal-slots.js).
 import { clampCols, clampRows } from "./terminal-shared.js";
 
-export const PROBE_MS = 2000;
+const PROBE_MS = 2000;
+
+// Refusals the engine repeats for the same request: resubscribing at once only asks again.
+export const PERMANENT_REFUSALS = new Set(["invalid-slot", "slot-conflict", "session-missing", "invalid-size"]);
 
 export function createTerminalChannel(options) {
   const {
@@ -84,56 +87,40 @@ export function createTerminalChannel(options) {
     return true;
   }
 
-  function suspend({ sendUnsubscribe = true } = {}) {
+  // The ways a channel stops differ in two things only: whether the engine is told, and whether the stream id is
+  // forgotten. Everything else (probe, pending flag, epoch, unparsed writes) is always cleared, and the resume
+  // cursor is always kept (a snapshot replaces it when the next sync says so).
+  function stop({ unsubscribe = false, forgetStream = false } = {}) {
     clearTimeout(probe);
     probe = 0;
     pending = false;
     probeRetried = false;
     invalidatePending();
     epoch++;
-    if (sendUnsubscribe) {
+    if (forgetStream) streamId = null;
+    if (unsubscribe) {
       const id = getSessionId() || cursor?.id;
       if (id) sendFrame({ type: "session.unsubscribe", id });
     }
   }
 
-  function disconnect() {
-    clearTimeout(probe);
-    probe = 0;
-    pending = false;
-    probeRetried = false;
-    streamId = null;
-    invalidatePending();
-    epoch++;
-  }
-
-  function reset() {
-    clearTimeout(probe);
-    probe = 0;
-    cursor = null;
-    streamId = null;
-    pending = false;
-    probeRetried = false;
-    snapshotPart = 0;
-    receivedSeq = 0;
-    pendingWrites = 0;
-    epoch++;
-  }
-
-  function release() {
-    clearTimeout(probe);
-    probe = 0;
-    pending = false;
-    probeRetried = false;
-    pendingWrites = 0;
-    epoch++;
-  }
+  // Leave the stream and tell the engine (page hidden, session switched away).
+  const suspend = ({ sendUnsubscribe = true } = {}) => stop({ unsubscribe: sendUnsubscribe });
+  // The socket went away: nothing to tell, and its stream id means nothing on the next one.
+  const disconnect = () => stop({ forgetStream: true });
+  // The slot is being discarded; the engine was told (or the socket is gone).
+  const release = () => stop();
 
   function handle(event) {
     const id = getSessionId();
     if (!id || event.id !== id) return true;
     if (event.type === "session.resyncRequired") {
       if (onResyncRequired && onResyncRequired(event) === true) return true;
+      // The engine answered, so the "no answer" probe has nothing left to watch. Left running it would fire
+      // inside a back-off longer than PROBE_MS and recycle the socket.
+      clearTimeout(probe);
+      probe = 0;
+      pending = false;
       resyncSnapshot();
       return true;
     }
@@ -198,7 +185,6 @@ export function createTerminalChannel(options) {
     subscribe,
     suspend,
     disconnect,
-    reset,
     release,
     handle,
     get cursor() { return cursor ? { ...cursor } : null; },

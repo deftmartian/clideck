@@ -103,11 +103,11 @@ function resolveAskTarget(entries, target, options = {}) {
   const byId = entries.find((entry) => entry.id === value);
   if (byId) return { entry: byId };
   if (options.caller) {
-    const local = matchingSessions(
+    // Fork: a caller's bare name never falls through to other projects.
+    return matchingSessions(
       entries.filter((entry) => sameSessionScope(entry, options.caller)),
       value,
     );
-    return local;
   }
   return matchingSessions(entries, value);
 }

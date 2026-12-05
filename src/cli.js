@@ -16,12 +16,13 @@ function usage(pluginCommands = []) {
     '  clideck --version',
     '  clideck agents [--all] [--json] [--url <url>]',
     '  clideck ask status [--all] [--json] [--url <url>]',
-    '  clideck ask <target> <message> [--timeout 10m] [--interrupt-existing]',
+    '  clideck ask <target> <message> [--timeout 10m] [--interrupt-existing] [--url <url>]',
+    '  clideck ask <target> <message> --steer [--url <url>]',
     '  clideck spawn --project <name|id> --name <name> --prompt <text> --wait [--worktree] [--command-id <id> | --preset <provider>]',
     '  clideck worker list [--json] [--url <url>]',
     '  clideck worker <status|wait|cancel> <session-id> [--timeout 10m]',
+    '  clideck worker worktrees [--prune [--all]] [--json] [--url <url>]',
     '  clideck config <status|recover> [--json] [--url <url>]',
-    '  clideck ask <target> <message> --steer [--url <url>]',
     '  clideck monitor add --run <command> [--every 5m] [--wake <session>] [--resume-session]',
     '  clideck monitor list|read|pause|resume|remove|check|acknowledge [id] [--json]',
     '  clideck monitor --help',
@@ -43,7 +44,7 @@ function usage(pluginCommands = []) {
     'Running clideck starts the local engine on port 4000; --port, CLIDECK_PORT, or PORT overrides it.',
     'Agents lists current-project sessions, including dormant (stopped) ones; --all groups every project.',
     'Use current addresses from agents, not old handoffs. last-active is recorded activity, not a shutdown time.',
-    'worker list shows workers this caller spawned: parent, age, state, and whether this engine can collect a result. A timed-out worker stays listed. After a restart, collection is unavailable and the saved conversation remains. Listing does not stop workers or reuse user sessions.',
+    'worker list shows workers this caller spawned: parent, age, state, and whether this engine can collect a result. A timed-out worker stays listed. worker worktrees lists the git worktrees --worktree workers left for review and why each could or could not be removed; --prune removes only your own finished, clean ones whose commits are all on another ref. After a restart, collection is unavailable and the saved conversation remains. Listing does not stop workers or reuse user sessions.',
     'config status reports a settings file that could not be loaded. config recover archives the original bytes, then writes a new default config. Recovery is never automatic.',
     'Normal asks require an idle target and wait for its answer.',
     'If the target is working, --steer injects guidance immediately and returns without waiting.',
@@ -123,14 +124,6 @@ function parseOptions(
       if (!options.promptOptions) throw new Error('--options requires a value.');
     } else if (allowSteer && argument === '--interrupt-existing') {
       options.interruptExisting = true;
-    } else if (allowSteer && argument === '--session') {
-      const target = args[++index];
-      if (!target) throw new Error('--session requires a target');
-      positional.unshift(target);
-    } else if (allowSteer && argument === '--message') {
-      const text = args[++index];
-      if (!text) throw new Error('--message requires text');
-      positional.push(text);
     } else if (allowSteer && argument === '--steer') {
       options.steer = true;
     } else if (argument === '--help' || argument === '-h') options.help = true;
@@ -421,6 +414,8 @@ async function runErrors(args, env, io) {
   const result = await requestJson(options.url, '/api/session/errors' + (action === 'list' ? `?callerSessionId=${encodeURIComponent(callerId)}` : ''),
     action === 'list' ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, id, callerSessionId: callerId }) });
+  // Fork: a broken notice store arrives as storeError beside the notices; an `error` field would hide them.
+  if (result.storeError) io.stderr.write(`Notice store problem: ${String(result.storeError).slice(0, 500)}\n`);
   if (options.json) return io.stdout.write(JSON.stringify(result.notices, null, 2) + '\n');
   const safe = value => String(value).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, char => `\\x${char.charCodeAt(0).toString(16).padStart(2, '0')}`);
   io.stdout.write(result.notices.length ? result.notices.map(row => safe(`${row.id} | ${row.operation} | ${row.state}\n${row.message}\n${row.details}`)).join('\n\n') + '\n' : 'No error notices for this session.\n');

@@ -394,10 +394,10 @@
         services: saved.filter((id) => !dropped.includes(id)), dropped,
         readonly, grantKnown: grant.readonly !== null, gmailScope: grant.gmail, driveScope: grant.drive };
     }
-    // A new sign-in: the everyday services, read and change. Never everything, never Google Ads.
+    // A new sign-in: the everyday services, read only until the user chooses to allow changes. Never everything, never Google Ads.
     const core = CORE.filter((id) => known.has(id));
     return { mode: 'add', email: '', client: defaultClient(s), services: core.length ? core : s.services.filter((x) => x.supportsReadonly !== false).slice(0, 1).map((x) => x.id),
-      dropped: [], readonly: false, grantKnown: false, gmailScope: '', driveScope: '' };
+      dropped: [], readonly: true, grantKnown: false, gmailScope: '', driveScope: '' };
   }
   function openForm(s, account) {
     form = newForm(s, account); removing = ''; connectNotice = null;

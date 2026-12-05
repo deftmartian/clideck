@@ -6,10 +6,10 @@
 // env-driven hook helper (src/codex-hook.js): it posts to CliDeck only when the agy process runs inside a CliDeck
 // session (CLIDECK_NEXT_SESSION_ID, CLIDECK_PORT and the launch's CLIDECK_HOOK_TOKEN), and exits 0 silently anywhere
 // else, so agy started outside CliDeck is unaffected.
-const { randomUUID } = require('crypto');
-const { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } = require('fs');
+const { mkdirSync, readFileSync, realpathSync } = require('fs');
 const { homedir } = require('os');
 const { join } = require('path');
+const { writeAtomicJson } = require('./atomic-json');
 
 const HOOK_NAME = 'clideck';
 
@@ -21,8 +21,8 @@ function hooksPath(configRoot = defaultConfigRoot()) { return join(configRoot, '
 function desiredHook({ nodePath = process.execPath, helperPath = join(__dirname, '..', 'codex-hook.js') } = {}) {
   const node = String(nodePath).replace(/\\/g, '/'), helper = String(helperPath).replace(/\\/g, '/');
   const command = process.platform === 'win32'
-    ? `"${node}" "${helper}" session-start`
-    : `[ -x "${node}" ] && [ -f "${helper}" ] || exit 0; exec "${node}" "${helper}" session-start`;
+    ? `"${node}" "${helper}" session-start antigravity`
+    : `[ -x "${node}" ] && [ -f "${helper}" ] || exit 0; exec "${node}" "${helper}" session-start antigravity`;
   return { SessionStart: [{ type: 'command', command, timeout: 5 }] };
 }
 
@@ -45,16 +45,21 @@ function ensureAntigravityHooks(options = {}) {
   if (JSON.stringify(hooks[HOOK_NAME]) === JSON.stringify(wanted)) return { changed: false, path };
   try {
     mkdirSync(options.configRoot || defaultConfigRoot(), { recursive: true, mode: 0o700 });
-    let mode = 0o600;
-    try { mode = statSync(path).mode & 0o777; } catch {}
-    const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-    writeFileSync(temp, JSON.stringify({ ...hooks, [HOOK_NAME]: wanted }, null, 2) + '\n', { mode });
-    try { chmodSync(temp, mode); } catch {}
-    renameSync(temp, path);
+    writeAtomicJson(path, { ...hooks, [HOOK_NAME]: wanted });
     return { changed: true, path };
   } catch (error) {
     return { error: error.message, path };
   }
 }
 
-module.exports = { ensureAntigravityHooks, desiredHook, hooksPath, HOOK_NAME };
+// True when hooks.json already holds the `clideck` key, the one entry CliDeck owns.
+function hasCliDeckHook(configRoot) {
+  try {
+    const hooks = JSON.parse(readFileSync(hooksPath(configRoot), 'utf8'));
+    return isObject(hooks) && Object.prototype.hasOwnProperty.call(hooks, HOOK_NAME);
+  } catch {
+    return false;
+  }
+}
+
+module.exports = { hasCliDeckHook, ensureAntigravityHooks, desiredHook, hooksPath, HOOK_NAME };

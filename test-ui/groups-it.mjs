@@ -2,7 +2,8 @@
 // any body's parent, the agent terminal may sit in any group, an emptied group collapses, a session switch fronts
 // the terminal in its own group only, narrow and mobile widths merge for display without touching the saved
 // layout, and a reconnect's replay puts every tab back without moving focus.
-import { installFakeDom } from "./fakedom.mjs";
+import { reconnectStore, installFakeDom } from "./fakedom.mjs";
+import { waitFor } from './it-harness.mjs';
 const dom = installFakeDom();
 const mk = (tag, id, parent = document.body) => { const el = document.createElement(tag); el.id = id; parent.appendChild(el); return el; };
 mk("div", "rp");
@@ -114,7 +115,7 @@ ok("close to the right stays inside the group", layout() === "A | T,B");
 // ── the last tab leaving a group collapses it ──
 choose("A", "Move to group 2");
 ok("moving the last tab out collapses its group back to one strip", strips().length === 0 && !paneTabs.hidden && !paneBody._cls.has("cd-grouped") && tabsOf(paneTabs).join() === "T,A,B");
-ok("one group again: every body's grid column is cleared", bodies().every((n) => !n.style.gridColumn) && !termPanel.style.gridColumn);
+ok("one group again: every body's grid column is cleared", bodies().length > 0 && bodies().every((n) => !n.style.gridColumn) && !termPanel.style.gridColumn);
 ok("one group again: the stored layout is removed", (__flushGroupsForTest(), saved() === null));
 
 // ── keyboard ──
@@ -167,20 +168,17 @@ document.body.classList.remove("mobile-ui");
 store.select("OTHER"); store.select("S"); await tick();
 ok("wide again: the three groups come back", layout() === "T | B | A" && paneTabs.hidden);
 
-// ── save → reset → replay ──
+// ── a reconnect keeps the dock; the engine's replay finds every tab already in its group ──
 click("B"); await tick();
 ok("B's group is focused before the reconnect", focusedIndex() === 1);
 __flushGroupsForTest();
 const beforeReset = JSON.stringify(saved());
-store.reset();
-store.applyEvent({ type: "session.created", sessionId: "S", provider: "shell", cwd: "/tmp", live: true, pid: 1 });
-store.applyEvent({ type: "session.created", sessionId: "OTHER", provider: "shell", cwd: "/tmp", live: true, pid: 2 });
-store.select("S");
+store.setConnected(false); store.setConnected(true); reconnectStore(store, ["S", "OTHER", "A", "B"]);
 for (const id of ["A", "B"]) doc(id, { replay: true });
 await tick();
 ok("replay puts every tab back in its group", layout() === "T | B | A");
 ok("replay does not move focus", focusedIndex() === 1 && onOf(strips()[1]) === "B");
-ok("replayed bodies are mounted, not moved later", bodies().every((n) => n.parentNode === paneBody));
+ok("replayed bodies are mounted, not moved later", bodies().length > 0 && bodies().every((n) => n.parentNode === paneBody));
 __flushGroupsForTest();
 ok("the stored layout is unchanged by the reconnect", JSON.stringify(saved()) === beforeReset);
 
@@ -201,7 +199,7 @@ ok("the next save drops a saved key that never arrived", r && r.groups[0].tabs.j
 store.applyEvent({ type: "session.closed", sessionId: "R" });
 ok("closing the session removes its stored layout", localStorage.getItem("clideck.groups.v1:R") === null);
 
-// ── a reconnect that keeps a workspace tab restores around it, in saved strip order ──
+// ── a workspace tab opens in the focused group ──
 store.select("S"); await tick();
 click("B"); await tick();
 dock.openWorkspaceTab("$core", { id: "files", title: "Files", build: () => document.createElement("div") });
@@ -210,11 +208,9 @@ const W = "workspace:$core/files";
 ok("a workspace opens in the focused group", layout() === "T | B," + W + " | A" && focusedIndex() === 1 && onOf(strips()[1]) === W);
 click("B"); await tick();
 __flushGroupsForTest();
-store.reset();
-store.applyEvent({ type: "session.created", sessionId: "S", provider: "shell", cwd: "/tmp", live: true, pid: 1 });
-store.select("S");
+store.setConnected(false); store.setConnected(true);
 await tick();
-ok("during the reconnect the kept workspace holds its group", layout() === "T | " + W);
+ok("during the reconnect the workspace holds its group", layout() === "T | B," + W + " | A");
 for (const id of ["A", "B"]) doc(id, { replay: true });
 await tick();
 ok("replayed tabs return around it, in their saved strip order", layout() === "T | B," + W + " | A");
@@ -223,7 +219,7 @@ ok("and the group's saved active tab and focus come back", onOf(strips()[1]) ===
 // ── a file dropped on a group's strip opens in that group ──
 strips()[2]._rect = { left: 800, right: 1200, top: 0, bottom: 40, width: 400, height: 40 };
 dock.armTabDrop(true);
-ok("every group strip is armed for a drop", strips().every((strip) => strip._cls.has("drop-armed")));
+ok("every group strip is armed for a drop", strips().length > 0 && strips().every((strip) => strip._cls.has("drop-armed")));
 ok("hovering a strip is not a drop", dock.overTabDrop(900, 20) === true && strips()[2]._cls.has("drop-over") && !strips()[1]._cls.has("drop-over"));
 dom.winFire("drop", { dataTransfer: { files: [{ name: "D.txt" }, { name: "E.txt" }] } });
 dock.overTabDrop(900, 20);                       // drop.js reads the target while handling the drop
@@ -321,7 +317,7 @@ dom.winFire("blur");
 await new Promise((resolve) => setTimeout(resolve, 20));
 click(P2); click(P1); await tick();
 document.activeElement = paneBody.querySelectorAll("iframe").find((f) => f._clideckPluginFrame && f !== pframes[0] && !f.hidden) || null;
-await new Promise((resolve) => setTimeout(resolve, 400));
+await waitFor(() => focusedIndex() === 1, { label: "group focus to move to the second frame" });
 ok("moving from one frame straight into another moves group focus", focusedIndex() === 1);
 dom.winFire("focus");
 
@@ -329,7 +325,7 @@ dom.winFire("focus");
 store.select("S"); await tick();
 choose("A", "Merge all groups");
 __flushGroupsForTest();
-ok("merge all groups returns to the single upstream strip", strips().length === 0 && !paneTabs.hidden && tabsOf(paneTabs).join() === "T,B," + W + ",A,D,E,F" && saved() === null);
+ok("merge all groups returns to the single upstream strip", strips().length === 0 && !paneTabs.hidden && tabsOf(paneTabs).join() === "T,A,B," + W + ",D,E,F" && saved() === null);
 ok("after everything, every body is still a direct child of #pane-body", termPanel.parentNode === paneBody && bodies().length > 0 && bodies().every((n) => n.parentNode === paneBody));
 
 // ── B3: divider drag Escape/blur cancel & narrow clamp ──
@@ -355,14 +351,6 @@ key("Period"); await tick();
 ok("Ctrl+Alt+. into merged column keeps E active instead of flipping to D", focusedIndex() === 1 && onOf(strips()[1]) === "E");
 paneBody._rect = WIDE; resizeCallbacks.forEach((fn) => fn()); await tick();
 
-// ── B6: store.reset() prunes per group and preserves kept workspace tab without clobbering ──
-choose(W, "Move to group 2"); await tick();
-click("D"); await tick();   // D is active in group 2 beside kept workspace W; D will be pruned on reset
-store.reset();
-store.applyEvent({ type: "session.created", sessionId: "S", provider: "shell", cwd: "/tmp", live: true, pid: 1 });
-store.select("S"); await tick();
-ok("after reset keeping only workspace tab, workspace survives as active tab in its own group",
-  layout() === "T | " + W && onOf(strips()[1]) === W);
 
 // ── B8: pooled strips clear drop-armed/drop-over on teardown ──
 doc("X1"); await tick();

@@ -1,0 +1,85 @@
+/* The Files dock: a collapsible explorer column at the right of .main (public/js/fork-files-dock.js).
+   Only class selectors and descendants of the dock, with no relational pseudo-class: a big DOM change must not re-run any rule (fork.15 saw Firefox stall on one). */
+.files-dock{position:relative;flex:0 0 var(--files-dock-w,280px);width:var(--files-dock-w,280px);min-width:0;display:flex;flex-direction:column;background:var(--bg-side);border-left:1px solid var(--border);color:var(--text);font:13px var(--sans)}
+.files-dock.is-collapsed{flex-basis:34px;width:34px}
+.files-dock button,.files-dock input{font:inherit;color:var(--text)}
+.files-dock :focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+
+/* drag handle on the left edge */
+.fdock-handle{position:absolute;left:-3px;top:0;bottom:0;width:7px;cursor:col-resize;z-index:5;touch-action:none}
+.fdock-handle::after{content:"";position:absolute;left:3px;top:0;bottom:0;width:2px;background:transparent;transition:background .12s}
+.fdock-handle:hover::after,.fdock-handle:focus-visible::after,body.resizing .fdock-handle::after{background:var(--accent)}
+body.resizing{user-select:none}
+
+/* collapsed strip */
+.fdock-strip{flex:1;display:flex;flex-direction:column;align-items:center;gap:10px;padding:12px 0;border:0;background:none;color:var(--dim);cursor:pointer}
+.fdock-strip:hover{background:var(--surface-2);color:var(--text)}
+.fdock-strip-label{writing-mode:vertical-rl;font-size:12px;letter-spacing:.04em}
+.fdock-strip .fdock-ic{width:16px;height:16px}
+
+.fdock-panel{flex:1;min-height:0;display:flex;flex-direction:column}
+.fdock-head{display:flex;align-items:center;gap:6px;height:54px;flex:0 0 54px;padding:0 8px 0 12px;border-bottom:1px solid var(--border)}
+.fdock-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;font-family:var(--mono);font-size:12.5px}
+.fdock-bar{display:flex;flex-wrap:wrap;gap:2px;padding:4px 8px;border-bottom:1px solid var(--border)}
+.fdock-bar-sel{border-bottom:1px solid var(--border)}
+.fdock-btn{display:inline-grid;place-items:center;width:30px;height:28px;padding:0;background:none;border:1px solid transparent;border-radius:6px;color:var(--dim);cursor:pointer}
+.fdock-btn:hover:not(:disabled){background:var(--surface-2);color:var(--text)}
+.fdock-btn:disabled{opacity:.35;cursor:default}
+.fdock-btn.is-on{color:var(--accent);background:var(--accent-soft)}
+.fdock-danger-btn:hover:not(:disabled){color:var(--danger)}
+.fdock-ic{display:inline-grid;place-items:center;width:16px;height:16px;flex:none}.fdock-ic svg{width:100%;height:100%}
+
+/* tree */
+.fdock-tree{flex:1;min-height:60px;overflow:auto;scrollbar-width:thin;position:relative}
+.fdock-sizer{position:relative;width:100%}
+.fdock-tree:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.fdock-row{position:absolute;left:0;right:0;box-sizing:border-box;height:var(--fdock-row,26px);display:flex;align-items:center;gap:5px;padding:1px 8px 1px calc(6px + (var(--lvl,1) - 1) * 14px);cursor:default;user-select:none;white-space:nowrap}
+.fdock-row:hover{background:var(--surface-2)}
+.fdock-row.is-selected{background:var(--accent-soft);box-shadow:inset 2px 0 0 var(--accent)}
+.fdock-row.is-drop{outline:1px dashed var(--accent);outline-offset:-1px;background:var(--accent-soft)}
+.fdock-chev{display:inline-grid;place-items:center;width:14px;height:14px;flex:none;color:var(--faint);transition:transform .1s}
+.fdock-chev svg{width:100%;height:100%}.fdock-chev.is-open{transform:rotate(90deg)}.fdock-chev.is-blank{visibility:hidden}
+.fdock-ic-folder{color:var(--accent)}.fdock-ic-file,.fdock-ic-link{color:var(--dim)}
+.fdock-name{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.fdock-note{position:absolute;left:0;right:0;box-sizing:border-box;height:var(--fdock-row,26px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 8px 0 calc(26px + (var(--lvl,1) - 1) * 14px);color:var(--faint);font-size:12px;line-height:var(--fdock-row,26px)}
+.fdock-error{color:var(--danger)}
+.fdock-status{min-height:20px;padding:3px 10px;border-top:1px solid var(--border);color:var(--dim);font-size:12px;overflow-wrap:anywhere}
+.fdock-status:empty{display:none}
+
+/* inline forms: a question in place of a browser dialog */
+.fdock-slot:empty{display:none}
+.fdock-form{display:flex;flex-direction:column;gap:6px;padding:8px;border-bottom:1px solid var(--border);background:var(--surface-1)}
+.fdock-form input{width:100%;min-width:0;padding:5px 8px;background:var(--bg);border:1px solid var(--border-strong);border-radius:6px;font-family:var(--mono)}
+.fdock-form-row{display:flex;gap:6px;flex-wrap:wrap}
+.fdock-form button{min-height:28px;padding:3px 10px;background:var(--surface-2);border:1px solid var(--border-strong);border-radius:6px;cursor:pointer}
+.fdock-form button:hover{background:var(--surface-3,var(--surface-2))}
+.fdock-form .fdock-primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.fdock-form .fdock-danger{background:var(--danger-solid);border-color:var(--danger-solid);color:#fff}
+.fdock-hint{color:var(--text);overflow-wrap:anywhere}
+
+/* no session */
+.fdock-empty{display:none;flex-direction:column;gap:4px;padding:24px 16px;text-align:center;color:var(--faint)}
+.fdock-panel.is-empty .fdock-empty{display:flex}
+.fdock-panel.is-empty .fdock-tree,.fdock-panel.is-empty .fdock-bar,.fdock-panel.is-empty .fdock-status{display:none}
+.fdock-busy .fdock-tree{opacity:.7}
+.fdock-backdrop{display:none}
+
+/* the header entry exists for the phone layout only */
+.th-actions>button.th-files-dock{display:none}
+.th-files-dock svg{width:15px;height:15px}
+
+/* ---- phone: a drawer from the right, opened from the header menu ---- */
+.mobile-ui .main{overflow:clip}
+.mobile-ui .th-actions>button.th-files-dock{display:flex}
+.mobile-ui .files-dock,.mobile-ui .files-dock.is-collapsed{position:absolute;top:0;bottom:0;right:0;left:auto;z-index:80;flex:none;width:min(360px,92vw);visibility:hidden;transform:translateX(101%);transition:transform .18s,visibility .18s;box-shadow:-8px 0 24px var(--shadow);padding-top:env(safe-area-inset-top)}
+.mobile-ui .files-dock.is-drawer-open{visibility:visible;transform:none}
+.mobile-ui .fdock-backdrop{position:absolute;inset:0;z-index:75;border:0;background:#0008}
+.mobile-ui .fdock-backdrop:not([hidden]){display:block}
+.mobile-ui .fdock-handle,.mobile-ui .fdock-strip{display:none}
+.mobile-ui .fdock-head{height:50px;flex-basis:50px}
+.mobile-ui .fdock-btn{width:44px;height:44px}
+.mobile-ui .files-dock{--fdock-row:44px}
+.mobile-ui .fdock-note{line-height:44px}
+.mobile-ui .fdock-form input{font-size:16px;min-height:44px}
+.mobile-ui .fdock-form button{min-height:44px}
+body.files-drawer-open .fork-mobile-nav{visibility:hidden}

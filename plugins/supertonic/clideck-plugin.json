@@ -109,7 +109,7 @@
       "label": "Text normalization",
       "type": "select",
       "default": "english",
-      "description": "Expand technical symbols, acronyms, units, and lettered lists before speaking.",
+      "description": "Expand technical symbols, acronyms, units, and lettered lists before speaking. Off keeps the original wording but still removes Markdown markup such as headings, emphasis and link targets.",
       "options": [
         { "value": "english", "label": "English technical" },
         { "value": "off", "label": "Off / original text" }

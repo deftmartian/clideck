@@ -34,7 +34,7 @@ test('official asset selection covers Intel and ARM Macs and Ubuntu; old macOS f
 });
 
 test('existing system or chosen gog is reused without download, even on an unsupported installer platform', async t => {
-  const f = fixture(t), installer = createInstaller({ ...f.options, platform: 'win32', locate: async path => path || '/existing/gog' });
+  const f = fixture(t), installer = createInstaller({ ...f.options, platform: 'win32', locate: async path => path || '/existing/gog', versionOf: async () => `v${VERSION}` });
   t.after(() => installer.close());
   assert.equal(await installer.ensure(), '/existing/gog'); assert.equal(installer.snapshot().source, 'system');
   assert.equal(await installer.ensure('/chosen/gog'), '/chosen/gog'); assert.equal(installer.snapshot().source, 'custom');
@@ -118,4 +118,31 @@ test('plugin status automatically installs a missing dependency and keeps the ca
   const state = JSON.parse(result.stdout); assert.equal(state.executable, f.installed); assert.equal(state.available, true);
   assert.equal(state.installation.source, 'managed'); assert.equal(f.calls.length, 1);
   assert(broadcasts.some(event => event.event === 'install-progress' && event.data.state === 'downloading'));
+});
+
+test('a system gog of another version is ignored for the verified managed copy; a chosen one is refused', async t => {
+  const f = fixture(t);
+  const installer = createInstaller({ ...f.options, locate: async path => path || '/usr/bin/gog', versionOf: async () => 'v9.9.9' });
+  t.after(() => installer.close());
+  assert.equal(await installer.ensure(), f.installed, 'the PATH gog is not used');
+  assert.equal(installer.snapshot().source, 'managed');
+  await assert.rejects(installer.ensure('/chosen/gog'), /reports v9\.9\.9.*checked against v/);
+  assert.equal(f.calls.length, 1, 'refusing a chosen gog downloads nothing');
+  const same = createInstaller({ ...f.options, locate: async () => '/usr/bin/gog', versionOf: async () => `v${VERSION}` });
+  t.after(() => same.close());
+  assert.equal(await same.ensure(), '/usr/bin/gog', 'the pinned version on PATH is used');
+});
+
+test('the skipped gog is named in the install error, and its version is probed once per file', async t => {
+  const f = fixture(t);
+  const bin = join(f.root, 'gog-elsewhere'); fs.writeFileSync(bin, '#!/bin/sh\n', { mode: 0o700 });
+  let probes = 0;
+  const failing = createInstaller({ ...f.options, platform: 'win32', locate: async () => bin, versionOf: async () => { probes++; return 'v9.9.9'; }, build: undefined });
+  t.after(() => failing.close());
+  await assert.rejects(failing.ensure(), error => /supports macOS and Ubuntu/.test(error.message) && error.message.includes(`Found gog v9.9.9 at ${bin}`) && /needs v/.test(error.message));
+  await assert.rejects(failing.ensure());
+  assert.equal(probes, 1, 'the same unchanged file is not probed again');
+  fs.writeFileSync(bin, '#!/bin/sh\n# changed\n', { mode: 0o700 });
+  await assert.rejects(failing.ensure());
+  assert.equal(probes, 2, 'a changed file is probed again');
 });

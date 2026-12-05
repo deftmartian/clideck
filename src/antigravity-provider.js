@@ -1,5 +1,5 @@
 const screen = require('./claude-screen');
-const { parseCommand } = require('./custom-command');
+const { hasFlag } = require('./custom-command');
 const { ensureAntigravityHooks } = require('./fork/antigravity-hooks');
 
 let warned = false;   // one warning per engine run, not per launch
@@ -34,8 +34,7 @@ const antigravityProvider = {
 
 // A launcher that already picks a conversation (-c, -r, --continue, --conversation, --resume) keeps its own choice.
 function selectsConversation(command, extraArgs = []) {
-  return [...parseCommand(command), ...extraArgs].some((arg) => typeof arg === 'string'
-    && /^(?:--(?:continue|conversation|resume)(?:=|$)|-[cr]$)/.test(arg));
+  return hasFlag(command, extraArgs, /^(?:--(?:continue|conversation|resume)(?:=|$)|-[cr]$)/);
 }
 
 module.exports = { antigravityProvider };

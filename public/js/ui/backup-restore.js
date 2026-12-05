@@ -5,7 +5,10 @@ import { send } from "../ws.js";
 import { toast } from "./toast.js";
 import { reloadApp } from "../fork-reload.js";   // fork: reload without the unload prompt
 
-const KEYS = { "clideck.ctrlVPaste": "behavior", "clideck.trimCopyShortcut": "behavior", "clideck.theme": "appearance", "clideck.sidebarW": "appearance", "clideck.collapsed": "appearance", "clideck.mru-provider": "agents" };
+const KEYS = { "clideck.ctrlVPaste": "behavior", "clideck.trimCopyShortcut": "behavior", "clideck.theme": "appearance", "clideck.sidebarW": "appearance", "clideck.collapsed": "appearance", "clideck.mru-provider": "agents",
+  // Fork and later-upstream preferences. Per-session tab-group layouts are left out: they name documents, which a restore does not bring back.
+  "clideck.previewPlacement": "appearance", "clideck.codeWrap": "appearance", "clideck.changesMode": "appearance", "clideck.changesWrap": "appearance", "clideck.filesDock.hidden": "appearance",
+  "clideck.readAlong": "behavior", "clideck.tasks.sort": "behavior" };
 const pickerKey = /^clideck\.picker\.[a-z][a-z0-9-]{0,62}\.[a-z][a-z0-9-]{0,62}\.recent$/;
 const sectionFor = (key) => KEYS[key] || (pickerKey.test(key) ? "plugins" : null);
 let active = null, transferBusy = false;

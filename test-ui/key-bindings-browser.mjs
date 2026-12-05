@@ -1,5 +1,5 @@
 // Browser lane — keyboard and mouse handling (fork). Real Chromium/Firefox against a real engine:
-//  - Ctrl+Shift+C copies the terminal selection and is cancelled; Ctrl+C copies once, then is ^C
+//  - Ctrl+Shift+C copies the terminal selection and is cancelled; Ctrl+C copies once, then is ^C (agent terminal and side shell)
 //  - a second Ctrl+F in the search bar closes it and sends ^F to the program
 //  - the remappable Trim & Copy chord (the old bare F8 no longer does it)
 //  - a held Ctrl+F opens the search bar once and sends nothing
@@ -8,16 +8,11 @@
 //    draft is untouched; typing keys never reach it
 //  - middle-click closes a document tab and leaves the terminal alone
 //  - the page asks before it unloads while a session is live
+import { chromium, firefox, launchBrowser, HeadlessServer, ONBOARDED, assertBundleServed } from './browser-harness.mjs';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createRequire } from 'node:module';
-import { chromium, firefox } from 'playwright-core';
-const browserType = process.env.BROWSER === 'firefox' ? firefox : chromium;
-const require = createRequire(import.meta.url);
-const root = process.env.CLIDECK_PACKAGE_ROOT || join(import.meta.dirname, '..');
-const { HeadlessServer } = require(join(root, 'src/server'));
 const dir = mkdtempSync(join(tmpdir(), 'clideck-keys-'));
 const work = join(dir, 'work'), stub = join(dir, 'stub-plugins', 'smart-dictation');
 mkdirSync(work); mkdirSync(stub, { recursive: true });
@@ -43,8 +38,9 @@ const server = new HeadlessServer({ port: 0, dataDir: join(dir, 'data'), cwd: wo
 let browser;
 const settle = (ms = 400) => new Promise((resolve) => setTimeout(resolve, ms));
 try {
-  server.configStore.update({ onboarding: { completed: true, seenTips: ['about-me', 'guided-tour'] } });
+  server.configStore.update(ONBOARDED);
   const { httpUrl } = await server.listen();
+  await assertBundleServed(httpUrl);
   // The program prints what it receives, so a ^C or ^F that reaches it is visible on screen.
   const fixture = "process.stdin.setRawMode(true);process.stdin.resume();process.stdout.write('SELECT_ME ready\\r\\n');process.stdin.on('data',d=>process.stdout.write('GOT:'+[...d].join(',')+'\\r\\n'))";
   const session = server.startSession({ provider: { id: 'fixture-agent', supportsAsk: false, statusFromActivity: true, activityIdleMs: 30,
@@ -54,7 +50,7 @@ try {
     assert.equal(response.status, 200, `show ${name}`);
   };
 
-  browser = await browserType.launch({ headless: true, ...(browserType === chromium ? { args: ['--no-sandbox', '--disable-features=LocalNetworkAccessChecks'] } : {}) });
+  browser = await launchBrowser({ args: ['--disable-features=LocalNetworkAccessChecks'] });
   const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
   // Record copies instead of touching the real clipboard, and what each keydown's default was by the time it reached the window.
   await context.addInitScript(() => {
@@ -174,6 +170,18 @@ try {
   await page.keyboard.press('Control+f');
   await page.locator('.side-term .term-search').waitFor({ state: 'visible' });
   await page.keyboard.press('Escape');
+  // Copy chords in a side shell, in a real browser: Ctrl+Shift+C copies and is cancelled, Ctrl+C copies and clears.
+  await page.mouse.click(sideBox.x + 30, sideBox.y + 10);
+  await page.evaluate(() => window.__terms[1].selectAll());
+  const copiedBefore = (await copied()).length;
+  await page.keyboard.press('Control+Shift+C');
+  await settle(300);
+  assert.equal((await copied()).length, copiedBefore + 1, 'Ctrl+Shift+C copies from a side shell');
+  assert.equal((await lastKey('KeyC')).prevented, true, 'and the DevTools picker is cancelled there too');
+  assert.equal(await page.evaluate(() => window.__terms[1].hasSelection()), true, 'Ctrl+Shift+C keeps the selection');
+  await page.keyboard.press('Control+C');
+  await page.waitForFunction(() => !window.__terms[1].hasSelection(), null, { timeout: 5000 });
+  assert.equal((await copied()).length, copiedBefore + 2, 'Ctrl+C copies once and clears the selection');
 
   // ── middle-click closes a tab; the terminal is not a tab ─────────────────────────
   await show('notes.txt');

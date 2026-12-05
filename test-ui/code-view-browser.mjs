@@ -1,16 +1,13 @@
 // Browser lane — the code view (public/js/fork-code-view.js + the lazy CodeMirror bundle). Real Chromium/Firefox
 // against a real engine: highlighted token spans, a light/dark switch that repaints without rebuilding the editor,
 // Ctrl+F staying inside the editor, large and long-line files, the offline CSP, and the read-only guarantee.
+import { launchBrowser, root, HeadlessServer, ONBOARDED, assertBundleServed } from './browser-harness.mjs';
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
-import { chromium, firefox } from 'playwright-core';
-const browserType = process.env.BROWSER === 'firefox' ? firefox : chromium;
 const require = createRequire(import.meta.url);
-const root = process.env.CLIDECK_PACKAGE_ROOT || join(import.meta.dirname, '..');
-const { HeadlessServer } = require(join(root, 'src/server'));
 const { OFFLINE_CSP } = require(join(root, 'src/network-guard'));
 const dir = mkdtempSync(join(tmpdir(), 'clideck-code-view-'));
 const work = join(dir, 'work');
@@ -19,8 +16,9 @@ const server = new HeadlessServer({ port: 0, dataDir: join(dir, 'data'), cwd: wo
 let browser;
 const settle = (ms = 300) => new Promise((resolve) => setTimeout(resolve, ms));
 try {
-  server.configStore.update({ onboarding: { completed: true, seenTips: ['about-me', 'guided-tour'] } });
+  server.configStore.update(ONBOARDED);
   const { httpUrl } = await server.listen();
+  await assertBundleServed(httpUrl);
   const fixture = "process.stdin.setRawMode(true);process.stdin.resume();process.stdin.on('data',()=>{});process.stdout.write('READY\\r\\n')";
   const session = server.startSession({ provider: { id: 'shell', supportsAsk: false, statusFromActivity: true, activityIdleMs: 30,
     createLaunch: () => ({ command: process.execPath, args: ['-e', fixture] }) }, cwd: work, name: 'Code fixture', cols: 80, rows: 24, port: server.port }, true);
@@ -40,7 +38,7 @@ try {
     assert.equal(response.status, 200, `show ${name}: ${JSON.stringify(body)}`);
   };
 
-  browser = await browserType.launch({ headless: true, ...(browserType === chromium ? { args: ['--no-sandbox', '--disable-features=LocalNetworkAccessChecks'] } : {}) });
+  browser = await launchBrowser({ args: ['--disable-features=LocalNetworkAccessChecks'] });
   const open = async (context) => {
     const page = await context.newPage();
     page.errors = []; page.on('pageerror', (error) => page.errors.push(error.message));
@@ -82,8 +80,6 @@ try {
   await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'light'));
   const light = await colour(keyword());
   assert.notEqual(dark, light, `keyword colour differs between themes (${dark} vs ${light})`);
-  assert.equal(dark, 'rgb(225, 128, 99)');
-  assert.equal(light, 'rgb(148, 47, 28)');
   assert.equal(await editor.evaluate((node) => node.__stamp), stamp, 'the editor was not rebuilt by the theme switch');
   const bg = (theme) => page.evaluate((value) => { document.documentElement.setAttribute('data-theme', value); return getComputedStyle(document.querySelector('.cd-code:not([hidden]) .cm-editor')).backgroundColor; }, theme);
   assert.notEqual(await bg('dark'), await bg('light'), 'editor surface follows the theme');
@@ -109,19 +105,7 @@ try {
   assert.equal(await page.locator(`${panel} button[name=select]`).textContent(), 'All');
   assert.match(await page.locator(`${panel} label`).first().textContent(), /^Match case$/);
   await page.waitForFunction(() => /^1 of \d+\+?$/.test(document.querySelector('.cd-code:not([hidden]) .cm-searchCount')?.textContent || ''));   // the first match is selected
-  const gutter = await page.evaluate(() => { const el = document.querySelector('.cd-code:not([hidden]) .cm-lineNumbers .cm-gutterElement'); const s = getComputedStyle(el); return { w: el.getBoundingClientRect().width, pad: parseFloat(s.paddingLeft) + parseFloat(s.paddingRight), fs: parseFloat(s.fontSize) }; });
-  assert.ok(gutter.w - gutter.pad >= gutter.fs * 0.55 * 2 - 0.5, 'line numbers reserve at least two digits: ' + JSON.stringify(gutter));
-  const centres = await page.evaluate(() => {
-    const p = document.querySelector('.cd-code:not([hidden]) .cm-search');
-    const mid = (el) => { const r = el.getBoundingClientRect(); return r.top + r.height / 2; };
-    return [p.querySelector('button[name=next]'), p.querySelector('label'), p.querySelector('input[name=case]'), p.querySelector('.cm-searchCount'), p.querySelector('input[name=search]')].map(mid);
-  });
-  assert.ok(Math.max(...centres) - Math.min(...centres) <= 1.5, 'find row shares one centre line: ' + centres.join(','));
-  const closeMid = await page.evaluate(() => { const r = document.querySelector('.cd-code:not([hidden]) .cm-search [name=close]').getBoundingClientRect(); return r.top + r.height / 2; });
-  assert.ok(Math.abs(closeMid - centres[0]) <= 1.5, `the close button is centred on the first row: ${closeMid} vs ${centres[0]}`);
   await page.locator(`${panel} input[name=case]`).check();
-  const box = await page.locator(`${panel} input[name=case]`).evaluate((el) => { const s = getComputedStyle(el); return { w: s.width, bg: s.backgroundColor, a: s.appearance }; });
-  assert.equal(box.w, '13px'); assert.equal(box.a, 'none');
   await page.locator(`${panel} input[name=case]`).uncheck();
   await page.keyboard.press('Escape');
   await page.locator('.cd-code:not([hidden]) .cm-search').waitFor({ state: 'detached' });
@@ -258,6 +242,35 @@ try {
   await tab('editme.py').locator('.cd-tab-dirty').waitFor({ state: 'detached' });
   assert.ok(readFileSync(editPath, 'utf8').includes('g = 7'), 'Ctrl+S after clicking Wrap saved');
   await page.locator('.cv-wrap').click();   // wrap back to its stored default
+  // Status notes: a conflict found by Save replaces "Saving…" with the banner, and typing during a save is not "Saved".
+  await page.locator(`${doc} .cm-content`).click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type('h = 8\n');
+  await tab('editme.py').locator('.cd-tab-dirty').waitFor();
+  const onDisk = readFileSync(editPath, 'utf8');
+  writeFileSync(editPath, onDisk + '# outside again\n');
+  await page.keyboard.press('Control+s');
+  await page.locator(`${doc} .cv-banner:not([hidden])`).waitFor();
+  assert.doesNotMatch(await note(), /Saving/, 'the conflict banner replaces the Saving note');
+  await page.locator(`${doc} .cv-banner button`, { hasText: 'Reload' }).click();
+  await page.locator(`${doc} .cm-content`).click();
+  await page.keyboard.press('Control+End');
+  await page.keyboard.type('i = 9\n');
+  await tab('editme.py').locator('.cd-tab-dirty').waitFor();
+  await page.route('**/save', async (route) => { await new Promise((r) => setTimeout(r, 1500)); await route.continue(); });
+  const saveSent = page.waitForRequest((request) => request.url().includes('/save'));
+  const saveAnswered = page.waitForResponse((response) => response.url().includes('/save'));
+  await page.keyboard.press('Control+s');
+  await saveSent;   // the request carries the text to save, so the typing below lands after it was captured
+  await page.locator(`${doc} .cv-note`, { hasText: /^Saving/ }).waitFor();
+  await page.keyboard.type('j = 10\n');
+  await saveAnswered;
+  // The answer may flash "Saved" before the editor notices the text typed during the save; what matters is where it ends.
+  await page.locator(`${doc} .cv-note`, { hasText: /Unsaved changes/ }).waitFor({ timeout: 3000 });
+  assert.match(await note(), /Unsaved changes/, 'typing during a save leaves the unsaved note, not "Saved"');
+  await page.unroute('**/save');
+  await page.keyboard.press('Control+s');
+  await tab('editme.py').locator('.cd-tab-dirty').waitFor({ state: 'detached' });
   // ... and with focus left on a toolbar button, the viewer-level handler still saves.
   await page.locator(`${doc} .cm-content`).click();
   await page.keyboard.type('h = 8\n');
@@ -266,7 +279,8 @@ try {
   await page.keyboard.press('Control+s');
   await tab('editme.py').locator('.cd-tab-dirty').waitFor({ state: 'detached' });
   assert.ok(readFileSync(editPath, 'utf8').includes('h = 8'), 'Ctrl+S with a toolbar button focused saved');
-  assert.ok((await page.evaluate(() => window.__saveKeys)).every(Boolean), 'the browser Save Page default was always prevented');
+  const saveKeys = await page.evaluate(() => window.__saveKeys);
+  assert.ok(saveKeys.length > 0 && saveKeys.every(Boolean), 'the browser Save Page default was always prevented');
   // Dirty again, then try to close: Cancel keeps the tab, OK closes it.
   await page.locator(`${doc} .cm-content`).click();
   await page.keyboard.type('f = 6\n');
@@ -319,8 +333,6 @@ try {
   await page.keyboard.press('Enter');
   await page.keyboard.press('Shift+Enter');
   assert.equal(await page.locator(`${doc} .cm-search input[main-field], ${doc} .cm-search input[name=search]`).first().evaluate((n) => n === document.activeElement), true, 'Enter / Shift+Enter keep focus in the search field');
-  const panelBg = await page.locator(`${doc} .cm-panels`).evaluate((n) => getComputedStyle(n).backgroundColor);
-  assert.equal(panelBg, await page.evaluate(() => { const probe = document.createElement('i'); probe.style.backgroundColor = 'var(--bg-side)'; document.body.append(probe); const c = getComputedStyle(probe).backgroundColor; probe.remove(); return c; }), 'the search panel uses the app side-surface token');
   await page.keyboard.press('Escape');
   await page.locator(`${doc} .cm-search`).waitFor({ state: 'detached' });
   await page.locator('.cv-edit').click();

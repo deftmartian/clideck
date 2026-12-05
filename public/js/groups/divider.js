@@ -1,24 +1,25 @@
 // Tab-group dividers: ghost-line pointer drag (applies on release), double-click equalise, keyboard nudge.
 import { h } from "../util.js";
 import { DIVIDER_PX, MIN_DRAG_PX, attached } from "./model.js";
-
-let activeDrag = null;
-
-export function cancelDividerDrag() {
-  const drag = activeDrag;
-  if (!drag) return;
-  activeDrag = null;
-  drag.detach();
-  drag.el.classList.remove("dragging");
-  drag.ghost.remove();
-  try { drag.el.releasePointerCapture?.(drag.pointerId); } catch {}
-}
-
-export function cancelDividerDragIfDetached() {
-  if (activeDrag && !attached(activeDrag.el)) cancelDividerDrag();
-}
+import { trackPointer } from "./pointer.js";
 
 export function createDividerController(ctx) {
+  let activeDrag = null;
+
+  function cancelDividerDrag() {
+    const drag = activeDrag;
+    if (!drag) return;
+    activeDrag = null;
+    drag.detach();
+    drag.el.classList.remove("dragging");
+    drag.ghost.remove();
+    try { drag.el.releasePointerCapture?.(drag.pointerId); } catch {}
+  }
+
+  function cancelDividerDragIfDetached() {
+    if (activeDrag && !attached(activeDrag.el)) cancelDividerDrag();
+  }
+
   const sizeOf = (entry, d) => ctx.view()[d].groups.reduce((sum, g) => sum + entry.groups[g].size, 0);
 
   function resizePair(entry, d, wanted) {
@@ -68,10 +69,8 @@ export function createDividerController(ctx) {
     try { el.setPointerCapture?.(pointerId); } catch {}
     el.classList.add("dragging");
 
-    let lastMove = null;
     const move = (ev) => {
-      if (ev === lastMove || ev.pointerId !== pointerId) return;
-      lastMove = ev;
+      if (ev.pointerId !== pointerId) return;
       if (!attached(el)) { cancelDividerDrag(); return; }
       x = clampX(ev.clientX);
       paint();
@@ -91,20 +90,8 @@ export function createDividerController(ctx) {
     const key = (ev) => {
       if (ev.key === "Escape") { ev.preventDefault?.(); ev.stopPropagation?.(); cancelDividerDrag(); }
     };
-    const drag = {
-      el, ghost, pointerId,
-      detach() {
-        el.removeEventListener("pointermove", move); el.removeEventListener("pointerup", up); el.removeEventListener("pointercancel", cancel);
-        el.removeEventListener("lostpointercapture", lost);
-        window.removeEventListener("pointermove", move, true); window.removeEventListener("pointerup", up, true); window.removeEventListener("pointercancel", cancel, true);
-        window.removeEventListener("blur", lost); window.removeEventListener("keydown", key, true);
-      },
-    };
+    const drag = { el, ghost, pointerId, detach: trackPointer(el, { move, up, cancel, lost, key }) };
     activeDrag = drag;
-    el.addEventListener("pointermove", move); el.addEventListener("pointerup", up); el.addEventListener("pointercancel", cancel);
-    el.addEventListener("lostpointercapture", lost);
-    window.addEventListener("pointermove", move, true); window.addEventListener("pointerup", up, true); window.addEventListener("pointercancel", cancel, true);
-    window.addEventListener("blur", lost); window.addEventListener("keydown", key, true);
   }
 
   function makeDivider() {
@@ -123,5 +110,5 @@ export function createDividerController(ctx) {
     return el;
   }
 
-  return { makeDivider, resizePair, equalise, cancelDividerDrag, cancelDividerDragIfDetached };
+  return { makeDivider, cancelDividerDrag, cancelDividerDragIfDetached };
 }

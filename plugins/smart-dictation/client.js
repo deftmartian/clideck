@@ -159,7 +159,10 @@ export async function activate(api) {
   cleanups.push(api.onSettingsChange((next) => bindShortcut(api, next.values.shortcut)));
   cleanups.push(api.onMicrophoneData(acceptChunk));
   cleanups.push(api.onMicrophoneState((value) => {
-    if (value?.state === 'ended' && state !== 'off' && state !== 'finishing' && state !== 'error') deactivate();
+    if (value?.state !== 'ended') return;
+    // A microphone that ends mid-dictation (headset unplugged) must not throw the draft away.
+    if (state === 'dictating') { send('cancel'); showError('The microphone disconnected. You can still paste the text shown.'); }
+    else if (state === 'loading') deactivate();
   }));
   cleanups.push(api.onTerminalCompositionAction((value) => {
     if (value?.sessionId !== sessionId) return;

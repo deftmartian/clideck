@@ -1,8 +1,17 @@
 # clideck
 
+> **This is a local fork of CliDeck 2.7.0 (`2.7.0-fork.N`), not the npm package.**
+> `npm install -g clideck` installs upstream and replaces the fork. Run the fork
+> from a checkout (`npm ci`, `npm run build:client`, `npm start`) or an installed
+> tarball, and update it by hand. [LOCAL-MAINTENANCE.md](LOCAL-MAINTENANCE.md)
+> is the authority for install, update, development and what differs from
+> upstream (Grok and Antigravity providers, a Files dock, Changes view and code
+> view, side shells, a client build step). The text below describes upstream
+> unless it says otherwise.
+
 A local workspace for CLI agents.
 
-Run Claude Code, Codex, Gemini CLI, OpenCode, Pi, and shell sessions in one browser
+Run Claude Code, Codex, Gemini CLI, OpenCode, Pi, Grok, Antigravity, and shell sessions in one browser
 window. Group them into projects, follow their progress, and pick up conversations
 where you left off. Each session is the agent's actual terminal, with its own
 tools, configuration, and account. Agents can open their work directly in CliDeck
@@ -19,12 +28,15 @@ for you to review as they go.
 Requires **Node.js 22.12+** and an installed agent CLI.
 
 ```sh
-npm install -g clideck@2
-clideck
+git clone <this repository> && cd clideck
+npm ci
+npm run build:client   # the browser client exists only after a build
+npm start
 ```
 
 Open **http://127.0.0.1:4000**, create a project, and add sessions. Mix providers
-as needed. You can also run `npx clideck@2`.
+as needed. (`npm install -g clideck@2` and `npx clideck@2` install upstream, not
+this fork.)
 
 ## Working with sessions
 
@@ -217,12 +229,13 @@ clideck --help
 `CLIDECK_PORT` or `PORT` also sets the port. CliDeck binds to localhost and stores
 its data in `~/.clideck-next` by default. Agent CLIs use their own network connections.
 
-For development: `npm ci`, `npm test`, then `npm start`.
+For development: `npm ci`, `npm run build:client`, `npm test` (the hermetic entry
+point; plain `node --test` is not), then `npm start`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Coming from v1
 
-The latest v2 imports legacy sessions, projects, and saved prompts automatically.
-Read [the upgrade notes](UPGRADING.md) before updating; see
+Upstream v2 imports legacy sessions, projects, and saved prompts automatically; this
+fork removed the import. Read [the upgrade notes](UPGRADING.md) before updating; see
 [session backup and recovery](SESSION-BACKUP.md) for restoring saved work.
 
 Autopilot was removed because agents already have sub-agents; mobile control was

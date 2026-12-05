@@ -79,7 +79,7 @@ workers[0].emit({ type: "request", method: "get-viewer-text", requestId: "viewer
 await tick();
 ok("a click request for A cannot read B after the active tab changes", workers[0].sent.some((message) => message.type === "response" && message.requestId === "viewer-stale" && message.success && message.value === ""));
 
-// Wiring only — the anchor itself needs real cells and is gated in parity/probes/cdp-gate-readalong.cjs.
+// Wiring only: the anchor itself needs real cells and a real browser, so it is not covered here.
 // With no terminal there is no selection, and the host answers with null rather than a half-built snapshot.
 workers[0].emit({ type: "request", method: "get-terminal-selection-snapshot", requestId: "selection-snapshot" }); await tick();
 ok("a selection snapshot request is answered by the host, and is null when nothing is selected",
@@ -193,6 +193,16 @@ await tick();
 workers[1].emit({ type: "register-viewer", registrationId: "preview", definition: { id: "preview", kind: "safe-client/preview", title: "Preview", src: "/plugins/safe-client/public/viewer.html" } });
 await tick();
 ok("re-enable rebuilds the preserved asset in its viewer", [...document.querySelectorAll(".cd-tab")].some((tab) => tab.textContent.includes("Preview asset")) && !!document.querySelector("iframe.plugin-viewer"));
+
+// ── a register-action message without a definition id is refused, not thrown at the host ──
+{
+  const live = workers[workers.length - 1]; live.emit({ type: "ready" });
+  let threw = false;
+  try { live.emit({ type: "register-action" }); live.emit({ type: "register-action", definition: {} }); live.emit({ type: "register-action", definition: { id: 7 } }); } catch { threw = true; }
+  await tick();
+  ok("register-action with no usable definition id does not throw", !threw);
+  ok("and the plugin is told why", /needs a definition with an id/.test(pluginClientError("safe-client")));
+}
 
 if (checks.some(([, pass]) => !pass)) process.exitCode = 1;
 else console.log(`\n${checks.length}/${checks.length} plugin host checks passed`);

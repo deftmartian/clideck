@@ -1,6 +1,6 @@
 // Connection presentation only. ws.js owns every retry and the active socket.
 import { reloadApp } from "./fork-reload.js";   // fork: reload without the unload prompt
-export const FORK_PROTOCOL = 'fork-v6';
+import { FORK_PROTOCOL } from './terminal-shared.js';
 let banner;
 let shown = '';
 export function connectionStatus(state, retry) {
@@ -8,9 +8,12 @@ export function connectionStatus(state, retry) {
     banner = document.createElement('aside'); banner.className = 'connection-status';
     banner.setAttribute('role','status'); document.body.appendChild(banner);
   }
-  banner.hidden = state === 'connected';
+  // 'stale' is the engine banner's to explain (sidebar.js); this one stays out of its way.
+  banner.hidden = state === 'connected' || state === 'stale';
   // Each retry reports 'connecting'; keep a diagnosis (and the focused button) on screen instead of flickering.
-  if (state === 'connecting' && shown && shown !== 'connecting' && shown !== 'connected') return;
+  // 'offline' is no diagnosis once the browser says it is online again: the retry is under way.
+  const diagnosed = shown && shown !== 'connecting' && shown !== 'connected' && !(shown === 'offline' && navigator.onLine !== false);
+  if (state === 'connecting' && diagnosed) return;
   if (state === shown) return;
   shown = state;
   if (banner.hidden) return;

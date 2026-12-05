@@ -94,7 +94,7 @@ export function initMonitors() {
     const list = h("div", "mon-list"); list.setAttribute("role", "list");
     const state = h("div", "tasks-state"); state.setAttribute("role", "status");
     scroll.append(list, state);
-    const foot = h("footer", "tasks-foot"); foot.append(text("p", "", "Monitors run while CliDeck is running and this Mac is awake. Agents add them from the terminal."));
+    const foot = h("footer", "tasks-foot"); foot.append(text("p", "", "Monitors run while CliDeck is running and the computer it runs on is awake. Agents add them from the terminal."));
     dialog.append(head, toolbar, offlineNote, notice, scroll, foot); overlay.append(dialog); document.body.append(overlay);
 
     const showNotice = (value) => { notice.textContent = value; notice.hidden = !value; };

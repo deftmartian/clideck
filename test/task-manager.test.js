@@ -146,3 +146,19 @@ test('new descendants between stop verifications cause refusal, not an incomplet
   const target = (await f.manager.snapshot()).processes.find(p => p.pid === 21);
   await assert.rejects(f.manager.stop(target.token), /tree changed/); assert.deepEqual(f.signals, []);
 });
+
+test('snapshot rows carry the program and an argument count, never the arguments; the full line is fetched per token (fork)', async () => {
+  const f = fixture();
+  f.rows([p(10, 1), p(21, 10, { command: 'curl -H "Authorization: Bearer SEKRET123" https://x.example/?k=1' }),
+    p(22, 10, { command: '/Applications/My App.app/Contents/MacOS/My App --flag' }), p(23, 10, { command: 'sleep' })]);
+  const rows = (await f.manager.snapshot()).processes;
+  const curl = rows.find(r => r.pid === 21), app = rows.find(r => r.pid === 22), bare = rows.find(r => r.pid === 23);
+  assert.deepEqual([curl.command, curl.argc], ['curl', 5]);   // ps joins the arguments, so the count is of words
+  assert.deepEqual([app.command, app.argc], ['/Applications/My App.app/Contents/MacOS/My', 2]);
+  assert.deepEqual([bare.command, bare.argc], ['sleep', 0]);
+  assert.equal(JSON.stringify(rows).includes('SEKRET123'), false);
+  const full = f.manager.commandLine(curl.token).command;
+  assert.equal(full.includes('SEKRET123'), false);
+  assert.match(full, /Authorization: \[redacted\]/);
+  assert.throws(() => f.manager.commandLine('made-up'), /expired/);
+});

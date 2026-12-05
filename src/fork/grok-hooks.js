@@ -1,8 +1,10 @@
-const { randomUUID } = require('crypto');
-const { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } = require('fs');
-const { dirname, join } = require('path');
+const { existsSync, readFileSync } = require('fs');
+const { join } = require('path');
+const { writeAtomicJson } = require('./atomic-json');
 
-// Stop is on the turn path: the helper must exit 0. Grok exit 2 blocks the stop.
+// Grok runs the shared env-driven hook helper (src/codex-hook.js), exactly as Antigravity does: the helper posts to
+// /hooks/<session>/<route> with the launch's CLIDECK_HOOK_TOKEN, and exits 0 silently outside a CliDeck session.
+// Stop is on the turn path, so the helper must exit 0: Grok exit 2 blocks the stop.
 // Notification is only the idle_prompt backstop, not every notification.
 const EVENTS = {
   UserPromptSubmit: 'start',
@@ -14,6 +16,10 @@ const EVENTS = {
   Notification: 'idle',
   PreToolUse: 'menu',
 };
+const HELPER = 'codex-hook.js';
+const PROVIDER = 'grok';   // third argument: the helper sends it as X-Clideck-Provider
+// Earlier fork releases ran their own helper (bin/grok-hook.js, route /hook/grok/*); install() replaces those entries.
+const OWN_COMMAND = /grok-hook\.js|codex-hook\.js/;
 
 function configPath(configRoot) {
   return join(configRoot, 'hooks', 'clideck.json');
@@ -28,25 +34,13 @@ function extractQuotedPath(command, needle) {
   return '';
 }
 
+// The words after the quoted helper path, for example ['stop'].
 function parseHookSuffix(command, helperPath) {
   const normalizedCommand = String(command || '').replace(/\\/g, '/');
   const normalizedPath = helperPath.replace(/\\/g, '/');
   const quotedIdx = normalizedCommand.indexOf(`"${normalizedPath}"`);
   if (quotedIdx < 0) return null;
   return normalizedCommand.slice(quotedIdx + normalizedPath.length + 2).trim().split(/\s+/).filter(Boolean);
-}
-
-function hasExistingHook(arr, port, route, matcher) {
-  return !!arr?.some(entry => {
-    if (matcher && entry.matcher !== matcher) return false;
-    return entry.hooks?.some(hook => {
-      if (!hook.command?.includes('grok-hook.js')) return false;
-      const helperPath = extractQuotedPath(hook.command, 'grok-hook.js');
-      if (!helperPath || !existsSync(helperPath)) return false;
-      const suffix = parseHookSuffix(hook.command, helperPath);
-      return Boolean(suffix && suffix[0] === String(port) && suffix[1] === route);
-    });
-  });
 }
 
 function readSettings(path) {
@@ -75,61 +69,41 @@ function probeSettings(path) {
   try { return readSettings(path); } catch { return {}; }
 }
 
-function healthy(configRoot, port) {
-  const hooks = probeSettings(configPath(configRoot)).hooks || {};
-  return Object.entries(EVENTS).every(([event, route]) => hasExistingHook(
-    hooks[event], port, route, event === 'Notification' ? 'idle_prompt' : '',
-  ));
-}
-
-function hasAny(configRoot) {
-  const hooks = probeSettings(configPath(configRoot)).hooks || {};
-  return Object.values(hooks).some(arr => arr?.some(entry => entry.hooks?.some(hook => {
-    if (!hook.command?.includes('grok-hook.js')) return false;
-    const helperPath = extractQuotedPath(hook.command, 'grok-hook.js');
-    return !!helperPath && existsSync(helperPath);
-  })));
-}
-
+// True when every event runs an existing helper with its route. The helper path may belong to another CliDeck
+// install, so only its existence is checked.
 function complete(configRoot) {
   const hooks = probeSettings(configPath(configRoot)).hooks || {};
   return Object.entries(EVENTS).every(([event, route]) => hooks[event]?.some(entry => {
     if (event === 'Notification' && entry.matcher !== 'idle_prompt') return false;
     return entry.hooks?.some(hook => {
-      const path = extractQuotedPath(hook.command, 'grok-hook.js');
+      const path = extractQuotedPath(hook.command, HELPER);
       const node = String(hook.command || '').match(/^"([^"]+)"/)?.[1];
       if (!path || !node || !existsSync(node) || !existsSync(path)) return false;
       const suffix = parseHookSuffix(hook.command, path);
-      return Boolean(suffix && /^\d+$/.test(suffix[0]) && suffix[1] === route);
+      return Boolean(suffix && suffix.length === 2 && suffix[0] === route && suffix[1] === PROVIDER);
     });
   }));
 }
 
-function writeAtomicJson(path, settings) {
-  mkdirSync(dirname(path), { recursive: true });
-  let mode = 0o600;
-  try { mode = statSync(path).mode & 0o777; } catch {}
-  const tempPath = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  writeFileSync(tempPath, JSON.stringify(settings, null, 2) + '\n', { mode });
-  try { chmodSync(tempPath, mode); } catch {}
-  renameSync(tempPath, path);
-}
-
 function withoutCliDeckHooks(entries) {
-  return (entries || []).map(entry => ({...entry,hooks:(entry.hooks || []).filter(hook =>
-    !hook.command?.includes('grok-hook.js') && !hook.url?.includes('/hook/grok/'))})).filter(entry => entry.hooks.length);
+  return (entries || [])
+    .map(entry => ({
+      ...entry,
+      hooks: (entry.hooks || []).filter(hook => !OWN_COMMAND.test(hook.command || '') && !hook.url?.includes('/hook/grok/')),
+    }))
+    .filter(entry => entry.hooks.length);
 }
 
-function install(configRoot, port, options = {}) {
+function install(configRoot, options = {}) {
   const path = configPath(configRoot);
   let settings;
   try { settings = readSettings(path); } catch (error) {
     return { success: false, message: `Cannot read ${path}: ${error.message}` };
   }
   const hooks = settings.hooks || {};
-  const helperPath = String(options.helperPath || join(__dirname, '../../bin/grok-hook.js')).replace(/\\/g, '/');
+  const helperPath = String(options.helperPath || join(__dirname, '..', HELPER)).replace(/\\/g, '/');
   const nodePath = String(options.nodePath || process.execPath).replace(/\\/g, '/');
-  const hookCmd = route => `"${nodePath}" "${helperPath}" ${port} ${route}`;
+  const hookCmd = route => `"${nodePath}" "${helperPath}" ${route} ${PROVIDER}`;
   const clideckHook = (event, route) => ({
     ...(event === 'Notification' ? { matcher: 'idle_prompt' } : {}),
     hooks: [{ type: 'command', command: hookCmd(route), timeout: 5 }],
@@ -142,38 +116,19 @@ function install(configRoot, port, options = {}) {
   const hooksAlready = Object.entries(EVENTS).every(([event, route]) => has(hooks[event], event, route));
   if (hooksAlready) return { success: true, message: 'Already configured' };
 
-  const stripOld = withoutCliDeckHooks;
   for (const [event, route] of Object.entries(EVENTS)) {
-    hooks[event] = stripOld(hooks[event]);
-    if (!has(hooks[event], event, route)) hooks[event] = [...hooks[event], clideckHook(event, route)];
+    hooks[event] = [...withoutCliDeckHooks(hooks[event]), clideckHook(event, route)];
   }
   settings.hooks = hooks;
   writeAtomicJson(path, settings);
   return { success: true, message: `Added CliDeck hooks to ${path}` };
 }
 
-function remove(configRoot) {
-  const path = configPath(configRoot);
-  let settings;
-  try { settings = readSettings(path); } catch (error) {
-    return { success: false, message: `Cannot read ${path}: ${error.message}` };
-  }
-  if (!existsSync(path)) return { success: true, message: 'No config file to clean' };
-  if (!settings.hooks) return { success: true, message: 'No hooks to remove' };
-
-  for (const event of Object.keys(settings.hooks)) {
-    const arr = settings.hooks[event];
-    if (!arr) continue;
-    settings.hooks[event] = withoutCliDeckHooks(arr);
-    if (!settings.hooks[event].length) delete settings.hooks[event];
-  }
-  if (!Object.keys(settings.hooks).length) delete settings.hooks;
-  if (!Object.keys(settings).length) {
-    unlinkSync(path);
-  } else {
-    writeAtomicJson(path, settings);
-  }
-  return { success: true, message: `Removed CliDeck hooks from ${path}` };
+// True when the CliDeck-named hooks file exists and holds an entry CliDeck wrote (its helper or its old URL).
+function hasCliDeckEntries(configRoot) {
+  const hooks = probeSettings(configPath(configRoot)).hooks || {};
+  return Object.values(hooks).some(entries => Array.isArray(entries) && entries.some(entry => (entry.hooks || [])
+    .some(hook => OWN_COMMAND.test(hook.command || '') || String(hook.url || '').includes('/hook/grok/'))));
 }
 
-module.exports = { configPath, hasAny, complete, healthy, install, remove };
+module.exports = { configPath, complete, install, hasCliDeckEntries };

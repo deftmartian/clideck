@@ -19,6 +19,12 @@ function readLock(dataDir) {
 }
 // A lock names a running engine only if its pid is alive and was not reused after the lock was written.
 const holds = lock => Boolean(lock) && alive(lock.pid) && !lockOwnerReplaced(lock);
+// The start-time rule reads the wall clock (Linux boot time moves when the clock is stepped), so a forward step can make a
+// live engine look like a reused pid. A lock whose engine still answers on its own url is held whatever that rule says.
+async function holdsLock(lock) {
+  if (holds(lock)) return true;
+  return Boolean(lock) && alive(lock.pid) && localEngineUrl(lock.url) && await probe(lock.url);
+}
 async function preferredPort(dataDir, previous) {
   let port = previous?.port;
   if (!port) {
@@ -102,7 +108,8 @@ class Engine {
     this.publish({ state: this.state.url ? 'reconnecting' : 'starting', error: undefined });
     const existing = readLock(this.dataDir);
     let spawned = null;
-    if (!holds(existing)) {
+    const held = await holdsLock(existing);
+    if (!held) {
       const runtime = await this.runtime();
       const env = await this.environment();
       const port = await preferredPort(this.dataDir, existing);
@@ -131,7 +138,7 @@ class Engine {
       if (spawned && !alive(spawned.pid)) throw new Error('The engine could not start. Open its log for details.');
       await delay(150);
     } while (Date.now() < deadline);
-    throw new Error(holds(existing)
+    throw new Error(held
       ? 'An engine is already running but is not responding. It was left running to protect your sessions.'
       : 'The engine is taking longer than expected. Check its log, then retry.');
   }

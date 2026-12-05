@@ -1,9 +1,9 @@
 // Fork: `clideck show --split` asks the viewing browser to open a preview beside the terminal. The request rides
 // the LIVE content.show event only; it is never stored, so replay and reconnect cannot repeat it.
 const test = require('node:test');
+const { runCli } = require('../../test-support/run-cli');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('events');
-const { spawn } = require('child_process');
 const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = require('fs');
 const { tmpdir } = require('os');
 const { join, resolve } = require('path');
@@ -21,18 +21,6 @@ class FakeSession extends EventEmitter {
   }
   close() { this.closed = true; this.emit('event', { type: 'session.closed' }); }
   waitForClose() { return Promise.resolve(); }
-}
-
-function runCli(args, env, input = '', cwd) {
-  return new Promise((done) => {
-    const child = spawn(process.execPath, [CLI, ...args], { env: { ...process.env, ...env }, ...(cwd && { cwd }) });
-    let stdout = '', stderr = '';
-    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('close', (code) => done({ code, stdout, stderr }));
-    child.stdin.end(input);
-  });
 }
 
 async function withServer(fn) {
@@ -114,7 +102,9 @@ test('/show validates split, tolerates unknown fields, and never stores or repla
 test('the agent guide mentions --split and stays within its budget with a full profile', () => {
   assert.match(AGENT_SESSION_GUIDE, /Add `--split` to show it beside the terminal instead of covering it/);
   assert.match(AGENT_SESSION_GUIDE, /you cannot close, move or resize panes/);
-  assert.ok(Buffer.byteLength(AGENT_SESSION_GUIDE) <= 6000, `base guide ${Buffer.byteLength(AGENT_SESSION_GUIDE)} bytes`);
+  // The guide embeds this checkout's node and CLI paths, so measure it with placeholders of a fixed 60 bytes each.
+  const portable = AGENT_SESSION_GUIDE.split(process.execPath).join('N'.repeat(60)).split(CLI).join('C'.repeat(60));
+  assert.ok(Buffer.byteLength(portable) <= 6000, `base guide ${Buffer.byteLength(portable)} bytes`);
   const about = { name: 'N'.repeat(80), timeZone: 'Europe/Berlin', notes: 'x '.repeat(4000) };
   const commands = Array.from({ length: 24 }, (_, i) => ({ pluginName: 'Plugin ' + i, usage: 'plugin' + i + '/run <arg>', description: 'Does a thing. '.repeat(6) }));
   const full = createAgentSessionGuide(commands, about);

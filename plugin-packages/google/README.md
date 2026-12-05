@@ -28,7 +28,7 @@ normal account setup. Selecting a dedicated OAuth client gives CliDeck its own
 sign-in without removing accounts saved for another Google app.
 
 Automatic discovery searches the engine's PATH, `~/.local/bin`, `/opt/homebrew/bin`
-and `/usr/local/bin`. If missing, the plugin installs official **gog v0.48.0**
+and `/usr/local/bin`. A gog found there is used only if it is exactly **v0.48.0**, the release the command filtering was checked against; any other version is ignored in favour of CliDeck's own verified copy. A gog chosen under **Advanced** must also be v0.48.0, or it is refused with the version it reported. If missing, the plugin installs official **gog v0.48.0**
 inside its own data directory on **macOS 15+ and Ubuntu**, on Intel/AMD x64 or
 ARM64. It checks the release archive's pinned SHA-256 and size, extracts only gog,
 and tests its version before making it available. No sudo, Homebrew or global
@@ -47,6 +47,13 @@ CliDeck's Desktop OAuth client configuration and imports it into the named
 Desktop OAuth clients are public application configuration; this file contains
 no user account tokens, passwords or private keys. Each user approves access
 through Google, and their own tokens stay in Gog on the engine computer.
+
+The shipped client (`desktop-client.json`) is upstream CliDeck's, shared by every
+install of the plugin: its consent screen and quota are not yours. This fork has no
+OAuth client of its own, because creating one needs a Google Cloud project. Anyone who
+wants their own client, and its own quota, adds it under Advanced as described next.
+New sign-ins default to **Read only**; choose **Read and change** to let agents send
+mail or edit calendar events and files.
 
 For a custom OAuth app, select its client name under Advanced and upload its
 Desktop JSON there. Its owner manages the Cloud project and enabled APIs. The optional custom-client instructions follow Google's [Desktop app setup](https://developers.google.com/workspace/guides/create-credentials)
@@ -77,7 +84,7 @@ separately in your Google account. Removing a connection file is refused while
 saved accounts use it.
 
 Developers can test a real fresh download on Mac or Ubuntu without removing any
-existing gog: `node parity/probes/gog-install-smoke.cjs`. It uses a temporary
+existing gog: `node tools/gog-install-smoke.cjs` from the repository checkout. It uses a temporary
 installation directory and empty gog profile, checks the actual plugin's
 status/help/version/error commands and access rules, then deletes its test files.
 It never reads existing accounts, calls Google APIs or starts sign-in. During a
@@ -247,3 +254,13 @@ Use an official Developer-ID-signed Gog release at a stable path. Ad-hoc/source
 builds can cause recurring Keychain trust prompts, especially when replaced.
 CliDeck caches status metadata briefly and only validates tokens with Google on
 an explicit check. It allows time for a Keychain approval during metadata reads.
+
+## Trust boundary: approval gates are advisory
+
+The plugin's approval steps (and the Configure window itself) are enforced inside the
+plugin, on messages that arrive from the CliDeck page. CliDeck does not tell those
+messages apart from ones sent by another local WebSocket client, so a process that can
+reach the engine's socket, including an agent running in a session, can send the same
+messages. CliDeck adds no confirmation prompt and no per-page token for this: the
+loopback-only listener, the Origin check and the operating-system user are the only
+boundary. In practice an agent could grant itself access to a connected account or replace the OAuth client; an agent with a shell can also already run `gog` itself on the same machine. Keep the plugin disabled if you do not accept that.

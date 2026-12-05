@@ -10,6 +10,7 @@ import { userInputFrame } from "./user-activity.js";
 import { toast } from "./toast.js";
 import { store } from "../store.js";
 import { handleTerminalKey } from "./prompts.js";
+import { writeClipboardText } from "../terminal-clipboard.js";
 import { handleCopyKey, isAltGraph, isComposingKey, inTerminal, firesFromTextField } from "../fork-keys.js";   // fork
 
 const registry = new Map();                 // normalized combo → { pluginId, callback }
@@ -19,7 +20,10 @@ const IS_MAC = /Mac|iPhone|iPad/i.test((typeof navigator !== "undefined" && (nav
 export function ctrlVPasteEnabled() {
   try { return localStorage.getItem("clideck.ctrlVPaste") === "true"; } catch { return false; }
 }
-const writeClipboard = (text) => { try { if (navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(text); } catch {} return null; };
+// One clipboard helper: the async API, then the execCommand fallback that plain-HTTP pages need. Always a promise.
+const writeClipboard = writeClipboardText;
+// Ctrl+C / Ctrl+Shift+C: say so when the browser refuses the copy (the selection stays).
+const copySelection = (text) => writeClipboard(text).catch((err) => { toast({ type: "error", title: "Copy failed", body: "The browser refused to copy the selection." }); throw err; });
 
 // macOS only binds Cmd+V to native Paste. Guard the asynchronous read against focus/session changes.
 async function pasteOnMac(term) {
@@ -90,7 +94,11 @@ function dispatch(e) {
   const entry = registry.get(normalizeEvent(e));
   if (!entry) return true;
   e.preventDefault(); e.stopPropagation();
-  if (!e.repeat) entry.callback(e);   // fork: a held key is swallowed (a held F5 must not reload), never re-fired
+  if (!e.repeat) {   // fork: a held key is swallowed (a held F5 must not reload), never re-fired
+    // A callback that throws or rejects must not become an unhandled rejection or break the key pipeline.
+    const report = (error) => { if (typeof console !== "undefined") console.error(`[hotkeys] "${normalizeEvent(e)}" (${entry.pluginId}) failed:`, error); };
+    try { Promise.resolve(entry.callback(e)).catch(report); } catch (error) { report(error); }
+  }
   return false;
 }
 
@@ -154,8 +162,7 @@ function attachClipboardOscHandler(term, isReplaying) {
     if (isReplaying && isReplaying()) return true;
     const text = decodeOsc52(data);
     if (!text) return false;
-    const p = writeClipboard(text);
-    return p ? p.then(() => true, () => false) : false;
+    return writeClipboard(text).then(() => true, () => false);
   });
 }
 
@@ -177,7 +184,7 @@ export function attachToTerminal(term, getProvider, isReplaying) {
     // 1. Ctrl+C copies a selection instead of sending SIGINT — ONLY when a selection exists; otherwise it
     //    passes through untouched so ^C still interrupts the shell (v1 :117-128). Fork: the selection is cleared
     //    after the copy so a second Ctrl+C interrupts, and Ctrl+Shift+C always copies and is cancelled.
-    if (handleCopyKey(e, term, writeClipboard)) return false;
+    if (handleCopyKey(e, term, copySelection)) return false;
 
     // 2. Shift+Enter → CSI-u multiline newline for Claude-compatible input screens (others keep plain Enter).
     if (e.key === "Enter" && e.shiftKey && !isComposingKey(e) && !e.ctrlKey && !e.altKey && !e.metaKey && getProvider && MULTILINE_PROVIDERS.has(getProvider())) {

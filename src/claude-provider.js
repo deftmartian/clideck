@@ -1,6 +1,8 @@
-const { basename } = require('path');
+const { existsSync, readdirSync } = require('fs');
+const { homedir } = require('os');
+const { basename, join } = require('path');
 const { randomUUID } = require('crypto');
-const { parseCommand } = require('./custom-command');
+const { hasFlag } = require('./custom-command');
 const { AGENT_SESSION_GUIDE, hasClaudeSystemPrompt } = require('./agent-session-guide');
 const screen = require('./claude-screen');
 const { createClaudeSettings, removeClaudeSettings } = require('./claude-settings');
@@ -41,7 +43,8 @@ const claudeProvider = {
       transcriptPath,
     };
   },
-  createLaunch({ command, port, sessionId, resumeHandle, agentGuide, extraArgs = [], serverUrl, hookToken }) {
+  createLaunch({ command, port, sessionId, resumeHandle, agentGuide, extraArgs = [], serverUrl, hookToken,
+    resumeTranscriptPath, resumeAnswered, claudeConfigDir, commandEnv }) {
     const settingsPath = createClaudeSettings(port, sessionId, serverUrl);
     const args = ['--settings', settingsPath];
     if (!hasClaudeSystemPrompt(command, extraArgs)) {
@@ -49,7 +52,14 @@ const claudeProvider = {
     }
     // Choose the conversation id up front so the session is resumable even if no hook reaches CliDeck.
     let sessionHandle = '';
-    if (resumeHandle) args.push('--resume', resumeHandle);
+    // Fork: the handle above is saved before Claude writes anything. Claude reports its transcript path from
+    // SessionStart on, but writes the file only at the first prompt, so a session restarted before that has no
+    // conversation to resume (`claude --resume` answers "No conversation found"). Claim the same id again instead.
+    if (resumeHandle) {
+      const unwritten = unwrittenConversation({ handle: resumeHandle, transcriptPath: resumeTranscriptPath, answered: resumeAnswered,
+        configDir: claudeConfigDir || commandEnv?.CLAUDE_CONFIG_DIR, keepsOwnChoice: selectsConversation(command, extraArgs) });
+      args.push(unwritten ? '--session-id' : '--resume', resumeHandle);
+    }
     else if (!selectsConversation(command, extraArgs)) {
       sessionHandle = randomUUID();
       args.push('--session-id', sessionHandle);
@@ -64,9 +74,22 @@ const claudeProvider = {
   },
 };
 
+// `transcriptPath` is the saved path: a string once a hook reported one, undefined when unknown. A session that
+// ever answered has a transcript to resume (if Claude's own cleanup removed it, a fresh id would hide the loss),
+// and a launcher that chose its own conversation flag keeps that choice (Claude refuses --session-id with --resume).
+function unwrittenConversation({ handle, transcriptPath, answered, configDir, keepsOwnChoice }) {
+  if (answered || keepsOwnChoice || typeof transcriptPath !== 'string' || handle !== basename(handle)) return false;
+  if (transcriptPath) return !existsSync(transcriptPath);
+  const projects = join(configDir || process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'projects');
+  try {
+    return !readdirSync(projects).some((folder) => existsSync(join(projects, folder, `${handle}.jsonl`)));
+  } catch {
+    return true;
+  }
+}
+
 function selectsConversation(command, extraArgs = []) {
-  return [...parseCommand(command), ...extraArgs].some((arg) => typeof arg === 'string'
-    && /^(?:--(?:resume|continue|session-id|from-pr)(?:=|$)|-[rc]$)/.test(arg));
+  return hasFlag(command, extraArgs, /^(?:--(?:resume|continue|session-id|from-pr)(?:=|$)|-[rc]$)/);
 }
 
 module.exports = { claudeProvider };

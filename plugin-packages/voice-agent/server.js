@@ -64,9 +64,10 @@ async function activate(api, options = {}) {
     return browser.answer(sessionId, args[0], parse(stdin));
   }));
   for (const name of ['steer', 'key', 'stop']) api.registerCommand(name, command(async ({ args, stdin, sessionId }) => {
-    if (args.length !== (name === 'key' ? 2 : 1)) throw Error(`Use voice-agent/${name} <call-id>${name === 'key' ? ' <key>' : name === 'steer' ? ' --stdin' : ''}.`);
+    const acknowledge = name === 'stop' && args[1] === '--acknowledge';
+    if (args.length !== (name === 'key' ? 2 : acknowledge ? 2 : 1)) throw Error(`Use voice-agent/${name} <call-id>${name === 'key' ? ' <key>' : name === 'steer' ? ' --stdin' : ' [--acknowledge]'}.`);
     const row = calls.get(args[0], sessionId);
-    return name === 'steer' ? calls.steer(row, parse(stdin)) : name === 'key' ? calls.key(row, args[1]) : { call: await calls.stop(row) };
+    return name === 'steer' ? calls.steer(row, parse(stdin)) : name === 'key' ? calls.key(row, args[1]) : { call: await calls.stop(row, 'Hangup requested.', { acknowledge }) };
   }));
   api.onClientMessage('request', async (data, context) => {
     if (!data || typeof data.requestId !== 'string' || data.requestId.length > 200) return;

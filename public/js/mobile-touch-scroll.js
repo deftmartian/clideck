@@ -1,6 +1,7 @@
 // xterm 6.1 gesture reports can lack coordinates, breaking mouse-tracking TUIs.
 // Emit SGR wheel reports for those sessions; --minimal uses native scrollback.
 // Selection takes priority; a claimed vertical drag also dismisses the keyboard.
+// There is one terminal for every session, so it is attached once; the caller decides which session a report is for.
 const DRAG_SLOP_PX = 8;
 const LONG_PRESS_MS = 500;
 const MOMENTUM_MIN_VELOCITY = 0.05; // px per ms
@@ -18,10 +19,10 @@ export function touchFrom(list, identifier = null) {
 export function createMobileTouchScroll({
   isSelectionActive, isNativeScroll, sendInput, onDragClaim, onLongPress,
 }) {
-  const attachments = new Map();
+  let attached = null;
 
-  function attach(id, term, host) {
-    detach(id);
+  function attach(term, host) {
+    detach();
     const screen = host.querySelector('.xterm-screen');
     if (!screen) return;
 
@@ -52,7 +53,7 @@ export function createMobileTouchScroll({
       cancelLongPress();
     };
     const tracking = () => term.modes.mouseTrackingMode !== 'none';
-    const nativeScroll = () => !!isNativeScroll?.(id);
+    const nativeScroll = () => !!isNativeScroll?.();
 
     // Convert the pixel accumulator into either xterm history motion
     // (--minimal / native-scroll) or SGR wheel reports (app-owned mouse).
@@ -71,10 +72,9 @@ export function createMobileTouchScroll({
       // moving down reveals earlier content: wheel up (64).
       const button = steps > 0 ? 65 : 64;
       // SGR (1006) encoding: every mouse-tracking TUI CliDeck hosts
-      // negotiates it alongside tracking. Reports go straight to the PTY:
-      // the terminal onData bridge drops xterm-originated input while the
-      // Composer owns input.
-      sendInput(id, `\u001b[<${button};${lastColumn};${lastRow}M`.repeat(Math.abs(steps)));
+      // negotiates it alongside tracking. Reports go straight to the PTY, not
+      // through the terminal's own input, which the Composer disables.
+      sendInput(`\u001b[<${button};${lastColumn};${lastRow}M`.repeat(Math.abs(steps)));
     };
 
     // Flick momentum: keep emitting decaying wheel reports after the finger
@@ -190,11 +190,12 @@ export function createMobileTouchScroll({
     screen.addEventListener('touchend', onTouchEnd, touchOptions);
     screen.addEventListener('touchcancel', onTouchCancel, touchOptions);
 
-    attachments.set(id, {
+    attached = {
       // Jumping to latest must also stop a decaying flick, or its remaining
       // wheel reports immediately scroll the app away from the bottom again.
       interrupt() {
         cancelMomentum();
+        cancelLongPress();
       },
       dispose() {
         cancelMomentum();
@@ -204,16 +205,16 @@ export function createMobileTouchScroll({
         screen.removeEventListener('touchend', onTouchEnd, touchOptions);
         screen.removeEventListener('touchcancel', onTouchCancel, touchOptions);
       },
-    });
+    };
   }
 
-  function detach(id) {
-    attachments.get(id)?.dispose();
-    attachments.delete(id);
+  function detach() {
+    attached?.dispose();
+    attached = null;
   }
 
-  function interrupt(id) {
-    attachments.get(id)?.interrupt?.();
+  function interrupt() {
+    attached?.interrupt();
   }
 
   return { attach, detach, interrupt };

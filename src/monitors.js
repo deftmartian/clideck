@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const { join, isAbsolute } = require('node:path');
 const { randomUUID, randomBytes, createHash } = require('node:crypto');
 const { runMonitorCommand, MAX_OUTPUT } = require('./monitor-runner');
+const { shellQuote } = require('./fork/shell-quote');
 
 const MAX_MONITORS = 100, MAX_SEEN = 4000, MAX_STORE = 32 * 1024 * 1024;
 const MAX_EVENTS = 100;
@@ -10,7 +11,7 @@ const hash = text => createHash('sha256').update(text).digest('hex');
 const short = value => String(value || '').slice(0, 2000);
 const text = (value, max) => typeof value === 'string' && value.trim() && value.length <= max && !value.includes('\0');
 const number = value => Number.isSafeInteger(value) && value >= 0;
-const quote = value => `'${String(value).replace(/'/g, "'\\''")}'`;
+const quote = value => shellQuote(value, 'linux');
 
 function repairCommand(m) {
   const args = ['clideck monitor add', '--name', quote(m.name), '--run', quote(m.command), '--cwd', quote(m.cwd),
@@ -105,6 +106,9 @@ class Monitors {
           || (m.pending && (!text(m.pending.id, 100) || typeof m.pending.text !== 'string' || m.pending.text.length > MAX_OUTPUT * 2
             || !['pending', 'delivering', 'uncertain'].includes(m.pending.phase)))) throw new Error('invalid monitor record');
         ids.add(m.id);
+        // Older or hand-edited rows may lack these; undefined++ would otherwise schedule the row at NaN.
+        if (!number(m.failures)) m.failures = 0;
+        if (!number(m.deliveryAt)) m.deliveryAt = 0;
         if (m.pending?.phase === 'delivering') {
           m.pending.phase = 'uncertain'; m.state = 'uncertain';
           m.message = 'CliDeck restarted during delivery. Check the session, then clear pending; nothing will be resent automatically.';
@@ -244,7 +248,8 @@ class Monitors {
 
   due(m) {
     if (m.paused || ['complete', 'uncertain'].includes(m.state) || m.pending?.phase === 'uncertain') return Infinity;
-    return m.pending ? m.deliveryAt || 0 : m.nextCheckAt ?? Infinity;
+    const when = m.pending ? m.deliveryAt || 0 : m.nextCheckAt ?? Infinity;
+    return Number.isFinite(when) ? when : Infinity;   // one row with a bad time must not stall every monitor
   }
 
   schedule() {

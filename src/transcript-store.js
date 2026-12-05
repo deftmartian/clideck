@@ -59,34 +59,21 @@ function tailUtf8(value, limit) {
   return buffer.subarray(start).toString('utf8');
 }
 
-function parsePageBuffer(buffer, offset, beginsAtLine) {
-  let start = 0;
-  if (!beginsAtLine) {
-    const newline = buffer.indexOf(10);
-    if (newline < 0) return [];
-    start = newline + 1;
-  }
-  const records = [];
-  for (let end = start; end < buffer.length; end += 1) {
-    if (buffer[end] !== 10) continue;
-    if (end > start) {
-      try {
-        const entry = JSON.parse(buffer.subarray(start, end).toString('utf8'));
-        if ((entry?.role === 'user' || entry?.role === 'agent')
-          && typeof entry.text === 'string') {
-          records.push({ offset: offset + start, entry });
-        }
-      } catch {}
+function parseLine(buffer, start, end, offset, records) {
+  if (end <= start) return;
+  try {
+    const entry = JSON.parse(buffer.subarray(start, end).toString('utf8'));
+    if ((entry?.role === 'user' || entry?.role === 'agent') && typeof entry.text === 'string') {
+      records.push({ offset: offset + start, entry });
     }
-    start = end + 1;
-  }
-  return records;
+  } catch {}
 }
 
 function readBackward(path, end, enough, maxBytes = Infinity) {
   const fd = openSync(path, 'r');
   let position = end;
-  let parts = [];   // fork: chunks are joined only when a parse needs them (one huge entry was quadratic)
+  let head = [];   // pieces of the first, possibly partial line read so far; none holds a newline
+  let closed = false;           // a newline has been seen, so the unterminated tail is behind us
   let records = [];
   let readBytes = 0;
   try {
@@ -97,7 +84,6 @@ function readBackward(path, end, enough, maxBytes = Infinity) {
       const read = readSync(fd, chunk, 0, length, position);
       readBytes += read;
       if (read !== length) throw new Error('Saved conversation changed while reading. Try again.');
-      parts.unshift(chunk.subarray(0, read));
       let beginsAtLine = position === 0;
       if (!beginsAtLine && readBytes < maxBytes) {
         const previous = Buffer.allocUnsafe(1);
@@ -105,12 +91,26 @@ function readBackward(path, end, enough, maxBytes = Infinity) {
         readBytes += previousRead;
         beginsAtLine = previousRead === 1 && previous[0] === 10;
       }
-      // A chunk with no newline that does not start a line cannot complete a record.
-      if (beginsAtLine || chunk.includes(10)) {
-        const buffer = Buffer.concat(parts);
-        parts = [buffer];
-        records = parsePageBuffer(buffer, position, beginsAtLine);
+      // fork: only the new page is scanned; lines already parsed are kept (a huge entry made this quadratic).
+      // A chunk with no newline that does not start a line only grows the partial line; join nothing yet.
+      if (!beginsAtLine && !chunk.includes(10)) { head.unshift(chunk); continue; }
+      const buffer = head.length ? Buffer.concat([chunk, ...head]) : chunk;
+      // Line terminators in this buffer. Once closed, the bytes after the last newline end where the older,
+      // already-seen newline begins, so they are a complete line; before that they are the unterminated tail.
+      const terms = [];
+      for (let at = buffer.indexOf(10); at >= 0; at = buffer.indexOf(10, at + 1)) terms.push(at);
+      if (closed) terms.push(buffer.length);
+      if (!terms.length) { head = [buffer]; continue; }
+      closed = true;
+      const fresh = [];
+      for (let index = 1; index < terms.length; index += 1) parseLine(buffer, terms[index - 1] + 1, terms[index], position, fresh);
+      const first = [];
+      head = [buffer.subarray(0, terms[0])];
+      if (beginsAtLine) {
+        parseLine(buffer, 0, terms[0], position, first);
+        head = [];
       }
+      records = first.concat(fresh, records);
     }
   } finally {
     closeSync(fd);

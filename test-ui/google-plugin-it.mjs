@@ -272,7 +272,7 @@ try {
   reply = (data) => router[data.action] ? router[data.action](data) : { ok: true, ...state };
 
   state = setupSnap({}, { accounts: [] }); updated(state); await sleep();
-  ok("setup: first time → Gmail, Calendar and Drive with Read and change by default", /Connect your Google account/.test(text()) && ["gmail", "calendar", "drive"].every((id) => control("service-" + id).checked === true) && pressed("level-write") && !pressed("level-read") && control("level-read").disabled === false);
+  ok("setup: first time → Gmail, Calendar and Drive with Read only by default", /Connect your Google account/.test(text()) && ["gmail", "calendar", "drive"].every((id) => control("service-" + id).checked === true) && pressed("level-read") && !pressed("level-write") && control("level-read").disabled === false);
   ok("setup: no sign-in file yet → the one-time guide is inline with Google's own pages", /One-time setup: a Google sign-in file/.test(text()) && /Set this up once/.test(text()) && !/free|five minutes/i.test(text()) && /Desktop app/.test(text()) && /Test users/.test(text()) && /console\.cloud\.google\.com\/flows\/enableapi\?apiid=gmail\.googleapis\.com,calendar-json\.googleapis\.com,drive\.googleapis\.com$/.test(control("guide-apis").title) && !/gogcli|terminal/i.test(text()));
   ok("setup: the guide says Create OAuth client (Desktop app) like Google does", /Create an OAuth client/.test(text()) && /Create OAuth client → Application type: Desktop app/.test(text()) && control("guide-client").textContent === "Create OAuth client" && !/Create client/.test(text()));
   ok("setup: test users are their own step, explained for Testing", /Add yourself as a test user/.test(text()) && /While the app is in Testing, Google lets only its test users sign in/.test(text()) && /In the same project: Google Auth Platform → Audience → Test users → Add users, enter the exact email you’ll sign in with, then Save\./.test(text()) && control("guide-audience").textContent === "Open Audience");
@@ -301,6 +301,7 @@ try {
   ok("blocked help: Open Audience goes to Google's Audience page", posts.at(-1).type === "clideck.open" && posts.at(-1).url === "https://console.cloud.google.com/auth/audience");
   ok("setup: Sign in still needs the account email", control("auth-start").disabled === true && /Enter the Google account’s email/.test(text()));
   control("auth-email").value = "or@example.com"; control("auth-email")._fire("input");
+  control("level-write")._fire("click");
   ok("setup: the chosen services and access level are spelled out before sign-in", control("auth-start").disabled === false && /Agents can read and make changes in Gmail and Calendar, including sending and deleting\./.test(text()));
 
   const before = opens(), expires = Date.now() + 10 * 60000;
@@ -396,7 +397,8 @@ try {
   const ads = { id: "ads", label: "Google Ads", apis: ["googleads.googleapis.com"], supportsReadonly: false };
   updated(setupSnap({ clients: [{ name: "default" }], services: [...services, ads] }, { accounts: [] })); await sleep();
   control("auth-email").value = "ads@example.com"; control("auth-email")._fire("input");
-  ok("ads: never chosen by default; it waits under a closed More services", control("service-ads").checked === false && control("fold-more-services")?.open === false && pressed("level-write"));
+  ok("ads: never chosen by default; it waits under a closed More services", control("service-ads").checked === false && control("fold-more-services")?.open === false && pressed("level-read"));
+  control("level-write")._fire("click");
   control("service-ads").checked = true; control("service-ads")._fire("change");
   ok("ads: ticked with Read and change → can sign in; Read only is disabled upfront with the reason", pressed("level-write") && control("level-read").disabled === true && /Google Ads works only with Read and change\. Untick it to choose Read only\./.test(text()) && control("auth-start").disabled === false && /More services \(1 chosen\)/.test(text()));
   control("level-read")._fire("click");

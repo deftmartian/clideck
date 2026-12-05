@@ -35,6 +35,11 @@ function parseCommand(value) {
   return parts;
 }
 
+// True when the command or the extra arguments hold a string argument matching `pattern`.
+function hasFlag(command, extraArgs, pattern) {
+  return [...parseCommand(command), ...extraArgs].some((arg) => typeof arg === 'string' && pattern.test(arg));
+}
+
 function captureToken(pattern, output) {
   if (!pattern) return '';
   const match = String(output || '').match(pattern)
@@ -49,8 +54,16 @@ function createCustomCommandProvider(commandConfig) {
       ...native,
       createLaunch(options) {
         const [command, ...args] = parseCommand(commandConfig.command);
-        const launch = native.createLaunch({ ...options, command, extraArgs: [...args, ...(options.extraArgs || [])] });
-        return { ...launch, ...(Array.isArray(launch.extraArgs) ? {extraArgs: []} : {}), args: [...(launch.extraArgs || args), ...(launch.args || [])], env: { ...commandConfig.env, ...launch.env } };
+        const launch = native.createLaunch({ ...options, command, extraArgs: [...args, ...(options.extraArgs || [])], commandEnv: commandConfig.env });
+        // Fork: a provider that consumes flags itself (Grok merges --rules) returns the remaining ones as
+        // extraArgs, and those replace the command's own copy; the launch then carries none for the session.
+        const forwarded = Array.isArray(launch.extraArgs);
+        return {
+          ...launch,
+          ...(forwarded && { extraArgs: [] }),
+          args: [...(launch.extraArgs || args), ...(launch.args || [])],
+          env: { ...commandConfig.env, ...launch.env },
+        };
       },
     };
   }
@@ -98,5 +111,6 @@ module.exports = {
   augmentedPath,
   captureToken,
   createCustomCommandProvider,
+  hasFlag,
   parseCommand,
 };

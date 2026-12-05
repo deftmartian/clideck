@@ -92,6 +92,10 @@ async function browser(manager, { session = 'one', engine = fakeEngine(), audio 
 }
 
 async function setup(t) {
+  // A short claim window keeps the no-browser cases fast (the production default is 5 s).
+  const previous = process.env.CLIDECK_SUPERTONIC_CLAIM_MS;
+  process.env.CLIDECK_SUPERTONIC_CLAIM_MS = '300';
+  t.after(() => { if (previous === undefined) delete process.env.CLIDECK_SUPERTONIC_CLAIM_MS; else process.env.CLIDECK_SUPERTONIC_CLAIM_MS = previous; });
   const dataDir = mkdtempSync(join(tmpdir(), 'clideck-supertonic-agent-'));
   const browsers = [];
   const events = [];

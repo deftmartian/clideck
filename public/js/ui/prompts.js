@@ -11,6 +11,7 @@ import { toast } from "./toast.js";
 import { pastePayload } from "./paste.js";
 import { userInputFrame } from "./user-activity.js";
 import { spellingScore } from "../search-similarity.js";
+import { dialogA11y, keyboardActivate, arrowNavigate } from "../fork-a11y.js";   // fork
 
 // ── prompt data (single source = store.prompts) ────────────────────────────────
 function getPrompts() { return store.prompts || []; }
@@ -206,6 +207,7 @@ export function openPromptLibrary() {
   requestAnimationFrame(() => { if (overlay) overlay.classList.add("show"); if (els) els.filter.focus(); });
 }
 
+let releaseDialog = null;
 function build() {
   overlay = node("div", "pl-overlay");
   overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) close(); });   // backdrop click closes
@@ -240,6 +242,8 @@ function build() {
   modal.append(head, filterRow, hint, helpHost, editorHost, list);
   overlay.appendChild(modal);
   document.body.appendChild(overlay);
+  releaseDialog = dialogA11y(overlay, modal, "Prompts");
+  arrowNavigate(list, ".pl-row");
   els = { modal, title, filter, helpHost, editorHost, list };
 }
 
@@ -276,6 +280,7 @@ function renderList() {
     actions.append(edit, del);
     row.append(main, actions);
     row.addEventListener("click", () => { rememberPrompt(p.id); pastePrompt(p.text); close(); });   // click to paste into the active terminal + close
+    keyboardActivate(row, { label: "Paste prompt: " + p.name });   // fork: Enter or Space pastes
     els.list.appendChild(row);
   }
 }
@@ -355,6 +360,7 @@ function close() {
   overlay = null; els = null;
   ov.classList.remove("show");
   setTimeout(() => ov.remove(), 180);
+  if (releaseDialog) { releaseDialog(); releaseDialog = null; }
 }
 
 // ── the `//` + `@@` terminal triggers + autocomplete dropdown (v1 prompts.js:206-531) ────

@@ -2,6 +2,7 @@ const { existsSync, readFileSync, unlinkSync, writeFileSync } = require('fs');
 const { randomUUID } = require('crypto');
 const { tmpdir } = require('os');
 const { dirname, join } = require('path');
+const { shellQuote } = require('./fork/shell-quote');
 
 function systemSettingsPath() {
   if (process.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH) {
@@ -17,16 +18,18 @@ function systemSettingsPath() {
 function hookCommand(port, sessionId, route, guidePath = '', serverUrl = '') {
   const node = process.execPath.replace(/\\/g, '/');
   const script = join(__dirname, 'gemini-hook.js').replace(/\\/g, '/');
-  return `"${node}" "${script}" ${port} ${sessionId} ${route}`
-    + (guidePath || serverUrl ? ` ${JSON.stringify(guidePath)}` : '')
-    + (serverUrl ? ` ${JSON.stringify(serverUrl)}` : '');
+  return `${shellQuote(node)} ${shellQuote(script)} ${port} ${sessionId} ${route}`
+    + (guidePath || serverUrl ? ` ${shellQuote(guidePath)}` : '')
+    + (serverUrl ? ` ${shellQuote(serverUrl)}` : '');
 }
 
-function withoutCliDeckHooks(definitions = []) {
-  return definitions.filter((definition) => !definition.hooks?.some((hook) => (
-    hook.name?.startsWith('clideck-')
-    || hook.command?.includes('gemini-hook.js')
-  )));
+function withoutCliDeckHooks(definitions) {
+  // A settings file with a non-array hook list is not ours to repair; treat it as empty.
+  if (!Array.isArray(definitions)) return [];
+  return definitions.filter((definition) => !(Array.isArray(definition?.hooks) && definition.hooks.some((hook) => (
+    hook?.name?.startsWith?.('clideck-')
+    || hook?.command?.includes?.('gemini-hook.js')
+  ))));
 }
 
 function createGeminiSettings(port, sessionId, sourcePath = systemSettingsPath(), agentGuide = '', serverUrl = '') {
@@ -36,12 +39,14 @@ function createGeminiSettings(port, sessionId, sourcePath = systemSettingsPath()
       settings = JSON.parse(readFileSync(sourcePath, 'utf8'));
     }
   } catch {}
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) settings = {};
+  const sourceHooks = settings.hooks && typeof settings.hooks === 'object' && !Array.isArray(settings.hooks) ? settings.hooks : {};
 
   const suffix = `${process.pid}-${randomUUID()}`;
   const path = join(tmpdir(), `clideck-next-gemini-${suffix}.json`);
   const guidePath = agentGuide ? join(tmpdir(), `clideck-next-gemini-guide-${suffix}.md`) : '';
   if (guidePath) writeFileSync(guidePath, agentGuide, { mode: 0o600 });
-  const hooks = { ...(settings.hooks || {}) };
+  const hooks = { ...sourceHooks };
   const addHook = (event, route) => {
     hooks[event] = [
       ...withoutCliDeckHooks(hooks[event]),
@@ -62,12 +67,13 @@ function createGeminiSettings(port, sessionId, sourcePath = systemSettingsPath()
   addHook('BeforeTool', 'menu');
   addHook('SessionEnd', 'session-end');
   settings.hooks = hooks;
-  const disabled = new Set(settings.hooksConfig?.disabled || []);
+  const sourceConfig = settings.hooksConfig && typeof settings.hooksConfig === 'object' && !Array.isArray(settings.hooksConfig) ? settings.hooksConfig : {};
+  const disabled = new Set(Array.isArray(sourceConfig.disabled) ? sourceConfig.disabled : []);
   disabled.add('clideck-start');
   disabled.add('clideck-stop');
   disabled.add('clideck-menu');
   settings.hooksConfig = {
-    ...(settings.hooksConfig || {}),
+    ...sourceConfig,
     enabled: true,
     notifications: false,
     disabled: [...disabled],

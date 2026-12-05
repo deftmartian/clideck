@@ -5,7 +5,8 @@ const { dirname, join } = require('path');
 
 const REGISTRY = 'https://registry.npmjs.org';
 const PACKAGE_ROOT = join(__dirname, '..');
-const LOCAL_UPDATE_INSTRUCTION = 'This is a local fork. Build and verify a fork tarball, then coordinate installation and restart outside CliDeck.';
+// Fork: the registry check only reports that upstream released a newer version; nothing installs from here.
+const LOCAL_UPDATE_INSTRUCTION = 'Upstream CliDeck released a newer version. This is a local fork: rebase onto it, then build and verify a fork tarball and install it outside CliDeck.';
 
 function runNpm(node, cli, args, timeout = 10_000) {
   return new Promise((resolve, reject) => {

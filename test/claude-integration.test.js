@@ -118,3 +118,66 @@ test('claude-hook sends accurate Content-Length for empty stdin and renders stat
   assert.equal(received.url, '/hooks/sess-1/context');
   assert.equal(Number(received.contentLength), Buffer.byteLength(received.body));
 });
+
+test('a Claude session restarted before its first prompt reclaims its id instead of resuming a conversation that was never written (fork)', (t) => {
+  const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = require('fs');
+  const { tmpdir } = require('os');
+  const { join } = require('path');
+  const config = mkdtempSync(join(tmpdir(), 'clideck-claude-resume-'));
+  t.after(() => rmSync(config, { recursive: true, force: true }));
+  const launch = (options) => {
+    const result = claudeProvider.createLaunch({ port: 1, sessionId: 's', resumeHandle: 'abc-123', claudeConfigDir: config, ...options });
+    result.cleanup();
+    return result.args.slice(-2);
+  };
+  const transcript = join(config, 'projects', '-work', 'abc-123.jsonl');
+  // Claude reports transcript_path from SessionStart on, before the file exists: that is the normal case.
+  assert.deepEqual(launch({ resumeTranscriptPath: transcript }), ['--session-id', 'abc-123']);
+  assert.deepEqual(launch({ resumeTranscriptPath: transcript, resumeAnswered: true }), ['--resume', 'abc-123']);
+  assert.deepEqual(launch({ resumeTranscriptPath: '' }), ['--session-id', 'abc-123']);
+  assert.deepEqual(launch({}), ['--resume', 'abc-123']);
+  assert.deepEqual(launch({ resumeTranscriptPath: transcript, extraArgs: ['--continue'] }), ['--resume', 'abc-123']);
+  mkdirSync(join(config, 'projects', '-work'), { recursive: true });
+  writeFileSync(transcript, '{}\n');
+  assert.deepEqual(launch({ resumeTranscriptPath: transcript }), ['--resume', 'abc-123']);
+  assert.deepEqual(launch({ resumeTranscriptPath: '' }), ['--resume', 'abc-123']);
+  // With no path reported the scan follows the session's own profile (a custom command's env), not the engine's.
+  assert.deepEqual(launch({ resumeTranscriptPath: '', claudeConfigDir: undefined, commandEnv: { CLAUDE_CONFIG_DIR: config } }), ['--resume', 'abc-123']);
+});
+
+test('resumeLaunch tells the provider what a restart before the first prompt looks like', () => {
+  const { HeadlessServer } = require('../src/server');
+  const { mkdtempSync, rmSync } = require('fs');
+  const { tmpdir } = require('os');
+  const { join } = require('path');
+  const dataDir = mkdtempSync(join(tmpdir(), 'clideck-resume-launch-'));
+  const server = new HeadlessServer({ port: 0, dataDir });
+  try {
+    const base = { id: 'x', provider: 'claude-code', cwd: '/tmp', resumeHandle: 'abc-123', transcriptPath: '/nonexistent/abc-123.jsonl' };
+    const unanswered = server.resumeLaunch(claudeProvider, base).providerOptions;
+    assert.equal(unanswered.resumeTranscriptPath, '/nonexistent/abc-123.jsonl');
+    assert.equal(unanswered.resumeAnswered, false);
+    assert.equal(server.resumeLaunch(claudeProvider, { ...base, lastAgentAt: Date.now() }).providerOptions.resumeAnswered, true);
+    const launch = claudeProvider.createLaunch({ port: 1, sessionId: 's', resumeHandle: 'abc-123', ...unanswered });
+    launch.cleanup();
+    assert.deepEqual(launch.args.slice(-2), ['--session-id', 'abc-123']);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('a status-line timeout stops the shell and its children, and runaway output is cut off (fork)', async (t) => {
+  const { mkdtempSync, readFileSync, rmSync } = require('fs');
+  const { tmpdir } = require('os');
+  const { join } = require('path');
+  const { runStatusCommand } = require('../src/claude-statusline');
+  const dir = mkdtempSync(join(tmpdir(), 'clideck-statusline-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pidFile = join(dir, 'child.pid');
+  assert.equal(await runStatusCommand(`sleep 30 & echo $! > '${pidFile}'; wait`, { timeoutMs: 400, env: process.env }), null);
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  assert.equal(await runStatusCommand('yes | head -c 200000', { timeoutMs: 3000, env: process.env }), null);
+  assert.equal((await runStatusCommand('echo fine', { timeoutMs: 3000, env: process.env })).trim(), 'fine');
+});

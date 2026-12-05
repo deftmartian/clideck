@@ -36,13 +36,25 @@ async function fixture(t) {
 
 test('HTTP validates origin/shape/caller/provider before any command can be scheduled', async t => {
   const f = await fixture(t);
-  assert.equal((await fetch(f.httpUrl + '/api/monitors', { headers: { Origin: 'https://evil.example' } })).status, 403);
-  assert.equal((await f.post({ action: 'add' }, { 'Sec-Fetch-Site': 'cross-site' })).status, 403);
-  assert.equal((await f.post({ action: 'add' }, { 'Content-Type': 'text/plain' })).status, 415);
-  assert.equal((await f.post({ action: 'add', callerSessionId: 'absent', command: 'x' })).status, 400);
-  assert.equal((await f.post({ action: 'add', callerSessionId: f.session.id, command: 'x', target: '@missing/target' })).status, 400);
-  assert.equal((await f.post({ action: 'add', callerSessionId: f.session.id, command: 'x', env: { BAD: 'x' } })).status, 400);
-  assert.equal((await f.post({ action: 'add', callerSessionId: f.session.id, command: 'x', once: 'true' })).status, 400);
+  const shell = new AgentSession({ id: 'monitor-test-shell', name: 'Shell', provider: getProvider('shell'), cwd: f.dir });
+  shell.status = 'idle'; shell.sessionStarted = true;
+  shell.terminal = { write() {}, kill: () => shell.handleExit(0, null) };
+  f.server.sessions.set(shell.id, shell); f.server.persistence.register(shell);
+  t.after(() => shell.handleExit(0, null));
+  const rejected = async (response, status, message) => {
+    assert.equal(response.status, status);
+    const body = await response.json();
+    if (message) assert.match(body.error, message);
+  };
+  await rejected(await fetch(f.httpUrl + '/api/monitors', { headers: { Origin: 'https://evil.example' } }), 403, /local/);
+  await rejected(await f.post({ action: 'add' }, { 'Sec-Fetch-Site': 'cross-site' }), 403, /local/);
+  await rejected(await f.post({ action: 'add' }, { 'Content-Type': 'text/plain' }), 415, /Expected JSON/);
+  await rejected(await f.post({ action: 'add', callerSessionId: 'absent', command: 'x' }), 400, /live CliDeck session/);
+  await rejected(await f.post({ action: 'add', callerSessionId: f.session.id, command: 'x', target: '@missing/target' }), 400);
+  await rejected(await f.post({ action: 'add', callerSessionId: f.session.id, command: 'x', env: { BAD: 'x' } }), 400, /Unknown monitor option/);
+  await rejected(await f.post({ action: 'add', callerSessionId: f.session.id, command: 'x', once: 'true' }), 400);
+  await rejected(await f.post({ action: 'add', callerSessionId: shell.id, command: 'x' }), 400, /does not support monitor messages/);
+  await rejected(await f.post({ action: 'add', callerSessionId: f.session.id, command: 'x', at: '2000-01-01T00:00:00Z' }), 400);
   assert.equal(f.server.monitors.rows.length, 0);
 });
 
@@ -56,7 +68,8 @@ test('real session typing guard and interrupted paste produce waiting/uncertain 
   assert.doesNotMatch(f.writes[0], /fresh/);
   f.session.markUserActivity(); await delivering;
   assert.equal(f.server.monitors.rows[0].state, 'uncertain');
-  await new Promise(r => setTimeout(r, 60)); assert.equal(f.writes.includes('\r'), false);
+  // A negative: wait past the 25 ms submit delay, then no Enter may have been sent.
+  await new Promise(r => setTimeout(r, 60)); assert.equal(f.writes.includes('\r'), false, 'no Enter is resent after an interrupted paste');
   f.advance(100_000); await f.server.monitors.tick(); assert.equal(f.writes.length, 1);
   const response = await f.post({ action: 'acknowledge', id }); assert.equal(response.status, 200);
   assert.equal(f.server.monitors.rows[0].pending, null);

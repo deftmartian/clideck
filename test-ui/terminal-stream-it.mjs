@@ -1,21 +1,22 @@
 import assert from 'node:assert/strict';
-import {configureTerminalStream,subscribeTerminal,suspendTerminal,handleTerminalFrame,disconnectTerminalStream,resetTerminalStream} from '../public/js/terminal-stream.js';
+import {configureTerminalStream,subscribeTerminal,suspendTerminal,handleTerminalFrame,disconnectTerminalStream} from '../public/js/terminal-stream.js';
 globalThis.document={visibilityState:'visible'};
 const sent=[],parsed=[];
+const configure=config=>configureTerminalStream({write:(id,data,replay,done)=>parsed.push(done),...config});
 const session={id:'A',live:true,outputBuf:''};
-const store={connected:true,activeId:'A',active:()=>session,applyEvent:event=>parsed.push(event.parsed)};
+const store={connected:true,activeId:'A',active:()=>session,applyEvent:()=>{}};
 const term={cols:80,rows:24,write:(_,callback)=>callback?.(),reset:()=>{}};
-configureTerminalStream({store,term,send:message=>sent.push(message)});
+configure({store,term,send:message=>sent.push(message)});
 subscribeTerminal();
 assert.equal(sent.at(-1).claimResize,true,'visible selection owns the PTY dimensions');
 assert.equal(sent.at(-1).strategy,'auto','reconnect uses the cursor protocol');
 {
  // A subscribe that claims the PTY size must carry the measured pane size, not the terminal's constructor size.
  const unfitted={...term,cols:120,rows:34},claims=[];
- configureTerminalStream({store,term:unfitted,send:message=>claims.push(message),fit:()=>{unfitted.cols=103;unfitted.rows=30;}});
+ configure({store,term:unfitted,send:message=>claims.push(message),fit:()=>{unfitted.cols=103;unfitted.rows=30;}});
  subscribeTerminal();
  assert.deepEqual([claims.at(-1).cols,claims.at(-1).rows],[103,30],'subscribe fits before claiming the PTY size');
- resetTerminalStream();configureTerminalStream({store,term,send:message=>sent.push(message)});
+ disconnectTerminalStream();configure({store,term,send:message=>sent.push(message)});
 }
 handleTerminalFrame({type:'session.sync',id:'A',streamId:1,generation:'one',mode:'snapshot',targetSeq:5});
 handleTerminalFrame({type:'session.snapshot',id:'A',streamId:1,generation:'one',atSeq:5,part:0,parts:1,data:'hello'});
@@ -28,7 +29,7 @@ handleTerminalFrame({type:'output',id:'A',streamId:1,generation:'one',startSeq:5
 disconnectTerminalStream();
 const before=sent.length;parsed.shift()();assert.equal(sent.length,before,'a stale parser callback cannot ACK a disconnected stream');
 subscribeTerminal();assert.equal(sent.at(-1).cursor,undefined,'unparsed output forces a fresh snapshot on reconnect');
-resetTerminalStream();
+disconnectTerminalStream();
 
 // suspendTerminal() with pendingWrites > 0 invalidates cursor (prevents duplicate output on resume)
 sent.length = 0; parsed.length = 0;
@@ -58,7 +59,7 @@ assert.equal(sent.at(-1).strategy,'snapshot');
 {
   const drains = [], coalescedSent = [];
   const asyncTerm = { cols: 80, rows: 24, write: (d, cb) => { if (d === '' && cb) drains.push(cb); else cb?.(); } };
-  configureTerminalStream({ store, term: asyncTerm, send: (m) => coalescedSent.push(m) });
+  configure({ store, term: asyncTerm, send: (m) => coalescedSent.push(m) });
   subscribeTerminal({ snapshot: true });
   subscribeTerminal();
   subscribeTerminal();
@@ -66,8 +67,8 @@ assert.equal(sent.at(-1).strategy,'snapshot');
   for (const cb of drains) cb();
   assert.equal(coalescedSent.length, 1, 'rapid subscribeTerminal calls coalesce into a single subscribe');
   assert.equal(coalescedSent[0].strategy, 'snapshot', 'coalescing preserves snapshot:true');
-  resetTerminalStream();
-  configureTerminalStream({ store, term, send: (m) => sent.push(m) });
+  disconnectTerminalStream();
+  configure({ store, term, send: (m) => sent.push(m) });
 }
 
 // Probe timeout retries main-slot subscribe once before tearing down the WebSocket
@@ -79,7 +80,7 @@ assert.equal(sent.at(-1).strategy,'snapshot');
   globalThis.setTimeout = (fn) => { const id = timers.length + 1; timers.push(fn); return id; };
   globalThis.clearTimeout = () => {};
   try {
-    configureTerminalStream({ store, term, send: (m) => probeSent.push(m), reconnect: () => { reconnects++; } });
+    configure({ store, term, send: (m) => probeSent.push(m), reconnect: () => { reconnects++; } });
     subscribeTerminal();
     assert.equal(probeSent.length, 1);
     assert.equal(reconnects, 0);
@@ -92,8 +93,8 @@ assert.equal(sent.at(-1).strategy,'snapshot');
   } finally {
     globalThis.setTimeout = realSetTimeout;
     globalThis.clearTimeout = realClearTimeout;
-    resetTerminalStream();
-    configureTerminalStream({ store, term, send: (m) => sent.push(m) });
+    disconnectTerminalStream();
+    configure({ store, term, send: (m) => sent.push(m) });
   }
 }
 
@@ -105,7 +106,7 @@ const {Terminal}=createRequire(import.meta.url)('@xterm/headless');
 const terminal=new Terminal({cols:80,rows:24,allowProposedApi:true});
 try {
  const state={id:'queued',live:true,outputBuf:''};
- configureTerminalStream({term:terminal,send:()=>{},store:{connected:true,activeId:'queued',active:()=>state,applyEvent:event=>terminal.write(event.data,event.parsed)}});
+ configure({term:terminal,send:()=>{},store:{connected:true,activeId:'queued',active:()=>state,applyEvent:()=>{}},write:(id,data,replay,done)=>terminal.write(data,done)});
  terminal.write('\x1b[24;1H> OLD');
  handleTerminalFrame({type:'session.sync',id:'queued',streamId:2,generation:'new',mode:'snapshot',targetSeq:10});
  handleTerminalFrame({type:'session.snapshot',id:'queued',streamId:2,generation:'new',atSeq:10,part:0,parts:1,data:'OUTPUT HISTORY\x1b[24;1H> CURSOR'});
@@ -114,7 +115,7 @@ try {
  assert.equal(buffer.getLine(buffer.baseY).translateToString(true),'OUTPUT HISTORY');
  assert.equal(buffer.getLine(buffer.baseY+23).translateToString(true),'> CURSOR');
  console.log('PASS: queued output cannot cross the snapshot reset boundary');
-} finally {resetTerminalStream();terminal.dispose();}
+} finally {disconnectTerminalStream();terminal.dispose();}
 
 const oldReset=new Terminal({cols:80,rows:24,allowProposedApi:true});
 try {

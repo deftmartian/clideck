@@ -21,7 +21,7 @@ test('installs one clideck SessionStart hook, private, and only rewrites when it
     const hooks = read(root);
     assert.deepEqual(Object.keys(hooks), [HOOK_NAME]);
     assert.deepEqual(hooks.clideck.SessionStart, [{ type: 'command', timeout: 5,
-      command: '[ -x "/n/node" ] && [ -f "/h/codex-hook.js" ] || exit 0; exec "/n/node" "/h/codex-hook.js" session-start' }]);
+      command: '[ -x "/n/node" ] && [ -f "/h/codex-hook.js" ] || exit 0; exec "/n/node" "/h/codex-hook.js" session-start antigravity' }]);
     assert.equal(statSync(join(root, 'hooks.json')).mode & 0o777, 0o600);
     assert.equal(ensureAntigravityHooks({ configRoot: root, nodePath: '/n/node', helperPath: '/h/codex-hook.js' }).changed, false);
     assert.equal(ensureAntigravityHooks({ configRoot: root, nodePath: '/n/node', helperPath: '/new/codex-hook.js' }).changed, true, 'a new install path updates it');
@@ -50,7 +50,8 @@ test("keeps the user's own named hooks and never overwrites a file it can't pars
 test('launch resumes by conversation id, keeps a launcher that picks its own, and installs only for real launches', () => {
   const agy = getProvider('antigravity'), root = tempRoot();
   try {
-    assert.deepEqual(agy.createLaunch({}), { command: 'agy', args: [] });
+    assert.deepEqual(agy.createLaunch({ antigravityConfigRoot: root }), { command: 'agy', args: [] });
+    assert.deepEqual(agy.createLaunch({ resumeHandle: 'abcdefgh', antigravityConfigRoot: root }), { command: 'agy', args: ['--conversation', 'abcdefgh'] });
     assert.equal(existsSync(join(root, 'hooks.json')), false);
     const launch = agy.createLaunch({ hookToken: 'tok', resumeHandle: '0b7c9e2a-5d41-4c1e-9a3f-6e8d2b1c4f70', antigravityConfigRoot: root });
     assert.deepEqual(launch.args, ['--conversation', '0b7c9e2a-5d41-4c1e-9a3f-6e8d2b1c4f70']);

@@ -11,10 +11,11 @@
 // Files save (src/files.js saveText): SHA-256 revision conflict check, O_NOFOLLOW, atomic temp-and-rename that
 // keeps mode and owner, hard-link refusal, one mutation at a time, UTF-8 up to 1 MiB.
 //
-// Same request checks as /api/files (loopback peer, same-origin Origin, not Sec-Fetch-Site cross-site,
-// loopback Host) plus a known session that owns the content. There is no token yet: see LOCAL-MAINTENANCE.md.
+// Same request checks as /api/files (request-guard.js: loopback peer, same-origin Origin, Sec-Fetch-Site
+// same-origin/none/absent; the Host gate is server-wide) plus a known session that owns the content. There is no token yet: see LOCAL-MAINTENANCE.md.
 const { MAX_TEXT_BYTES, readText } = require('../files');
 const { ContentError } = require('../content-store');
+const { requireLocal } = require('./request-guard');
 
 const ROUTE = /^\/api\/content\/([A-Za-z0-9_-]+)\/(source|save)$/;
 const STATUS = {
@@ -26,14 +27,6 @@ const STATUS = {
 
 class EditError extends Error {
   constructor(code, message) { super(message); this.code = code; }
-}
-
-// A plain GET carries no Origin, so a DNS-rebound page would pass the shared origin check; require a
-// loopback Host and a same-origin (or navigation-less) fetch for both verbs.
-function allowed(server, req) {
-  const site = req.headers['sec-fetch-site'];
-  if (!server.allowLocalApi(req) || (site && site !== 'same-origin' && site !== 'none')) return false;
-  return server.allowLocalHost(req);
 }
 
 // The entry's file, or an EditError saying why it cannot be edited.
@@ -58,7 +51,7 @@ async function target(server, contentId, sessionId) {
 async function handle(server, req, res, pathname, { sendJson, readJson }) {
   const match = ROUTE.exec(pathname);
   if (!match || (match[2] === 'source') !== (req.method === 'GET') || (match[2] === 'save' && req.method !== 'POST')) return false;
-  if (!allowed(server, req)) { sendJson(res, 403, { ok: false, error: 'local_only' }); return true; }
+  if (!requireLocal(server, req, res)) return true;
   try {
     if (match[2] === 'source') {
       const sessionId = new URL(req.url, 'http://localhost').searchParams.get('sessionId');
@@ -81,7 +74,7 @@ async function handle(server, req, res, pathname, { sendJson, readJson }) {
     const path = await target(server, match[1], body.sessionId);
     sendJson(res, 200, { ok: true, ...await server.files.save(path, body.text, body.revision) });
   } catch (error) {
-    const code = error.code || (/too large/i.test(error.message) ? 'too_large' : 'save_failed');
+    const code = error.code || 'save_failed';
     sendJson(res, STATUS[code] || 400, { ok: false, error: code, message: error.message });
   }
   return true;

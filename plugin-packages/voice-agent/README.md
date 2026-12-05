@@ -55,6 +55,21 @@ Audio travels directly between your browser and OpenAI; the API key stays on
 the CliDeck backend. Old engines must be restarted for the bounded context
 capability; reload the browser for the host audio capability.
 
+## What leaves your computer, and what is stored
+
+- **To OpenAI.** Browser voice sends recent text from the selected Claude or Codex
+  session (the last few turns, capped in size) and the voice requests already
+  submitted to OpenAI as context for the voice model, and microphone audio goes
+  directly from your browser to OpenAI. A phone call sends its brief (destination,
+  objective, context and limits) and the call audio. Anything the session contains
+  can be in that context, so do not enable voice for a session whose recent text must
+  not leave this computer.
+- **Stored in plain text.** The OpenAI API key and the SIP password are saved as
+  plugin settings in CliDeck's `config.json` (mode 0600, not encrypted). Call and
+  browser history (`calls.json`, `browser.json`, mode 0600) hold transcript excerpts
+  and request receipts in plain text; they never hold the API key or SIP secrets.
+  Anyone who can read your CliDeck data directory as you can read all of it.
+
 ## Usage & cost
 
 Open **Usage & cost** from the plugin's settings, session plugin menu or voice
@@ -193,7 +208,10 @@ limit. Control loss attempts a remote hangup. Plugin shutdown and restart
 explicitly end known calls; a sudden crash or sleep can prevent cleanup, so use
 the carrier's call controls when necessary. A failed hangup remains uncertain
 and can be retried explicitly with `stop`. Never automatically redial an
-uncertain creation; inspect OpenAI/carrier history first.
+uncertain creation; inspect OpenAI/carrier history first. If creation was
+interrupted before OpenAI returned a call ID, nothing can be hung up: after
+inspecting that history, `voice-agent/stop <call-id> --acknowledge` marks the
+call failed so it stops counting against the active-call limit.
 
 `finalized: true` means OpenAI delivered its final session event and usage.
 Successful hangup without that event can end a call with `finalized: false`;
@@ -201,20 +219,41 @@ final usage is unconfirmed. Carrier charges and model/tool usage are separate.
 
 Call records, bounded transcript excerpts and request receipts live in the
 plugin's private `calls.json` (mode 0600). Audio is not recorded. History is
-limited to 100 calls; transcript truncation is exposed in status. Archive the
-store only with the plugin disabled and every call resolved. The plugin does
-not delete history to hide unresolved calls. It never persists API/SIP secrets
+limited to 100 calls; when it is full, the oldest ended or failed calls are
+dropped to make room, never an active or uncertain one. Transcript truncation
+is exposed in status. Archive the store only with the plugin disabled and every
+call resolved. It never persists API/SIP secrets
 in call records. Other trusted local plugins have the user's filesystem access.
+
+## Older Voice Agent copies in the plugins folder
+
+Voice Agent now ships with CliDeck and uses CliDeck's own `ws`. If an earlier version
+copied it into your plugins folder (`plugins/voice-agent` in the CliDeck data
+directory), that copy takes priority and still carries its own `vendor/ws` 8.21.0,
+which has GHSA-37g9-w4hg-h9qr. CliDeck does not delete plugin folders for you. Check
+in Settings > Plugins: if Voice Agent is shown as a folder install rather than
+bundled, use its Remove button (or delete that folder
+while CliDeck is stopped) and restart. The bundled copy comes back switched off, and
+your settings stay.
+
+## Trust boundary: approval gates are advisory
+
+The plugin's approval steps (and the Configure window itself) are enforced inside the
+plugin, on messages that arrive from the CliDeck page. CliDeck does not tell those
+messages apart from ones sent by another local WebSocket client, so a process that can
+reach the engine's socket, including an agent running in a session, can send the same
+messages. CliDeck adds no confirmation prompt and no per-page token for this: the
+loopback-only listener, the Origin check and the operating-system user are the only
+boundary. In practice an agent in a Claude or Codex session can start a phone call to any number once SIP is configured (up to 4 at once, 600 seconds each) without asking, and can read or hang up any call. Keep the plugin disabled if you do not accept that.
 
 ## Development
 
-Run `node --test test/voice-agent.test.js` from the CliDeck repo. Tests use fake
+Run `npm test -- test/voice-agent.test.js` from the CliDeck repo (`npm test` preloads the hermetic test environment; plain `node --test` does not). Tests use fake
 providers and an isolated engine; they do not place real calls. UI tests run with
 `node test-ui/voice-agent-plugin-it.mjs`.
 
-`vendor/ws` is the MIT-licensed ws 8.21.0 package, copied from the repo's existing
-dependency with its LICENSE. It is bundled so installing the plugin never needs
-npm. Call logic is in `calls.js`, OpenAI transport in `openai.js`, command/UI
+The plugin uses CliDeck's own `ws` dependency (the fork's patched version), not a
+vendored copy. Call logic is in `calls.js`, OpenAI transport in `openai.js`, command/UI
 routing in `server.js`. The plugin does not use a terminal-input workaround.
 
 API references: [OpenAI SIP](https://developers.openai.com/api/docs/guides/voice-sip),

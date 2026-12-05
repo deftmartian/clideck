@@ -21,7 +21,7 @@ import {
 } from "./groups/model.js";
 import {
   loadLayout, hydrateEntry, markDirty as markStorageDirty, flushDirty,
-  snapshotLayout as snapshotStorageLayout, forgetLayout, sweepOrphanLayouts,
+  forgetLayout, sweepOrphanLayouts,
   registerRestorer, hasRestorers, restoreTabs,
 } from "./groups/storage.js";
 import {
@@ -73,8 +73,8 @@ const dragCtl = createCrossDragController({
 });
 
 export function initGroups(options) {
+  if (initialized || !options.bodyEl) return;
   ({ docks, render, tabsEl, bodyEl, termPanel } = options);
-  if (!bodyEl || initialized) return;
   initialized = true;
   // A group gains focus on any gesture inside it. A click into a preview never reaches this document, but the
   // window loses focus to the frame, which is how that case is caught.
@@ -111,7 +111,7 @@ export function initGroups(options) {
 // assignment keeps its meaning: reading it gives the FOCUSED group's active tab; writing a document activates
 // it in its own group without moving focus; writing TERMINAL_TAB fronts the terminal and focuses its group.
 export function newEntry(sid) {
-  const entry = { sid, items: [], groups: [newGroup(null, 1)], termGroup: 0, focus: 0, dir: "row", saved: null, restoreUntil: 0 };
+  const entry = { sid, items: [], groups: [newGroup(null, 1)], termGroup: 0, focus: 0, saved: null, restoreUntil: 0 };
   Object.defineProperty(entry, "activeId", {
     enumerable: true,
     get() { const g = entry.groups[entry.focus] || entry.groups[0]; return g ? g.activeId : null; },
@@ -123,7 +123,6 @@ export function newEntry(sid) {
 
 const placeItem = (entry, item, replay, ev) => placeModelItem(entry, item, replay, ev, cap);
 export function normalize(entry) { normalizeModel(entry, placeItem); }
-export function pruneEntry(entry) { normalize(entry); }
 export function placeTab(entry, item, ev) { return placeModelTab(entry, item, ev, cap); }
 
 function activate(entry, id) {
@@ -268,10 +267,11 @@ export function reorder(strip, from, to) {
 }
 
 // ── focus ────────────────────────────────────────────────────────────────────────────────────────────────
-function focusGroup(entry, g) {
+// Gives group `g` the focus. `paint: false` is for callers that re-render straight after.
+function focusGroup(entry, g, { paint = true } = {}) {
   if (!entry || !validGroup(entry, g) || entry.focus === g) return false;
   entry.focus = g; entry.groups[g].at = nextClock();
-  paintFocus(entry);
+  if (paint) paintFocus(entry);
   markDirty(entry);
   return true;
 }
@@ -280,10 +280,7 @@ function focusGroup(entry, g) {
 export function focusTabGroup(entry, id) {
   if (!entry) return false;
   const g = id === TERMINAL_TAB ? entry.termGroup : (entry.items.find((it) => it.id === id) || {}).group;
-  if (!validGroup(entry, g) || g === entry.focus) return false;
-  entry.focus = g; entry.groups[g].at = nextClock();
-  markDirty(entry);
-  return true;
+  return focusGroup(entry, g, { paint: false });
 }
 
 // The preview bridge reports a pointer inside a preview, which never reaches this document.
@@ -351,7 +348,7 @@ function onKey(e) {
   }
 }
 
-export function splitFocused(entry) {
+function splitFocused(entry) {
   normalize(entry);
   let id = entry.activeId;
   if (id === TERMINAL_TAB) {
@@ -367,8 +364,7 @@ function focusNext(entry) {
   const d = view.findIndex((v) => v.groups.includes(entry.focus));
   const next = view[(d + 1) % view.length];
   const g = shownGroup(entry, next.groups);
-  entry.focus = g; entry.groups[g].at = nextClock();
-  markDirty(entry);
+  focusGroup(entry, g, { paint: false });
   render();                                    // a terminal group refits and takes the keyboard there
   if (entry.groups[g].activeId !== TERMINAL_TAB) focusBody(entry.items.find((it) => it.id === entry.groups[g].activeId));
 }
@@ -473,16 +469,6 @@ export function groupMenuItems(entry, id) {
   return [...rows, ...extraRows(entry)];
 }
 
-// Bring a tab forward in its group and give that group focus.
-export function focusTabById(sid, id) {
-  const entry = docks && docks.get(sid);
-  if (!entry || !entry.items.some((it) => it.id === id)) return false;
-  entry.activeId = id;
-  focusTabGroup(entry, id);
-  if (sid === store.activeId) render();
-  return true;
-}
-
 // Called by content-dock at the end of every render: saves the layout and tells listeners (side shells take or
 // release their transport slot as their tab is shown or hidden).
 const renderListeners = [];
@@ -525,6 +511,5 @@ export function hitDropStrip(x, y, railEl) {
 // ── persistence ──────────────────────────────────────────────────────────────────────────────────────────
 const flush = (force) => flushDirty(force, (sid) => docks && docks.get(sid), normalize);
 export function markDirty(entry, force) { markStorageDirty(entry, force, flush); }
-export function snapshotLayout(entry) { snapshotStorageLayout(entry, normalize); }
 export function __flushGroupsForTest() { flush(false); }
 export function __blurPollActiveForTest() { return !!blurPoll; }

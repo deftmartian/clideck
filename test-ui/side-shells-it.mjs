@@ -9,7 +9,8 @@ const ws = installFakeWs();
 const mk = (tag, id, parent = document.body) => { const el = document.createElement(tag); el.id = id; parent.appendChild(el); return el; };
 mk("div", "rp");
 const thActions = document.createElement("div"); thActions.className = "th-actions"; document.body.appendChild(thActions);
-mk("button", "th-files", thActions);
+mk("div", "main").className = "main";
+mk("button", "th-history", thActions);
 const paneTabs = mk("div", "pane-tabs"), paneBody = mk("div", "pane-body");
 const termPanel = mk("div", "term-panel", paneBody); mk("div", "term", termPanel);
 const WIDE = { left: 0, top: 0, right: 1200, bottom: 800, width: 1200, height: 800 };
@@ -35,11 +36,12 @@ window.confirm = () => confirmAnswer;
 
 const { store } = await import("../public/js/store.js");
 const { connectWs } = await import("../public/js/ws.js");
-const { initContentDock, presentInDock } = await import("../public/js/ui/content-dock.js");
+const dock = await import("../public/js/ui/content-dock.js");
+const { initContentDock, presentInDock } = dock;
 const { configureTerminalStream, resumeTerminal } = await import("../public/js/terminal-stream.js");
 const side = await import("../public/js/fork-side-terminal.js");
 const hotkeys = await import("../public/js/ui/hotkeys.js");
-const { initFiles } = await import("../public/js/ui/files.js");
+const { initFilesDock } = await import("../public/js/fork-files-dock.js");
 const { resolveActions, runAction } = await import("../public/js/ui/action-registry.js");
 const checks = [];
 const ok = (name, pass) => { checks.push([name, !!pass]); console.log((pass ? "  ok   " : "  FAIL ") + name); };
@@ -64,7 +66,7 @@ store.applyEvent({ type: "session.created", sessionId: "P", provider: "claude-co
 store.select("P");
 const mainTerm = { cols: 80, rows: 24, write: (_d, cb) => cb?.() };
 configureTerminalStream({ store, term: mainTerm, send: (m) => ws.sent.push(m) });
-initContentDock(); side.initSideShells(); initFiles();
+initContentDock(); initFilesDock(); side.initSideShells();
 await tick();
 
 // ── without the engine's slots, nothing is offered ──
@@ -73,6 +75,7 @@ dom.winFire("keydown", { ctrlKey: true, altKey: true, code: "Backquote", stopPro
 presentInDock({ sessionId: "P", contentId: "DOC", kind: "text", name: "doc.txt", url: "/content/DOC" }); await tick();
 ok("an engine without slots offers no side shell (shortcut or menu)", shellCreates().length === 0 && !menuFor("T").some((m) => m.textContent === "Open a side shell"));
 ok("nor a header button or a session-menu row", headerBtn()?.parentNode === thActions && headerBtn().hidden === true && !(await menuAction("P")));
+ok("the side shell button sits right after the Files dock button", headerBtn().previousSibling?.id === "th-files-dock");
 
 // ── open one with the shortcut ──
 resumeTerminal({ type: "sessions.inventory", ids: ["P"], features: ["slots"] });
@@ -112,7 +115,20 @@ const sideKey = (extra) => { let prevented = false; const accepted = terms[0].ke
 terms[0].selection = "picked";
 const sideCopy = sideKey({ ctrlKey: true, shiftKey: true, code: "KeyC", key: "C" });
 ok("Ctrl+Shift+C copies in a side shell and is cancelled", sideCopy.accepted === false && sideCopy.prevented === true && terms[0].selection === "picked");
-ok("Ctrl+C copies, clears, and the second Ctrl+C is ^C", sideKey({ ctrlKey: true, code: "KeyC", key: "c" }).accepted === false && terms[0].selection === "" && sideKey({ ctrlKey: true, code: "KeyC", key: "c" }).accepted === true);
+// A copy that fails (no clipboard, no execCommand) keeps the selection, so the next Ctrl+C is still a copy attempt.
+const hadNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+Object.defineProperty(globalThis, "navigator", { value: { clipboard: { writeText: () => Promise.reject(new Error("denied")) } }, configurable: true });
+terms[0].selection = "kept";
+const realExec = document.execCommand; document.execCommand = () => false;
+ok("a failed Ctrl+C copy is still cancelled", sideKey({ ctrlKey: true, code: "KeyC", key: "c" }).accepted === false);
+await new Promise((resolve) => setTimeout(resolve, 20));
+ok("and keeps the selection", terms[0].selection === "kept");
+document.execCommand = realExec;
+let copied = "";
+Object.defineProperty(globalThis, "navigator", { value: { clipboard: { writeText: async (t) => { copied = t; } } }, configurable: true });
+terms[0].selection = "picked";
+ok("Ctrl+C copies, clears, and the second Ctrl+C is ^C", sideKey({ ctrlKey: true, code: "KeyC", key: "c" }).accepted === false && (await new Promise((resolve) => setTimeout(resolve, 20)), terms[0].selection === "") && copied === "picked" && sideKey({ ctrlKey: true, code: "KeyC", key: "c" }).accepted === true);
+if (hadNavigator) Object.defineProperty(globalThis, "navigator", hadNavigator); else delete globalThis.navigator;
 let dictations = 0, readAloud = 0;
 hotkeys.registerHotkey("smart-dictation", "Ctrl+Alt+KeyM", () => { dictations++; });
 hotkeys.registerHotkey("supertonic", "Ctrl+Alt+KeyR", () => { readAloud++; });
@@ -205,7 +221,9 @@ document.body.classList.remove("mobile-ui");
 side.interceptSideShell({ type: "session.created", sessionId: "QD", sideOf: "Q", name: "Shell 2", live: false }); await tick();
 ok("a dormant side shell is kept out of the store and gets no tab", !store.sessions.has("QD") && !layout().includes("shell:QD"));
 
-// ── Files comes back into its saved group ──
+// ── a client-built tab comes back into its saved group (a stand-in for the Changes view's restorer) ──
+const { registerRestorer } = await import("../public/js/fork-groups.js");
+registerRestorer("workspace:$core/files", (sessionId) => dock.openWorkspaceTab("$core", { id: "files", title: "Files", build: () => document.createElement("div") }, { sessionId, background: true }));
 localStorage.setItem("clideck.groups.v1:F", JSON.stringify({ dir: "row", sizes: [0.5, 0.5], term: 0, focus: 0,
   groups: [{ active: "terminal", tabs: ["terminal"] }, { active: "workspace:$core/files", tabs: ["workspace:$core/files"] }] }));
 store.applyEvent({ type: "session.created", sessionId: "F", provider: "claude-code", name: "Agent 3", cwd: "/tmp", live: true, pid: 3 });
@@ -314,6 +332,12 @@ ok("the row action runs", store.activeId === "CRE" && (await runAction(rowAction
 ok("it selects that session, then asks for its side shell", store.activeId === "ROW" && shellCreates().length === beforeRow + 1 && shellCreates().at(-1).sideOf === "ROW");
 store.select("DORM"); await tick();
 ok("the header button hides for a dormant session", headerBtn().hidden === true);
+
+// ── a shell announced before its parent still gets its tab once the parent is known ──
+side.interceptSideShell({ type: "session.created", sessionId: "LS", sideOf: "LATE", name: "Late shell", live: true }); await tick();
+store.applyEvent({ type: "session.created", sessionId: "LATE", provider: "claude-code", name: "Late", cwd: "/tmp", live: true, pid: 11 });
+store.select("LATE"); await tick();
+ok("a side shell whose session.created came before its parent's gets a tab when the parent arrives", layout().includes("shell:LS"));
 
 if (checks.some(([, pass]) => !pass)) process.exitCode = 1;
 else console.log(`\n${checks.length}/${checks.length} side shell checks passed`);

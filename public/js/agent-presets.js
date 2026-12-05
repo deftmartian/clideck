@@ -1,4 +1,4 @@
-// Client-side agent metadata for the 7 built-in providers. The engine's availability check reports
+// Client-side agent metadata for the built-in providers that have install hints (Grok has no preset). The engine's availability check reports
 // {available, version, error} but NOT the install command or a minimum version — so this table supplies the
 // "Add" (install) and "Update" (outdated) hints. Ported from v1 agent-presets.json. Keyed by the engine
 // provider id (providers-ui.js). Shell is always available and has nothing to install.

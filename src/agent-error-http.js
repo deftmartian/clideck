@@ -25,7 +25,7 @@ async function handleAgentErrorHttp(server, req, res, readJson, sendJson) {
       else server.agentErrors.acknowledge(caller.entry.id, body.id);
     }
     sendJson(res, 200, { notices: [...server.agentErrors.list(caller.entry.id), ...(server.pluginRequests?.errorNotices(caller.entry.id) || [])],
-      ...(server.agentErrors.error && { error: server.agentErrors.error }) });
+      ...(server.agentErrors.error && { storeError: server.agentErrors.error }) });
   } catch (error) { sendJson(res, 400, { error: error.message }); }
   return true;
 }

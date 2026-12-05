@@ -2,39 +2,43 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ServerCapture } = require('../../src/fork/server-capture');
 
-const loadFilter = () => import('../../public/js/terminal-replies.js');
+const loadShared = () => import('../../public/js/terminal-shared.js');
+const { Terminal } = require('@xterm/headless');
 
-test('browser reply filter blocks terminal reports without eating user input', async () => {
-  const { isTerminalReply } = await loadFilter();
-  for (const report of [
-    '\x1bP>|xterm.js(6.0.0)\x1b\\', '\x1bP>|xterm.js(6.1.0-beta.292)\x1b\\',
-    '\x1b[?1;2c', '\x1b[>0;276;0c', '\x1b[24;80R', '\x1b[0n', '\x1b[?2026;1$y',
-    '\x1b[?997;1n', '\x1b[?997;2n',
-    '\x1b[?0u', '\x1b[?1;2u',
-    '\x1bP1$r0m\x1b\\', '\x1b]11;rgb:0000/0000/0000\x07',
-    '\x1b]4;0;rgb:0000/0000/0000\x07', '\x1b]4;15;rgb:ffff/ffff/ffff\x1b\\',
-    '\x1b_Gi=1;OK\x1b\\',
-    '\x1b[?1;2c\x1b[?997;1n\x1b]4;0;rgb:0000/0000/0000\x07\x1b[?0u',
-    '\x1bP>|xterm.js(6.0.0)\x1b\\\x1bP1$r0m\x1b\\',
-  ]) assert.equal(isTerminalReply(report), true, JSON.stringify(report));
-  for (const input of [
-    '', 'hello', '\r', '\x1b[A', '\x1b[1;5D', '\x1b[200~hello\x1b[201~',
-    '>|xterm.js(6.0.0)', 'please explain \x1b[6n',
-    '\x1b[?997;3n', '\x1b[?1;2chello',
-    '\x1bP>|xterm.js(6.0.0)\x1b\\hello\x1bP1$r0m\x1b\\',
-  ]) assert.equal(isTerminalReply(input), false, JSON.stringify(input));
+test('the browser terminal answers no query, and keys that look like replies are input', async () => {
+  // createXterm is the one place the app silences its terminals; build through it, on the headless class.
+  globalThis.window = { Terminal };
+  const { createXterm, isDroppedInput } = await loadShared();
+  const emitted = [];
+  const term = createXterm({ cols: 80, rows: 24 });
+  try {
+    term.onData(data => emitted.push(data));
+    const queries = '\x1b[>0q\x1b[6n\x1b[5n\x1b[?6n\x1b[c\x1b[>c\x1b[=c\x1b[?2026$p\x1b[4$p\x1b[?u\x1bP$qm\x1b\\';
+    await new Promise(resolve => term.write('ready\r\n' + queries, resolve));
+    assert.deepEqual(emitted, [], 'no query is answered');
+    term.input('typed');
+    assert.deepEqual(emitted, ['typed']);
+    // The same queries, unsilenced, are answered: the handlers are what keeps them quiet.
+    const plain = new Terminal({ cols: 80, rows: 24, allowProposedApi: true });
+    const answered = [];
+    plain.onData(data => answered.push(data));
+    await new Promise(resolve => plain.write(queries, resolve));
+    plain.dispose();
+    assert.ok(answered.length >= 6, 'negative control: ' + answered.length);
+  } finally { term.dispose(); delete globalThis.window; }
+  assert.equal(isDroppedInput('\x1b[?997;1n'), true, 'the colour-scheme notification xterm raises itself is dropped');
+  assert.equal(isDroppedInput('\x1b[I\x1b[O'), true);
+  for (const input of ['', 'x', '\x1b[A', '\x1b[1;2R', '\x1b[1;5R', '\x1b[24;80R', '\x1b[Ia', '\x1b[200~\x1b[I\x1b[201~']) assert.equal(isDroppedInput(input), false, JSON.stringify(input));
 });
 
 test('headless owns each query response and snapshots never repeat version queries', async () => {
   const reports = [];
   const capture = new ServerCapture({ cols: 80, rows: 24, onReply: s => reports.push(s) });
-  const { isTerminalReply } = await loadFilter();
   try {
     const text = 'ready\r\n\x1b[>0q\x1b[6n\x1b[c';
     capture.write(text, text.length);
     await capture.barrier(text.length);
     assert.equal(reports.length, 3);
-    assert.ok(reports.every(isTerminalReply));
     assert.ok(reports.some(reply => reply.includes('xterm.js(')));
     const snapshot = await capture.snapshot();
     assert.doesNotMatch(snapshot.data, /\x1b\[>0q/);

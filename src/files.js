@@ -18,7 +18,12 @@ function child(parent, name) {
   return join(pathValue(parent), name);
 }
 async function readText(path) {
-  const handle = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let handle;
+  try { handle = await fs.open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) {
+    if (error.code === 'ELOOP') fail("Open the link's target to edit it.", 'ELOOP');
+    throw error;
+  }
   try {
     const info = await handle.stat();
     if (!info.isFile()) fail('Only regular text files can be edited.', 'not_text');
@@ -100,21 +105,31 @@ async function saveText(path, text, expectedRevision) {
   if (current.links > 1) fail('Use another editor for hard-linked files to preserve their link relationships.', 'hard_link');
   if (expectedRevision !== current.revision) fail('The file changed on disk. Copy your edits, then reopen it before saving.', 'conflict');
   const temp = join(dirname(path), `.clideck-${randomUUID()}.tmp`);
+  // One descriptor from creation to rename: chown and chmod act on the open file, never on a name another process
+  // could have swapped for a link in a shared directory, and the data is flushed before the rename publishes it.
+  let handle;
   try {
-    await fs.writeFile(temp, text, { flag: 'wx', mode: 0o600 });
-    const tempInfo = await fs.stat(temp);
+    handle = await fs.open(temp, 'wx', 0o600);
+    await handle.writeFile(text);
+    const tempInfo = await handle.stat();
     if (tempInfo.uid !== current.uid || tempInfo.gid !== current.gid) {
       try {
-        await fs.chown(temp, current.uid, current.gid);
+        await handle.chown(current.uid, current.gid);
       } catch (error) {
         if (!['EPERM', 'ENOTSUP', 'ENOSYS'].includes(error.code)) throw error;
       }
     }
-    await fs.chmod(temp, current.mode);
+    await handle.chmod(current.mode);
+    await handle.sync();
+    await handle.close();
+    handle = null;
     // Recheck immediately before replacement; a stale editor must not overwrite newer text.
     if ((await readText(path)).revision !== current.revision) fail('The file changed while saving. Reopen it before saving.', 'conflict');
     await fs.rename(temp, path);
-  } finally { await fs.unlink(temp).catch(() => {}); }
+  } finally {
+    await handle?.close().catch(() => {});
+    await fs.unlink(temp).catch(() => {});
+  }
   return { path, revision: revision(Buffer.from(text)) };
 }
 
@@ -139,7 +154,7 @@ class Files {
     if (body.action === 'create') {
       const target = child(path, body.name);
       if (body.kind === 'directory') await fs.mkdir(target);
-      else if (body.kind === 'file') await (await fs.open(target, 'wx', 0o600)).close();
+      else if (body.kind === 'file') await (await fs.open(target, 'wx', 0o666)).close();   // the umask decides, like any other new file
       else fail('Choose file or folder.');
       return { path: target };
     }

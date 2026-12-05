@@ -12,7 +12,7 @@ const {
   statSync,
 } = require('fs');
 const { randomUUID } = require('crypto');
-const { basename, join, resolve, sep } = require('path');
+const { basename, isAbsolute, join, resolve, sep } = require('path');
 const { Worker } = require('worker_threads');
 const { ensurePrivateDataDir } = require('./private-data-dir');
 const { migrateShortcutDefaults } = require('./fork/plugin-shortcut-migration');   // fork
@@ -45,6 +45,20 @@ function clone(value) {
 function boundedText(value, max = MAX_COMMAND_RESULT) {
   const text = String(value == null ? '' : value);
   return Buffer.byteLength(text) <= max ? text : `${text.slice(0, max)}\n[output truncated]\n`;
+}
+
+// Changes when the manifest is edited, so a refresh can pick up a repair.
+function manifestStamp(directory) {
+  try {
+    const info = statSync(join(directory, 'clideck-plugin.json'));
+    return `${info.mtimeMs}:${info.size}`;
+  } catch { return ''; }
+}
+
+// Plugin commands may name a timeout; anything that is not a finite number gets the default.
+function commandTimeout(value, max = COMMAND_TIMEOUT_MS) {
+  const requested = Number(value);
+  return Math.min(max, Math.max(1000, Number.isFinite(requested) && requested > 0 ? requested : 60_000));
 }
 
 function pluginState(config, id) {
@@ -190,7 +204,7 @@ class PluginManager {
         ids.add(id);
         names.add(name);
       }
-      return { ...candidate, duplicate };
+      return { ...candidate, duplicate, manifestStamp: manifestStamp(candidate.directory) };
     });
   }
 
@@ -508,7 +522,7 @@ class PluginManager {
     }
     const requestId = randomUUID();
     const result = await new Promise((resolveCommand, rejectCommand) => {
-      const timeoutMs = Math.min(COMMAND_TIMEOUT_MS, Math.max(1000, Number(request.timeoutMs || 60_000)));
+      const timeoutMs = commandTimeout(request.timeoutMs);
       const timer = setTimeout(() => {
         record.pending.delete(requestId);
         const error = new Error('Plugin command timed out.');
@@ -517,14 +531,21 @@ class PluginManager {
       }, timeoutMs);
       timer.unref?.();
       record.pending.set(requestId, { resolve: resolveCommand, reject: rejectCommand, timer });
-      record.worker.postMessage({
-        type: 'command',
-        requestId,
-        command,
-        args: request.args || [],
-        stdin: request.stdin || '',
-        sessionId: request.sessionId || '',
-      });
+      try {
+        record.worker.postMessage({
+          type: 'command',
+          requestId,
+          command,
+          args: request.args || [],
+          stdin: request.stdin || '',
+          sessionId: request.sessionId || '',
+        });
+      } catch (error) {
+        // A message that cannot be cloned must not leave the timer and pending entry behind.
+        clearTimeout(timer);
+        record.pending.delete(requestId);
+        rejectCommand(error);
+      }
     });
     if (typeof result === 'string' || result == null) {
       return { stdout: boundedText(result || ''), stderr: '', exitCode: 0 };
@@ -540,8 +561,10 @@ class PluginManager {
     const record = this.records.get(id);
     if (!record) return false;
     if (record.enabled === enabled) return true;
-    record.enabled = enabled;
+    // Persist first: while config recovery holds writes this throws, and the plugin must not
+    // be left switched in memory but not on disk.
     this.persistState(id, { enabled });
+    record.enabled = enabled;
     if (enabled) await this.load(record);
     else {
       await this.stopRecord(record);
@@ -559,8 +582,9 @@ class PluginManager {
     for (const [key, value] of Object.entries(patch)) {
       if (!validateSettingValue(definitions.get(key), value)) return false;
     }
-    record.settings = { ...record.settings, ...clone(patch) };
-    this.persistState(id, { settings: record.settings });
+    const settings = { ...record.settings, ...clone(patch) };
+    this.persistState(id, { settings });
+    record.settings = settings;
     if (record.worker) record.worker.postMessage({ type: 'settings', settings: record.settings });
     this.emitChange();
     return true;
@@ -573,11 +597,17 @@ class PluginManager {
       if (seen.has(id)) continue;
       seen.add(id);
       const previous = this.records.get(id);
-      if (previous?.directory === candidate.directory) continue;
+      // A plugin that failed to load is retried (its error says to repair and refresh), and an
+      // edited manifest is read again.
+      const retry = ['failed', 'incompatible'].includes(previous?.status)
+        || previous?.manifestStamp !== candidate.manifestStamp;
+      if (previous?.directory === candidate.directory && !retry) continue;
       // Removing an older folder copy exposes the shipped plugin, switched off.
       const fallback = previous?.source === 'user' && candidate.source === 'bundled';
       if (previous) await this.stopRecord(previous);
-      if (fallback) this.persistState(id, { enabled: false });
+      // The shipped plugin comes back switched off. If config recovery refuses the write, that holds
+      // for this run only: the saved choice is unchanged and applies again on restart.
+      if (fallback) { try { this.persistState(id, { enabled: false }); } catch { /* kept in memory only */ } }
       const record = this.makeRecord(candidate);
       if (fallback) record.enabled = false;
       this.records.set(id, record);
@@ -670,18 +700,19 @@ class PluginManager {
     const record = this.records.get(id);
     if (!record || !record.enabled || record.status !== 'ready') return null;
     const client = relativePath === 'client.js';
+    const relative = client ? 'client.js' : String(relativePath).replace(/^public\//, '');
+    if (isAbsolute(relative) || relative.split(/[\\/]/).some((part) => !part)) return null;
     const root = client ? record.directory : join(record.directory, 'public');
-    const path = resolve(root, client ? 'client.js' : relativePath.replace(/^public\//, ''));
-    let real;
+    // A plugin without public/ has no root to resolve; that is a missing asset, not an error.
     try {
-      real = realpathSync(path);
+      const canonicalRoot = realpathSync(root);
+      const real = realpathSync(resolve(root, relative));
       if (!statSync(real).isFile()) return null;
+      if (real !== canonicalRoot && !real.startsWith(`${canonicalRoot}${sep}`)) return null;
+      return real;
     } catch {
       return null;
     }
-    const canonicalRoot = realpathSync(root);
-    if (real !== canonicalRoot && !real.startsWith(`${canonicalRoot}${sep}`)) return null;
-    return real;
   }
 
   async stopRecord(record) {

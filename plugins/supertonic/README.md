@@ -26,7 +26,7 @@ large blocks happens before speech chunking; prose read-along keeps its original
 source offsets. This recognizes common Markdown and terminal box tables, rather
 than every possible document layout.
 
-The immutable Supertonic model and ONNX WebAssembly runtime download on first use (about 400 MB combined). CliDeck stores the model in the browser cache for later sessions. WebGPU is preferred, with a WASM fallback. Choose a voice, preview it, or set a conflict-safe selection shortcut in Settings > Plugins > Supertonic Voice. Repeating the shortcut for the same text pauses or resumes the cached clip; changed text is synthesized once. English technical normalization programmatically expands numbers, money, dates, time, decimals, and ordinals before applying the vocabulary lexicon.
+The ONNX WebAssembly runtime ships with the plugin (vendored, no CDN). The immutable Supertonic model downloads on first use (about 380 MB) and every file is SHA-256 checked before use; a file that does not match is discarded. CliDeck stores the model in the browser cache for later sessions. WebGPU is preferred, with a WASM fallback. Choose a voice, preview it, or set a conflict-safe selection shortcut in Settings > Plugins > Supertonic Voice. Repeating the shortcut for the same text pauses or resumes the cached clip; changed text is synthesized once. English technical normalization programmatically expands numbers, money, dates, time, decimals, and ordinals before applying the vocabulary lexicon.
 
 The voices are Female 1 (Tifa), Female 2 (Emma), Yara, Mika, Chun-Li, Jake,
 Kabbi, Lilly, Lola, Myers, Nikki and Transi. Female 1 and Female 2 retain their
@@ -96,3 +96,5 @@ goes away, or it takes longer than 55 minutes.
 Supertonic sample code is MIT licensed. The model is OpenRAIL-M licensed. Upstream announced that its repository will be archived after July 2026, so this integration pins the last published Supertonic 3 model revision rather than tracking a moving endpoint. See `THIRD-PARTY-NOTICES.md`.
 
 Additional voice profiles are trained locally with the recovered community cloner. See [VOICE-CLONING.md](VOICE-CLONING.md) for preparation, training, preview, and import steps.
+
+Read-aloud needs a secure browser context: open CliDeck over HTTPS or on `localhost`. Over plain HTTP on a LAN address the browser has no `crypto.subtle`, so the model files cannot be checked and loading stops with an error instead of using unchecked files.

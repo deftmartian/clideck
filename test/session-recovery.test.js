@@ -54,7 +54,12 @@ test('registry saves retain a previous valid snapshot and seed a recovery copy o
   persistence.update('one', { name: 'After' }, true);
   assert.equal(JSON.parse(readFileSync(backup))[0].name, 'Before');
   persistence.flush();
-  assert.equal(JSON.parse(readFileSync(backup))[0].name, 'Before');
+  assert.equal(JSON.parse(readFileSync(backup))[0].name, 'Before', 'the backup is the snapshot before the latest save');
+  assert.equal(JSON.parse(readFileSync(join(dataDir, 'sessions.json')))[0].name, 'After');
+  persistence.update('one', { name: 'Later' }, true);
+  persistence.flush();
+  assert.equal(JSON.parse(readFileSync(backup))[0].name, 'After', 'the next save rotates the backup forward');
+  assert.equal(JSON.parse(readFileSync(join(dataDir, 'sessions.json')))[0].name, 'Later');
   persistence.close();
 });
 
@@ -66,13 +71,15 @@ test('session download includes current registry and projects without plugin cre
   server.persistence.register({ ...entry, provider: { id: 'codex' }, name: 'Current' });
   server.configStore.update({ projects: [{ id: 'project', name: 'Project', path: '/tmp', color: '', collapsed: false }], plugins: { private: { secret: 'do-not-export' } } });
   const url = `http://127.0.0.1:${server.port}/api/session/backup`;
-  const response = await fetch(url);
+  const post = (headers = {}) => fetch(url, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify({ browser: {} }) });
+  const response = await post();
   assert.equal(response.status, 200);
-  assert.match(response.headers.get('content-disposition'), /attachment; filename="clideck-sessions-/);
+  assert.match(response.headers.get('content-disposition'), /attachment; filename="clideck-backup-/);
   const backup = await response.json();
-  assert.equal(backup.format, 'clideck-session-backup');
+  assert.equal(backup.format, 'clideck-backup');
   assert.equal(backup.sessions[0].name, 'Current');
   assert.equal(backup.projects[0].id, 'project');
   assert.equal(JSON.stringify(backup).includes('do-not-export'), false);
-  assert.equal((await fetch(url, { headers: { Origin: 'https://example.com' } })).status, 403);
+  assert.equal((await post({ Origin: 'https://example.com' })).status, 403);
 });

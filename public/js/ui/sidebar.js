@@ -15,6 +15,7 @@ import { openFolderPicker } from "./folder-picker.js";
 import { openPromptLibrary } from "./prompts.js";
 import { openProjectCreator } from "./project-creator.js";
 import { initDrag, wasDragging } from "./drag.js";
+import { keyboardActivate, arrowNavigate } from "../fork-a11y.js";   // fork
 import { startBounce } from "./bounce.js";
 import { openSettings } from "./settings.js";
 import { AGENT_PRESETS, providerHealth } from "../agent-presets.js";
@@ -74,6 +75,7 @@ function projectById(id) { return store.projects.find((p) => p.id === id) || nul
 export function initSidebar() {
   listEl = document.getElementById("list");
 
+  arrowNavigate(listEl, ".group-head, .row[data-id]");   // fork: Up/Down/Home/End between group headers and session rows
   initGlobalPicker();
   document.getElementById("tab-all").onclick = () => setFilter("all");
   document.getElementById("tab-unread").onclick = () => setFilter("unread");
@@ -90,7 +92,6 @@ export function initSidebar() {
   store.on("config", renderIdentity);
   store.on("connection", renderChrome);
   store.on("filter", applyFilters);
-  store.on("reset", clearAll);
   store.on("saved", flashSave);
   store.on("project:openResult", onOpenResult);
   // Live transcript search (v1 app.js:206-214): while a query is active, a new turn that changes a row's
@@ -162,6 +163,7 @@ function createGroup(key, kind, meta) {
   const g = { root, head, name, count, dot, rowsEl, ids: new Set(), kind, cwd: meta.cwd || "", projectId: meta.projectId || null, seq: groupSeq++ };
   // click a header → collapse, unless it started a drag or hit a control
   head.onclick = (e) => { if (actions.contains(e.target) || wasDragging()) return; toggleCollapse(key); };
+  keyboardActivate(head); head.setAttribute("aria-expanded", "true");   // fork: Enter or Space collapses; the buttons inside keep their own keys
   plus.onclick = (e) => {
     e.stopPropagation();
     if (pickerHandle && pickerCtx && pickerCtx.anchor === plus) { hidePicker(); return; }
@@ -174,7 +176,7 @@ function createGroup(key, kind, meta) {
   // Previous Sessions always sits last: prev inserts before the empty slot; every other group inserts above prev.
   const prevG = !isPrev && groups.get("prev");
   listEl.insertBefore(root, prevG ? prevG.root : document.getElementById("list-empty"));
-  if (kind === "cwd" && collapsed.has(key)) { head.classList.add("collapsed"); rowsEl.classList.add("collapsed"); }   // project collapse comes from config (ensureProjectGroup)
+  if (kind === "cwd" && collapsed.has(key)) { head.classList.add("collapsed"); rowsEl.classList.add("collapsed"); head.setAttribute("aria-expanded", "false"); }   // project collapse comes from config (ensureProjectGroup)
   return g;
 }
 // What the group's + button spawns: a project group → into that project (cwd = its path); a cwd group → its cwd.
@@ -204,6 +206,7 @@ function ensureProjectGroup(p) {                 // create if missing + refresh 
   if (renamingProjectId !== p.id) { g.name.textContent = p.name || "Project"; g.name.title = p.path || "(no folder)"; }
   const isCollapsed = !!p.collapsed;             // project collapse lives in config (v1 parity; syncs across clients)
   g.head.classList.toggle("collapsed", isCollapsed);
+  g.head.setAttribute("aria-expanded", String(!isCollapsed));
   g.rowsEl.classList.toggle("collapsed", isCollapsed);
   sortGroupRows(g);
   return g;
@@ -255,6 +258,7 @@ function toggleCollapse(key) {
   const g = groups.get(key); if (!g) return;
   const now = !g.head.classList.contains("collapsed");
   g.head.classList.toggle("collapsed", now);
+  g.head.setAttribute("aria-expanded", String(!now));
   g.rowsEl.classList.toggle("collapsed", now);
   if (g.kind === "project") {   // v1 parity: project collapse persists to config (syncs across clients)
     const next = store.projects.map((p) => (p.id === g.projectId ? { ...p, collapsed: now } : p));
@@ -346,6 +350,11 @@ function sessionContext(s, surface, selection = "") {
   const project = s && s.projectId ? projectById(s.projectId) : null;
   return { surface, selection: { text: String(selection || ""), surface }, session: s ? { id: s.id, name: s.name || "", provider: s.provider || "", cwd: s.cwd || "", projectId: s.projectId || null, live: s.live !== false, status: s.status || "" } : null, project };
 }
+// A plugin's `when` predicate may never settle; the menu opens without its items rather than not at all.
+const ACTIONS_WAIT_MS = 1500;
+function actionsWithin(promise) {
+  return Promise.race([Promise.resolve(promise).catch(() => []), new Promise((resolve) => setTimeout(() => resolve([]), ACTIONS_WAIT_MS))]);
+}
 async function toggleGroupMenu(key, btn, sourceEvent) {
   if (btn.getAttribute("aria-expanded") === "true") { closeMenu(); return; }
   const g = groups.get(key); if (!g) return;
@@ -353,8 +362,9 @@ async function toggleGroupMenu(key, btn, sourceEvent) {
   let items = g.kind === "project" ? projectMenuItems(key) : g.kind === "previous" ? previousMenuItems(key) : cwdMenuItems(key);
   if (g.kind === "project" && hasActions("project.menu")) {
     const project = projectById(g.projectId);
-    const actions = await resolveActions("project.menu", { surface: "project", selection: { text: "", surface: "project" }, session: null, project });
-    if (btn.getAttribute("aria-expanded") !== "true" || groups.get(key) !== g) return;
+    const actions = await actionsWithin(resolveActions("project.menu", { surface: "project", selection: { text: "", surface: "project" }, session: null, project }));
+    // Closed meanwhile (or the group went away): nothing opens, so nothing may be left marked as open.
+    if (btn.getAttribute("aria-expanded") !== "true" || groups.get(key) !== g) { btn.setAttribute("aria-expanded", "false"); return; }
     if (actions.length) items = [...actionItems(actions), { separator: true }, ...items];
   }
   openMenu(btn, items, {
@@ -445,8 +455,8 @@ async function toggleRowMenu(id, btn, sourceEvent) {
   btn.setAttribute("aria-expanded", "true");
   const s = store.sessions.get(id);
   const selection = id === store.activeId ? terminalSelection() : "";
-  const actions = s && hasActions("session.menu") ? await resolveActions("session.menu", sessionContext(s, "session", selection)) : [];
-  if (btn.getAttribute("aria-expanded") !== "true" || store.sessions.get(id) !== s) return;
+  const actions = s && hasActions("session.menu") ? await actionsWithin(resolveActions("session.menu", sessionContext(s, "session", selection))) : [];
+  if (btn.getAttribute("aria-expanded") !== "true" || store.sessions.get(id) !== s) { btn.setAttribute("aria-expanded", "false"); return; }
   openSessionMenu(btn, id, {
     align: "end",
     returnFocus: btn,
@@ -502,6 +512,7 @@ function addRow(id) {
   const f = sessionFace(s);   // §A: provider mark, or a custom command's icon
   const root = h("div", "row"); root.dataset.id = id;
   root.onclick = () => { if (wasDragging()) return; store.select(id); };   // a drop must not also select
+  keyboardActivate(root);   // fork: Enter or Space selects
   const avatar = h("div", "avatar " + f.cls); avatar.appendChild(f.mark());
   const presence = h("span", "presence off"); avatar.appendChild(presence);
   const name = h("div", "r-name");
@@ -592,6 +603,7 @@ function renderRow(id) {
   const dormant = s.live === false;
   r.root.classList.toggle("dormant", dormant);
   r.root.classList.toggle("active", store.activeId === id);
+  if (store.activeId === id) r.root.setAttribute("aria-current", "true"); else r.root.removeAttribute("aria-current");
   r.root.classList.toggle("muted", !!s.muted);
   if (dormant) {   // asleep: zzz presence, last transcript line, Resume — no state signals
     if (r.presence.className !== "presence sleep") r.presence.className = "presence sleep";
@@ -785,6 +797,7 @@ function renderProviderOpts(box, onSpawn) {
       if (mru && p.id === mru) opt.appendChild(h("div", "def recent", "recent"));
       else if (p.id === DEFAULT_PROVIDER) opt.appendChild(h("div", "def", "default"));
       opt.onclick = () => onSpawn(p.id);
+      keyboardActivate(opt);   // fork
     }
     box.appendChild(opt); count++;
   }
@@ -796,6 +809,7 @@ function renderProviderOpts(box, onSpawn) {
     const mini = h("div", "mini"); mini.appendChild(face.mark()); opt.appendChild(mini);
     opt.appendChild(h("div", "lbl", esc(cmd.label || "Custom") + "<small>" + esc(cmd.command || "") + "</small>"));
     opt.onclick = () => onSpawn(null, cmd.id);
+    keyboardActivate(opt);   // fork
     box.appendChild(opt); count++;
   }
   if (!count) box.appendChild(h("div", "pv-empty", "No agents are shown. Enable one in Settings → CLI Agents."));

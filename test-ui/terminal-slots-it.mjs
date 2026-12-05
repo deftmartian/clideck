@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 const docListeners = {};
 globalThis.document = { visibilityState: 'visible', addEventListener: (type, fn) => { (docListeners[type] ||= []).push(fn); } };
-const { configureTerminalStream, handleTerminalFrame, resumeTerminal, disconnectTerminalStream, subscribeTerminal, resetTerminalStream } = await import('../public/js/terminal-stream.js');
+const { configureTerminalStream, handleTerminalFrame, resumeTerminal, disconnectTerminalStream, subscribeTerminal } = await import('../public/js/terminal-stream.js');
 const slots = await import('../public/js/terminal-slots.js');
 let pass = 0;
 const ok = (cond, name) => { assert.ok(cond, name); pass++; console.log('  ok   ' + name); };
@@ -15,7 +15,7 @@ const session = { id: 'AGENT', live: true, outputBuf: '' };
 const store = { connected: true, activeId: 'AGENT', active: () => session, applyEvent: (event) => mainWrites.push(event) };
 const term = { cols: 80, rows: 24, write: (_, callback) => callback?.() };
 let mainMeasurable = true;
-configureTerminalStream({ store, term, send: (m) => sent.push(m), fit: () => mainMeasurable });
+configureTerminalStream({ store, term, send: (m) => sent.push(m), fit: () => mainMeasurable, write: (id, data, replay, parsed) => mainWrites.push({ type: 'output', sessionId: id, data, replay, parsed }) });
 
 const sink = (size, measurable = true) => {
   const sinkState = { writes: [], resets: 0, closed: null, pendingParsed: [] };
@@ -125,6 +125,6 @@ mainMeasurable = false;
 subscribeTerminal();
 ok(sent.at(-1).type === 'session.subscribe' && sent.at(-1).claimResize === true, 'against an engine without slots an unmeasured terminal still claims (an older engine would refuse its later resize)');
 mainMeasurable = true;
-resetTerminalStream();
+disconnectTerminalStream();
 console.log(`\n${pass}/${pass} terminal slot checks passed`);
 process.exit();

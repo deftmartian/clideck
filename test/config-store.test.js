@@ -84,7 +84,7 @@ test('built-in provider arguments are bounded strings keyed by provider id', () 
   assert.equal(isValidConfigPatch({ providerArgs: { 'claude-code': 'x'.repeat(4097) } }), false);
 });
 
-test('malformed config files recover to minimal defaults', () => {
+test('a malformed config.json reads as minimal defaults while it is held for recovery', () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'clideck-next-config-malformed-'));
   try {
     writeFileSync(join(dataDir, 'config.json'), '{broken');

@@ -1,5 +1,5 @@
-export const TOUCH_UI_MODE_STORAGE_KEY = 'clideck.touchUiMode';
-export const TOUCH_FIRST_MEDIA = '(hover: none) and (pointer: coarse)';
+const TOUCH_UI_MODE_STORAGE_KEY = 'clideck.touchUiMode';
+const TOUCH_FIRST_MEDIA = '(hover: none) and (pointer: coarse)';
 
 const VALID_MODES = new Set(['auto', 'desktop', 'touch']);
 const listeners = new Set();
@@ -24,8 +24,8 @@ function notify() {
 function init() {
   if (initialized) return;
   initialized = true;
-  capabilityQuery = window.matchMedia(TOUCH_FIRST_MEDIA);
-  capabilityQuery.addEventListener?.('change', () => {
+  capabilityQuery = window.matchMedia?.(TOUCH_FIRST_MEDIA) || null;
+  capabilityQuery?.addEventListener?.('change', () => {
     if (mode === 'auto') notify();
   });
   window.addEventListener('storage', event => {
@@ -41,11 +41,14 @@ export function getTouchUiMode() {
   return mode;
 }
 
+// The one answer to "is this the phone layout": the Desktop/Phone override when one is set, else the device's
+// own capability. The layout also decides what a launched agent is told (Grok's minimal mode) and whether
+// selecting a session focuses the terminal, so every caller asks here rather than asking the media query itself.
 export function isTouchUiEnabled() {
   init();
   if (mode === 'desktop') return false;
   if (mode === 'touch') return true;
-  return capabilityQuery.matches;
+  return capabilityQuery?.matches === true;
 }
 
 export function setTouchUiMode(value) {

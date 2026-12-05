@@ -14,4 +14,10 @@ test('desktop and engine lock-owner checks agree', () => {
   assert.equal(desktop.lockOwnerReplaced({ pid: 7 }, () => 1e15), false);
   assert.equal(desktop.processStartMs(process.pid) === null, engine.processStartMs(process.pid) === null);
   assert.ok(Math.abs(desktop.processStartMs(process.pid) - engine.processStartMs(process.pid)) < 1000);
+  const identity = { bootId: 'b', startTicks: 5 };
+  const stamped = { ...lock, ...identity };
+  for (const now of [identity, { ...identity, startTicks: 6 }, { ...identity, bootId: 'c' }, null]) {
+    assert.equal(desktop.lockOwnerReplaced(stamped, () => 1e15, () => now), engine.lockOwnerReplaced(stamped, () => 1e15, () => now));
+  }
+  assert.deepEqual(desktop.processIdentity(process.pid), engine.processIdentity(process.pid));
 });

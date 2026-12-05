@@ -9,16 +9,19 @@ const OWNER = '$terminal-draft';
 const drafts = new Map();
 let attachmentSequence = 0;
 const STORAGE_PREFIX = 'clideck.draft.v2:';
+const ORPHAN_DRAFT_MS = 14 * 24 * 3600 * 1000;   // a draft of an unknown session is kept this long
 const listeners = new Set();
 let mobileView = null;
 export function registerMobileDraftView(view) { mobileView = view; }
 export function onDraftChange(fn) { listeners.add(fn); return () => listeners.delete(fn); }
 let warnedStorage = false;
+// Only a draft that holds something is stored: an empty one removes its key, so viewing a session leaves nothing
+// behind and the keys that remain are the drafts worth recovering.
 function persist(id) {
   const draft = drafts.get(id);
   try {
-    if (!draft || (!draft.text && !draft.pending.size && !draft.alternates.length && !draft.attachments.length)) localStorage.removeItem(STORAGE_PREFIX + id);
-    else localStorage.setItem(STORAGE_PREFIX + id, JSON.stringify({text:draft.text,pending:draft.pending.size,alternates:draft.alternates,attachments:draft.attachments.map(({key,name,type,path,status,error})=>({key,name,type,path,status,error}))}));
+    if (!draft || (!draft.text && !draft.pending.size && !draft.attachments.length)) localStorage.removeItem(STORAGE_PREFIX + id);
+    else localStorage.setItem(STORAGE_PREFIX + id, JSON.stringify({savedAt:Date.now(),text:draft.text,pending:draft.pending.size,attachments:draft.attachments.map(({key,name,type,path,status,error})=>({key,name,type,path,status,error}))}));
   } catch {
     if (!warnedStorage) { warnedStorage = true; toast.warn({title:'Draft recovery unavailable',body:'Keep this tab open until you send. Browser storage is unavailable.'}); }
   }
@@ -26,33 +29,20 @@ function persist(id) {
 let restore = null;
 function record(id) {
   if (!drafts.has(id)) {
-    let text = '', interrupted = false, alternates = [], readable = true;
-    // Read independently: a malformed old key must not hide a valid draft.
-    const read = fn => { try { return fn(); } catch { readable = false; return null; } };
-    const saved = read(() => JSON.parse(localStorage.getItem(STORAGE_PREFIX + id) || 'null'));
-    const recent = read(() => JSON.parse(sessionStorage.getItem('clideck.terminal-draft.v1:' + id) || 'null'));
-    const legacy = read(() => localStorage.getItem('clideck.composerDraft.' + id));
-    const valid = value => typeof value === 'string' && value.length <= 64000;
-    text = [saved?.text, recent?.text, legacy].find(valid) ?? '';
-    alternates = [...new Set([recent?.text, legacy, ...(Array.isArray(saved?.alternates) ? saved.alternates : [])]
-      .filter(value => valid(value) && value && value !== text))];
-    interrupted = (saved?.pending || recent?.pending || 0) > 0;
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(STORAGE_PREFIX + id) || 'null'); }
+    catch { if (!warnedStorage) { warnedStorage = true; queueMicrotask(()=>toast.warn({title:'Draft recovery limited',body:'Some saved text could not be read or saved. Keep this tab open until you send.'})); } }
+    const text = typeof saved?.text === 'string' && saved.text.length <= 64000 ? saved.text : '';
     const attachments = (Array.isArray(saved?.attachments) ? saved.attachments : []).slice(0,32)
       .filter(a => a && typeof a.name === 'string' && a.name.length <= 1024)
-      .map(a => ({key:String(++attachmentSequence), name:a.name, type:typeof a.type === 'string' ? a.type : '',
-        path:typeof a.path === 'string' && a.path.length <= 8192 ? a.path : '',
-        status:a.status === 'ready' && typeof a.path === 'string' && a.path.length > 0 && a.path.length <= 8192 ? 'ready' : 'error', error:'Upload interrupted. Remove and attach again.'}));
-    drafts.set(id, { text, alternates, attachments, pending: new Set() });
-    // Retire legacy keys only after the new recovery record was written successfully.
-    try {
-      if (!readable) throw new Error('One recovery record could not be read');
-      localStorage.setItem(STORAGE_PREFIX + id, JSON.stringify({text,alternates,attachments,pending:0}));
-      sessionStorage.removeItem('clideck.terminal-draft.v1:' + id);
-      localStorage.removeItem('clideck.composerDraft.' + id);
-    } catch {
-      if (!warnedStorage) { warnedStorage = true; queueMicrotask(()=>toast.warn({title:'Draft recovery limited',body:'Some saved text could not be read or saved. Keep this tab open until you send.'})); }
-    }
-    if (interrupted) {persist(id);queueMicrotask(()=>toast.warn({title:'Attachment upload interrupted',body:'Your text was recovered. Attach the file again.'}));}
+      .map(a => {
+        const path = typeof a.path === 'string' && a.path.length <= 8192 ? a.path : '';
+        const ready = a.status === 'ready' && path.length > 0;   // an upload that finished before the reload is still good
+        return {key:String(++attachmentSequence), name:a.name, type:typeof a.type === 'string' ? a.type : '', path,
+          status:ready ? 'ready' : 'error', error:ready ? '' : 'Upload interrupted. Remove and attach again.'};
+      });
+    drafts.set(id, { text, attachments, pending: new Set() });
+    if ((saved?.pending || 0) > 0) {persist(id);queueMicrotask(()=>toast.warn({title:'Attachment upload interrupted',body:'Your text was recovered. Attach the file again.'}));}
   }
   return drafts.get(id);
 }
@@ -181,22 +171,35 @@ store.on('session:remove', id => {
   if (draft) { clear(draft); drafts.delete(id); }
   try { localStorage.removeItem(STORAGE_PREFIX + id); } catch {}
 });
-store.on('reset', () => { restore = null; });
+// A session closed while this page was shut, or in another browser, leaves its key behind; the inventory says
+// which sessions exist.
+store.on('sessions:inventory', ev => {
+  if (!Array.isArray(ev?.ids)) return;
+  const present = new Set(ev.ids);
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(STORAGE_PREFIX) || present.has(key.slice(STORAGE_PREFIX.length))) continue;
+      // An engine that answers with a different (or unloaded) session list would otherwise wipe every draft, so
+      // an orphan goes only once it has been orphaned for a while. Records without a stamp are stamped now.
+      let saved = null;
+      try { saved = JSON.parse(localStorage.getItem(key) || 'null'); } catch {}
+      const at = Number(saved?.savedAt);
+      if (!(at > 0)) { if (saved && typeof saved === 'object') localStorage.setItem(key, JSON.stringify({ ...saved, savedAt: Date.now() })); else localStorage.removeItem(key); }
+      else if (Date.now() - at > ORPHAN_DRAFT_MS) localStorage.removeItem(key);
+    }
+  } catch {}
+});
 
-export function getDraft(id) { const d = record(id); return {...options(id), pending:d.pending.size, sending:!!d.sending, alternates:[...d.alternates], attachments:d.attachments.map(({cancel,...a})=>({...a}))}; }
+export function getDraft(id) { const d = record(id); return {...options(id), pending:d.pending.size, sending:!!d.sending, attachments:d.attachments.map(({cancel,...a})=>({...a}))}; }
 export function setDraft(id, text) { const d = record(id); d.text = String(text).slice(0,64000); persist(id); paint(id); }
-export function recoverDraft(id, index) {
-  const d = record(id), chosen = d.alternates[index];
-  if (chosen == null) return;
-  d.alternates.splice(index,1); if(d.text && d.text !== chosen) d.alternates.push(d.text);
-  d.text = chosen; persist(id); paint(id);
-}
 export function submitDraft(id, {submit = true} = {}) {
   const d = record(id);
   if (!options(id).canSend) return false;
   const text = d.text, keys = d.attachments.map(a => a.key);
   const result = commitTerminalDraft(draftPayload(d, d.text, false),{sessionId:id,submit,focus:false,images:imagePaths(d),
     attachments:d.attachments.map(a => a.path), onResult:(ok,error) => {
+      if (drafts.get(id) !== d) return;   // the session was removed while this was in flight: nothing to update or store
       d.sending = false;
       if (ok) {
         if (d.text === text) d.text = '';

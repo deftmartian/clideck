@@ -1,9 +1,13 @@
 import { store } from '../store.js';
 import { uploadFile } from '../ws.js';
+import { xhrUpload } from '../xhr-upload.js';
+import { FORK_PROTOCOL } from '../terminal-shared.js';
 import { createImageUploadQueue } from '../image-upload-queue.js';
 import { beginDraftAttachment, finishDraftAttachment, updateDraftAttachment, removeDraftAttachment, getDraft, onDraftChange } from './terminal-draft.js';
 import { onPluginCompositionChange } from './plugin-composition.js';
 import { toast } from './toast.js';
+import { overTabDrop } from './content-dock.js';
+import { onTouchUiChange } from '../touch-ui.js';
 
 const queue = createImageUploadQueue({maxActive:2,maxWaiting:8,maxBytes:100*1024*1024}, upload);
 const imageType = file => /^image\/(png|jpeg|webp|gif)$/.test(file.type);
@@ -30,23 +34,9 @@ async function prepare(file, ticket, resize) {
   } catch { return file; } finally { bitmap?.close(); }
 }
 function uploadImage(id, body, signal, progress) {
-  return new Promise((resolve,reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', `/api/session/${encodeURIComponent(id)}/clipboard-image`);
-    xhr.setRequestHeader('Content-Type',body.type);
-    xhr.setRequestHeader('X-Clideck-Protocol','fork-v6');
-    xhr.upload.onprogress = event => { if (event.lengthComputable) progress(event.loaded/event.total); };
-    xhr.onload = () => {
-      let result; try { result = JSON.parse(xhr.responseText); } catch {}
-      if (xhr.status >= 200 && xhr.status < 300 && result?.path) resolve(result);
-      else reject(new Error(result?.error || 'Image upload failed'));
-    };
-    xhr.onerror = () => reject(new Error('Image upload failed'));
-    xhr.onabort = () => reject(new Error('Upload cancelled'));
-    const abort = () => xhr.abort();
-    xhr.onloadend = () => signal.removeEventListener('abort',abort);
-    if (signal.aborted) { reject(new Error('Upload cancelled')); return; }
-    signal.addEventListener('abort',abort,{once:true}); xhr.send(body);
+  return xhrUpload('POST', `/api/session/${encodeURIComponent(id)}/clipboard-image`, body, {
+    headers: {'Content-Type':body.type,'X-Clideck-Protocol':FORK_PROTOCOL},
+    onProgress: progress, signal, accept: result => !!result.path, failure: 'Image upload failed',
   });
 }
 async function upload(job) {
@@ -149,6 +139,97 @@ export function initAttachmentTray() {
       if (current !== entry.item) tray.insertBefore(entry.item, current || null);
     });
   }
-  onDraftChange(render); onPluginCompositionChange(() => queueMicrotask(render)); store.on('active',render); store.on('reset',render);
-  window.addEventListener('resize',render); render();
+  onDraftChange(render); onPluginCompositionChange(() => queueMicrotask(render)); store.on('active',render);
+  onTouchUiChange(render); render();   // the tray moves between the composer and the draft panel when the layout does
+}
+
+// ── drops ────────────────────────────────────────────────────────────────────────────────────────────────
+// ui/drop.js is upstream's: a file dropped on the terminal uploads at once and its path is pasted, a folder's path
+// is pasted, a drop on the tab strip opens a document. The fork wants the files of a terminal drop in the draft
+// tray instead, so this takes those drops first (capture phase on the same element) and hands upstream's handler
+// an empty drop, which still lowers its veil. Left to upstream: drops on the tab strip, and any drop that
+// carries a folder (its files then follow upstream's rules too, as a folder's path can only be read there).
+const carriesFiles = (event) => !!event.dataTransfer && Array.from(event.dataTransfer.types || []).includes('Files');
+const NOTHING_DROPPED = { types: ['Files'], files: [], items: [], getData: () => '' };
+
+function takeDrop(event) {
+  Object.defineProperty(event, 'dataTransfer', { value: NOTHING_DROPPED, configurable: true });
+}
+
+function onTerminalDrop(event) {
+  if (!carriesFiles(event)) return;
+  // A side shell is not a drop target; its files must not land in the agent's draft.
+  if (event.target?.closest?.('.side-term')) {
+    takeDrop(event);
+    toast.info({ id: 'side-shell-drop', title: 'Not attached', body: 'Drop files on the agent terminal or the tab strip.' });
+    return;
+  }
+  const session = store.active();
+  if (!session || session.live === false || overTabDrop(event.clientX || 0, event.clientY || 0)) return;
+  // Read everything now: the dataTransfer is neutered the moment the handler returns.
+  const items = Array.from(event.dataTransfer.items || []);
+  const entries = items.map(item => item.webkitGetAsEntry?.());
+  const folders = items.filter((item, i) => entries[i]?.isDirectory);
+  if (!folders.length) {
+    const files = Array.from(event.dataTransfer.files || []);
+    takeDrop(event);
+    void stageFiles(session, files);
+    return;
+  }
+  // Folders: upstream pastes each path (read from the drag's uri list, matched to the items by position).
+  // The drop's files go to the tray, and upstream is handed the folders alone, with a uri list cut down to match
+  // left whole, its positions would be the files' and a folder would paste a file's path.
+  const files = items.filter((item, i) => item.kind === 'file' && !entries[i]?.isDirectory).map(item => item.getAsFile()).filter(Boolean);
+  if (!files.length) return;   // folders alone: upstream's drop as it is
+  const names = new Set(folders.map(item => item.webkitGetAsEntry().name));
+  const original = event.dataTransfer;
+  const base = (line) => line.replace(/\/+$/, '').split('/').pop();
+  const getData = (type) => {
+    const raw = original.getData?.(type) || '';
+    if (type !== 'text/uri-list' && type !== 'text/plain') return raw;
+    return raw.split(/\r?\n/).filter(line => !line.trim() || line.trim()[0] === '#' || names.has(decodeURIComponent(base(line.trim())))).join('\n');
+  };
+  Object.defineProperty(event, 'dataTransfer', { value: { types: Array.from(original.types || []), files: [], items: folders, getData, dropEffect: original.dropEffect }, configurable: true });
+  void stageFiles(session, files);
+}
+
+// Upstream's veil promises "Drop to send to <name>" and, for an archive or executable, "isn't supported". Neither is
+// true here: files go to the draft tray, any type is accepted, and a side shell takes nothing. Upstream paints on
+// dragenter/dragover; the same events reach this bubble-phase listener afterwards and repaint the text. (Over
+// the tab strip, or with no live session, upstream's text is accurate and is left alone.)
+function repaintVeil(event, upIcon) {
+  const zone = document.querySelector('.drop-zone');
+  if (!zone || !carriesFiles(event)) return;
+  const session = store.active();
+  if (!session || session.live === false || overTabDrop(event.clientX || 0, event.clientY || 0)) return;
+  const title = zone.querySelector('.drop-title'), sub = zone.querySelector('.drop-sub'), icon = zone.querySelector('.drop-ic');
+  if (!title || !sub) return;
+  zone.classList.remove('reject');
+  if (icon && upIcon) icon.innerHTML = upIcon;
+  const lead = document.createElement('span'), name = document.createElement('b');
+  if (event.target?.closest?.('.side-term')) {
+    lead.textContent = 'Not a drop target — use the ';
+    name.textContent = 'agent terminal';
+    sub.textContent = 'A side shell takes no files';
+  } else {
+    lead.textContent = 'Drop to attach to ';
+    name.textContent = session.name || 'this session';
+    sub.textContent = 'Added to your draft, any type — a folder pastes its path';
+  }
+  title.replaceChildren(lead, name);
+}
+
+export function initAttachmentDrop() {
+  const main = document.querySelector('.main');
+  main?.addEventListener('drop', onTerminalDrop, true);
+  const upIcon = main?.querySelector('.drop-ic')?.innerHTML || '';
+  for (const type of ['dragenter', 'dragover']) main?.addEventListener(type, (event) => repaintVeil(event, upIcon));
+  // A file dropped anywhere nothing accepts it would make the browser leave CliDeck for the file. Nothing here
+  // does accept it, so say so: no drop effect on dragover, and no navigation on drop.
+  window.addEventListener('dragover', (event) => {
+    if (!carriesFiles(event) || event.defaultPrevented) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+  });
+  window.addEventListener('drop', (event) => { if (carriesFiles(event)) event.preventDefault(); });
 }

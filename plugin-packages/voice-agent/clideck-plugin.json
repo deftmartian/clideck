@@ -39,8 +39,8 @@
     },
     {
       "name": "stop",
-      "description": "Hang up your call; repeated stops never redial.",
-      "usage": "voice-agent/stop <call-id>"
+      "description": "Hang up your call; repeated stops never redial. For a call whose creation was interrupted (uncertain, no provider ID), --acknowledge records that you inspected call history and no call is in progress.",
+      "usage": "voice-agent/stop <call-id> [--acknowledge]"
     }
   ],
   "settings": [

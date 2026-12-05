@@ -31,7 +31,7 @@ function selectCellRange(term, anchor, focus) {
 
 export function createMobileSelection({
   getActiveId,
-  getEntry,
+  getEntry,   // () => { term, host } of the one terminal, or null
   available,
   isToggleDisabled,
   writeText,
@@ -41,7 +41,7 @@ export function createMobileSelection({
   onEmptyCopy,
   onCopyError,
 }) {
-  const attachments = new Map();
+  let attached = null;
   let initialized = false;
   let modeId = null;
   let anchor = null;
@@ -57,10 +57,6 @@ export function createMobileSelection({
     };
   }
 
-  function isAvailable() {
-    return available();
-  }
-
   function isActive(id = null) {
     return id === null ? modeId !== null : modeId === id;
   }
@@ -68,13 +64,13 @@ export function createMobileSelection({
   function refreshActions() {
     const { toggleButton, actions, status, copyButton } = elements();
     const activeId = getActiveId();
-    const entry = modeId ? getEntry(modeId) : null;
-    const active = !!entry && modeId === activeId && isAvailable();
+    const entry = modeId ? getEntry() : null;
+    const active = !!entry && modeId === activeId && available();
     const selection = active ? entry.term.getSelection() : '';
 
     document.body.classList.toggle('mobile-selection-active', active);
     toggleButton?.setAttribute('aria-pressed', active ? 'true' : 'false');
-    if (toggleButton) toggleButton.disabled = !activeId || !isAvailable() || !!isToggleDisabled?.();
+    if (toggleButton) toggleButton.disabled = !activeId || !available() || !!isToggleDisabled?.();
     actions?.setAttribute('aria-hidden', active ? 'false' : 'true');
     if (copyButton) copyButton.disabled = !selection;
     if (status) status.textContent = selection
@@ -84,7 +80,7 @@ export function createMobileSelection({
 
   function deactivate({ clear = true } = {}) {
     const oldId = modeId;
-    const oldEntry = oldId ? getEntry(oldId) : null;
+    const oldEntry = oldId ? getEntry() : null;
     modeId = null;
     anchor = null;
     touchId = null;
@@ -95,8 +91,8 @@ export function createMobileSelection({
 
   function activate() {
     const id = getActiveId();
-    const entry = id ? getEntry(id) : null;
-    if (!id || !entry || !attachments.has(id) || !isAvailable()) return;
+    const entry = id ? getEntry() : null;
+    if (!id || !entry || !attached || !available()) return;
     if (modeId && modeId !== id) deactivate();
     modeId = id;
     anchor = null;
@@ -110,18 +106,14 @@ export function createMobileSelection({
   }
 
   async function copySelection() {
-    const entry = modeId ? getEntry(modeId) : null;
+    const entry = modeId ? getEntry() : null;
     const text = entry?.term?.getSelection() || '';
     if (!text) return;
     try {
       const result = await copyTrimmedTerminalSelection(text, writeText);
-      if (!result.copied) {
-        deactivate();
-        onEmptyCopy?.();
-        return;
-      }
       deactivate();
-      onCopied?.(result.length);
+      if (result.copied) onCopied?.(result.length);
+      else onEmptyCopy?.();
     } catch {
       onCopyError?.();
     }
@@ -129,20 +121,23 @@ export function createMobileSelection({
 
   function refresh() {
     init();
-    if (modeId && (modeId !== getActiveId() || !getEntry(modeId) || !isAvailable())) {
+    if (modeId && (modeId !== getActiveId() || !getEntry() || !available())) {
       deactivate();
       return;
     }
     refreshActions();
   }
 
-  function attach(id, term, host) {
-    detach(id);
+  // The selection mode belongs to one session; its touches count only while that session is the one on screen.
+  const inMode = () => modeId !== null && modeId === getActiveId();
+
+  function attach(term, host) {
+    detach();
     const screen = host.querySelector('.xterm-screen');
     if (!screen) return;
 
     const onTouchStart = event => {
-      if (modeId !== id) return;
+      if (!inMode()) return;
       stopTouch(event);
       if (event.touches.length !== 1) {
         anchor = null;
@@ -157,14 +152,14 @@ export function createMobileSelection({
       term.select(cell.column, cell.row, 1);
     };
     const onTouchMove = event => {
-      if (modeId !== id || anchor === null || touchId === null) return;
+      if (!inMode() || anchor === null || touchId === null) return;
       stopTouch(event);
       const touch = touchFrom(event.changedTouches, touchId) || touchFrom(event.touches, touchId);
       const cell = touch ? terminalCell(term, screen, touch) : null;
       if (cell) selectCellRange(term, anchor, cell);
     };
     const onTouchEnd = event => {
-      if (modeId !== id || touchId === null) return;
+      if (!inMode() || touchId === null) return;
       const touch = touchFrom(event.changedTouches, touchId);
       if (!touch) return;
       stopTouch(event);
@@ -174,13 +169,13 @@ export function createMobileSelection({
       touchId = null;
     };
     const onTouchCancel = event => {
-      if (modeId !== id) return;
+      if (!inMode()) return;
       stopTouch(event);
       anchor = null;
       touchId = null;
     };
     const onClick = event => {
-      if (!isAvailable() || modeId !== id) return;
+      if (!available() || !inMode()) return;
       event.preventDefault();
       event.stopPropagation();
     };
@@ -192,10 +187,10 @@ export function createMobileSelection({
     screen.addEventListener('touchcancel', onTouchCancel, touchOptions);
     screen.addEventListener('click', onClick, true);
     const selectionDisposable = term.onSelectionChange(() => {
-      if (modeId === id) refreshActions();
+      if (inMode()) refreshActions();
     });
 
-    attachments.set(id, {
+    attached = {
       dispose() {
         screen.removeEventListener('touchstart', onTouchStart, touchOptions);
         screen.removeEventListener('touchmove', onTouchMove, touchOptions);
@@ -204,13 +199,13 @@ export function createMobileSelection({
         screen.removeEventListener('click', onClick, true);
         selectionDisposable.dispose();
       },
-    });
+    };
   }
 
-  function detach(id) {
-    if (modeId === id) deactivate();
-    attachments.get(id)?.dispose();
-    attachments.delete(id);
+  function detach() {
+    if (modeId !== null) deactivate();
+    attached?.dispose();
+    attached = null;
   }
 
   function init() {

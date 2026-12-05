@@ -282,8 +282,8 @@ try {
   const allowed = buildGitEnv(serviceEnv);
   check('buildGitEnv: keeps PATH, HOME, LANG, LC_*, TZ', ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TZ'].every((key) => allowed[key] === serviceEnv[key]));
   check('buildGitEnv: nothing else from the service environment passes',
-    Object.keys(allowed).sort().join() === ['GIT_OPTIONAL_LOCKS', 'GIT_TERMINAL_PROMPT', 'HOME', 'LANG', 'LC_ALL', 'PATH', 'TZ'].sort().join(), Object.keys(allowed).join());
-  check('buildGitEnv: lock and prompt switches are always set', allowed.GIT_OPTIONAL_LOCKS === '0' && allowed.GIT_TERMINAL_PROMPT === '0');
+    Object.keys(allowed).sort().join() === ['GIT_NO_LAZY_FETCH', 'GIT_OPTIONAL_LOCKS', 'GIT_TERMINAL_PROMPT', 'HOME', 'LANG', 'LC_ALL', 'PATH', 'TZ'].sort().join(), Object.keys(allowed).join());
+  check('buildGitEnv: lock and prompt switches are always set', allowed.GIT_OPTIONAL_LOCKS === '0' && allowed.GIT_TERMINAL_PROMPT === '0' && allowed.GIT_NO_LAZY_FETCH === '1');
 
   const envRepo = makeRepo('env');
   const extScript = makeScript(envRepo, 'envext.sh', 'exit 0');

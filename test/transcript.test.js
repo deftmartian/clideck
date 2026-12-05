@@ -317,3 +317,20 @@ test('native human prompts reach History broadcasts and persisted pages for both
     }
   }
 });
+
+test('getTurns over very large entries is linear, not quadratic in the entry size', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'clideck-turns-big-'));
+  try {
+    mkdirSync(join(dataDir, 'transcripts'), { recursive: true });
+    const lines = [];
+    for (let i = 0; i < 130; i += 1) lines.push(JSON.stringify({ ts: i, role: i % 2 ? 'agent' : 'user', text: `${i} ${'x'.repeat(150 * 1024)}` }));
+    writeFileSync(join(dataDir, 'transcripts', 'big.jsonl'), `${lines.join('\n')}\n`);
+    const store = new TranscriptStore({ dataDir });
+    const started = process.hrtime.bigint();
+    const turns = store.getTurns('big', 100);
+    const ms = Number(process.hrtime.bigint() - started) / 1e6;
+    assert.equal(turns.length, 100);
+    assert.ok(turns[99].text.startsWith('129 '));
+    assert.ok(ms < 1000, `100 turns of 150 KiB entries took ${ms} ms (about 30 ms when linear, 1900 ms when quadratic)`);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
+});

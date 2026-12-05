@@ -1,5 +1,6 @@
 const { randomUUID } = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
+const { readFile, readdir, readlink } = require('fs/promises');
 const net = require('net');
 const WebSocket = require('ws');
 const { setTimeout: delay } = require('timers/promises');
@@ -9,6 +10,50 @@ try { ({ NETWORK_EXEMPT } = require('../../src/network-guard')); } catch {}
 
 const MAX_AUDIO_BYTES = 16_000 * 2 * 60 * 5;
 const MAX_TEXT = 16_000;
+
+// The speech binary gets only what it needs, not CliDeck's whole environment (provider keys, tokens).
+const ENV_ALLOWLIST = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR'];
+function childEnvironment(token, source = process.env) {
+  const env = {};
+  for (const name of ENV_ALLOWLIST) if (source[name] !== undefined) env[name] = source[name];
+  env.NEMO_SPEECH_HTTP_API_KEY = token;
+  return env;
+}
+
+// Does this process hold a listening TCP socket on `port`? true/false, or null when this platform
+// gives no way to ask. The binary does not accept port 0 and binds only after loading its model,
+// so before it has bound, another local program can be the one answering on the port.
+async function listensOnPort(pid, port, platform = process.platform) {
+  try {
+    if (platform === 'linux') {
+      const inodes = new Set();
+      for (const table of ['/proc/net/tcp', '/proc/net/tcp6']) {
+        const text = await readFile(table, 'utf8').catch(() => '');
+        for (const line of text.split('\n').slice(1)) {
+          const fields = line.trim().split(/\s+/);
+          if (fields[3] === '0A' && parseInt(fields[1]?.split(':')[1], 16) === port) inodes.add(fields[9]);
+        }
+      }
+      if (!inodes.size) return false;
+      // A child that has already exited has no fd directory: it holds nothing, so say false.
+      const fds = await readdir(`/proc/${pid}/fd`).catch(() => null);
+      if (!fds) return false;
+      for (const fd of fds) {
+        const target = await readlink(`/proc/${pid}/fd/${fd}`).catch(() => '');
+        const match = /^socket:\[(\d+)\]$/.exec(target);
+        if (match && inodes.has(match[1])) return true;
+      }
+      return false;
+    }
+    if (platform === 'darwin') {
+      const { stdout } = await new Promise((resolve, reject) => execFile('lsof',
+        ['-a', '-p', String(pid), `-iTCP:${port}`, '-sTCP:LISTEN', '-Fp'], { timeout: 3000 },
+        (error, out) => (error && error.code !== 1 ? reject(error) : resolve({ stdout: out || '' }))));
+      return stdout.trim().length > 0;
+    }
+  } catch { /* fall through */ }
+  return null;
+}
 
 async function freePort() {
   const server = net.createServer();
@@ -130,6 +175,8 @@ class SpeechRuntime {
     this.worker = null;
     this.startPromise = null;
     this.token = randomUUID();
+    this.spawn = options.spawn || spawn;
+    this.listenerCheck = options.listenerCheck || listensOnPort;
   }
 
   start() {
@@ -147,13 +194,13 @@ class SpeechRuntime {
     const port = await freePort();
     signal.throwIfAborted();
     this.url = `http://127.0.0.1:${port}`;
-    const child = spawn(assets.binary, ['serve', '--asr-model', assets.model,
+    const child = this.spawn(assets.binary, ['serve', '--asr-model', assets.model,
       '--host', '127.0.0.1', '--port', String(port), '--no-ui',
       '--asr.backend.gpu', assets.metal ? '0' : '-1',
       '--asr.batching.enabled=false', '--asr.streaming.rnnt_right_context', '3',
       '--asr.endpointing.enable=true'], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, NEMO_SPEECH_HTTP_API_KEY: this.token },
+      env: childEnvironment(this.token),
       // CliDeck offline mode: this binary serves the engine on 127.0.0.1, so it cannot run in an empty network namespace.
       ...(NETWORK_EXEMPT && { [NETWORK_EXEMPT]: 'loopback speech server' }),
     });
@@ -179,12 +226,42 @@ class SpeechRuntime {
         if (failure) throw failure;
         try {
           const response = await fetch(`${this.url}/ready`, { signal: AbortSignal.timeout(1000) });
-          if (response.ok && (await response.json()).ready === true) return;
-        } catch {}
+          if (response.ok && (await response.json()).ready === true) {
+            // Anything can answer /ready, and the port was chosen before the child bound it. Where
+            // the system can say so, wait until our child itself holds the listening socket on that
+            // port before sending it the key. If another program owns the port, the child fails to
+            // bind and exits, which is fatal above. Where the system cannot answer (null) the key is
+            // not sent either: the platforms this plugin supports can all answer.
+            const owned = await this.listenerCheck(child.pid, port);
+            if (failure) throw failure;
+            if (child.exitCode != null || child.signalCode) throw new Error(`Speech runtime stopped. ${lastLog.trim().split('\n').at(-1) || ''}`);
+            // Only a confirmed listener gets the key: false, an unknown answer and a dead child
+            // all keep it back.
+            if (owned === true) {
+              // The key check rejects a server that does not enforce a key. It cannot prove the
+              // listener is our child: a program that answers 401 without a key and 200 for any
+              // key would pass it, so on its own it only narrows the race.
+              await this.verifyServer(signal);
+              if (failure) throw failure;
+              return;
+            }
+          }
+        } catch (error) { if (error === failure || error?.code === 'ABORT_ERR' || error?.name === 'AbortError' || error?.verification) throw error; }
         await delay(250, undefined, { signal });
       }
       throw new Error('Loading the speech model timed out.');
     } catch (error) { child.kill(); throw error; }
+  }
+
+  async verifyServer(signal) {
+    const probe = (headers) => fetch(`${this.url}/v1/models`, { headers, signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]) });
+    const anonymous = await probe({});
+    const authorised = await probe({ Authorization: `Bearer ${this.token}` });
+    if (anonymous.status !== 401 || !authorised.ok) {
+      const error = new Error('Another program is using the speech port, so dictation was not started. Try again.');
+      error.verification = true;
+      throw error;
+    }
   }
 
   async openStream(onText, onError) {
@@ -207,4 +284,4 @@ class SpeechRuntime {
   }
 }
 
-module.exports = { SpeechRuntime, RecognitionStream, MAX_AUDIO_BYTES };
+module.exports = { SpeechRuntime, RecognitionStream, MAX_AUDIO_BYTES, childEnvironment, listensOnPort };

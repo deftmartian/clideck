@@ -4,6 +4,16 @@ const MODEL_FILES = Object.freeze([
   'tts.json', 'unicode_indexer.json', 'duration_predictor.onnx',
   'text_encoder.onnx', 'vector_estimator.onnx', 'vocoder.onnx',
 ]);
+// SHA-256 of every model file at MODEL_REVISION. Files are checked before they enter the browser
+// cache and again when read back; a mismatch is never used.
+const MODEL_SHA256 = Object.freeze({
+  'tts.json': '42078d3aef1cd43ab43021f3c54f47d2d75ceb4e75f627f118890128b06a0d09',
+  'unicode_indexer.json': '9bf7346e43883a81f8645c81224f786d43c5b57f3641f6e7671a7d6c493cb24f',
+  'duration_predictor.onnx': 'c3eb91414d5ff8a7a239b7fe9e34e7e2bf8a8140d8375ffb14718b1c639325db',
+  'text_encoder.onnx': 'c7befd5ea8c3119769e8a6c1486c4edc6a3bc8365c67621c881bbb774b9902ff',
+  'vector_estimator.onnx': '883ac868ea0275ef0e991524dc64f16b3c0376efd7c320af6b53f5b780d7c61c',
+  'vocoder.onnx': '085de76dd8e8d5836d6ca66826601f615939218f90e519f70ee8a36ed2a4c4ba',
+});
 const CACHE_NAME = `clideck-supertonic-${MODEL_REVISION}`;
 const LEXICON_URL = new URL('./public/tts_normalization_lexicon.txt', import.meta.url);
 const VOICE_STYLE_URLS = Object.freeze({
@@ -64,22 +74,40 @@ function progress(api, body, kind = 'info') {
   });
 }
 
-async function cachedUrl(path) {
-  const remote = `${MODEL_ROOT}/${path}`;
-  if (typeof caches === 'undefined') return { url: remote, release() {} };
-  const cache = await caches.open(CACHE_NAME);
-  let response = await cache.match(remote);
-  if (!response) {
-    const download = await fetch(remote);
-    if (!download.ok) throw new Error(`Could not download ${path.split('/').pop()}.`);
-    try {
-      await cache.put(remote, download);
-      response = await cache.match(remote);
-    } catch {
-      return { url: remote, release() {} };
-    }
+async function sha256Hex(buffer) {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error('The voice model cannot be verified here: open CliDeck over HTTPS or on localhost.');
   }
-  const url = URL.createObjectURL(await response.blob());
+  const digest = await globalThis.crypto.subtle.digest('SHA-256', buffer);
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function verified(name, buffer) {
+  const expected = MODEL_SHA256[name];
+  if (!expected || await sha256Hex(buffer) !== expected) {
+    throw new Error(`${name} did not match its expected checksum, so it was not used.`);
+  }
+  return buffer;
+}
+
+async function cachedUrl(path) {
+  const name = path.split('/').pop();
+  const remote = `${MODEL_ROOT}/${path}`;
+  const cache = typeof caches === 'undefined' ? null : await caches.open(CACHE_NAME);
+  // One buffer, then one immutable Blob: the cache entry and the object URL are both made from the
+  // bytes that were hashed, and no further copies of a 256 MB model are held.
+  let blob = null;
+  const hit = cache && await cache.match(remote);
+  if (hit) {
+    try { blob = new Blob([await verified(name, await hit.arrayBuffer())]); } catch { await cache.delete(remote); }
+  }
+  if (!blob) {
+    const download = await fetch(remote);
+    if (!download.ok) throw new Error(`Could not download ${name}.`);
+    blob = new Blob([await verified(name, await download.arrayBuffer())]);
+    try { await cache?.put(remote, new Response(blob)); } catch { /* quota: use it uncached */ }
+  }
+  const url = URL.createObjectURL(blob);
   return { url, release: () => URL.revokeObjectURL(url) };
 }
 

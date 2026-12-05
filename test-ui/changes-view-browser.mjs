@@ -2,18 +2,14 @@
 // Highlighted unified and side-by-side diffs from the lazy @codemirror/merge bundle, collapsed unchanged regions,
 // cards, the phone layout (unified only, file list in a drawer), keys that work only inside the view, a live refresh
 // that marks a file "Updated" without moving what the reader is looking at, and no write request of any kind.
+import { browserType, chromium, firefox, launchBrowser, HeadlessServer, ONBOARDED, assertBundleServed } from './browser-harness.mjs';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createRequire } from 'node:module';
-import { chromium, firefox } from 'playwright-core';
+
 import { makeChangesRepo, sh } from './changes-fixture.mjs';
-const browserType = process.env.BROWSER === 'firefox' ? firefox : chromium;
-const require = createRequire(import.meta.url);
-const root = process.env.CLIDECK_PACKAGE_ROOT || join(import.meta.dirname, '..');
-const { HeadlessServer } = require(join(root, 'src/server'));
 const dir = mkdtempSync(join(tmpdir(), 'clideck-changes-browser-'));
 const repo = join(dir, 'repo'); mkdirSync(repo); makeChangesRepo(repo);
 const server = new HeadlessServer({ port: 0, dataDir: join(dir, 'data'), cwd: repo, requireProtocol: true });
@@ -49,12 +45,13 @@ const measureContrastSource = String.raw`() => {
 }`;
 const settle = (ms = 300) => new Promise((resolve) => setTimeout(resolve, ms));
 try {
-  server.configStore.update({ onboarding: { completed: true, seenTips: ['about-me', 'guided-tour'] } });
+  server.configStore.update(ONBOARDED);
   const { httpUrl } = await server.listen();
+  await assertBundleServed(httpUrl);
   const fixture = "process.stdin.setRawMode(true);process.stdin.resume();process.stdin.on('data',()=>{});process.stdout.write('READY\\r\\n')";
   const session = server.startSession({ provider: { id: 'shell', supportsAsk: false, statusFromActivity: true, activityIdleMs: 30,
     createLaunch: () => ({ command: process.execPath, args: ['-e', fixture] }) }, cwd: repo, name: 'Changes fixture', cols: 80, rows: 24, port: server.port }, true);
-  browser = await browserType.launch({ headless: true, ...(browserType === chromium ? { args: ['--no-sandbox', '--disable-features=LocalNetworkAccessChecks'] } : {}) });
+  browser = await launchBrowser({ args: ['--disable-features=LocalNetworkAccessChecks'] });
 
   const open = async (context, phone) => {
     const page = await context.newPage();
@@ -73,10 +70,22 @@ try {
   };
 
   // ── desktop ──
-  const context = await browser.newContext({ viewport: { width: 1300, height: 850 } });
+  // 1500 px: with the Files dock open (280 px) the view still has the room for split mode.
+  const context = await browser.newContext({ viewport: { width: 1500, height: 850 } });
   const page = await open(context, false);
   await page.locator('.chg-cm .cm-line span').first().waitFor({ timeout: 20000 });
   assert.equal(await page.locator('.chg-root .chg-row').count(), 12, 'every changed file is listed');
+  // A deep path shrinks its directory, never the file name (a row built from a real one, with the real styles).
+  const deep = await page.evaluate(() => {
+    const host = document.querySelector('.chg-root .chg-rows'), row = host.querySelector('.chg-row').cloneNode(true), name = row.querySelector('.chg-name');
+    const dir = document.createElement('span'); dir.className = 'chg-dir'; dir.textContent = 'packages/web-app/src/components/settings/panels/appearance/';
+    const file = document.createElement('b'); file.textContent = 'LayoutSwitcherPanel.tsx';
+    name.replaceChildren(dir, file); host.append(row);
+    const n = name.getBoundingClientRect(), f = file.getBoundingClientRect(), d = dir.getBoundingClientRect();
+    const out = { nameW: n.width, fileInside: f.left >= n.left - 0.5 && f.right <= n.right + 0.5, fileFull: file.scrollWidth <= file.clientWidth + 1 && f.width > 100, dirShrunk: dir.scrollWidth > d.width + 1 };
+    row.remove(); return out;
+  });
+  assert.deepEqual([deep.fileInside, deep.fileFull, deep.dirShrunk], [true, true, true], 'a deep path keeps the whole file name and shortens the directory ' + JSON.stringify(deep));
   assert.ok(await page.locator('.chg-s-R').count() >= 1 && await page.locator('.chg-s-D').count() >= 1 && await page.locator('.chg-s-new').count() >= 1, 'M/A/D/R and untracked badges');
   assert.match(await page.locator('.chg-row', { hasText: 'ratelimit.rs' }).innerText(), /limiter\.rs/, 'a rename shows where it came from');
   assert.ok(await page.locator('.chg-m-staged').count() >= 1 && await page.locator('.chg-m-unstaged').count() >= 1 && await page.locator('.chg-m-untracked').count() >= 1, 'staged, unstaged and untracked markers');
@@ -90,6 +99,18 @@ try {
   assert.match(await page.locator('.chg-file[data-path="data/huge.json"]').innerText(), /huge\.json/);
   assert.ok(await page.locator('.chg-file[data-path="data/wide.min.js"] .chg-patch').count() === 1, 'a very long line uses the patch renderer');
   assert.equal(await page.locator('.chg-mode-seg').isVisible(), true);
+  // The Files dock shares the width: on a window too narrow for split beside it, the view takes its designed unified-only
+  // layout (no toggle, no overflow), and collapsing the dock (Ctrl+Alt+E) gives split back.
+  await page.setViewportSize({ width: 1300, height: 850 });
+  await page.waitForFunction(() => document.querySelector('.chg-root.narrow'));
+  assert.equal(await page.locator('.chg-mode-seg').isVisible(), false, 'unified only beside the open dock on a 1300 px window');
+  assert.ok(await page.locator('.chg-root').evaluate((el) => el.scrollWidth <= el.clientWidth + 1), 'no horizontal overflow beside the dock');
+  await page.keyboard.press('Control+Alt+e');
+  await page.waitForFunction(() => !document.querySelector('.chg-root.narrow'));
+  assert.equal(await page.locator('.chg-mode-seg').isVisible(), true, 'collapsing the dock gives split back');
+  await page.keyboard.press('Control+Alt+e');
+  await page.setViewportSize({ width: 1500, height: 850 });
+  await page.waitForFunction(() => !document.querySelector('.chg-root.narrow'));
   // expand a collapsed region in place
   const lines = () => page.locator('.chg-file[data-path="src/service.py"] .cm-line').count();
   const before = await lines();
@@ -239,7 +260,7 @@ try {
 
   // ── concurrency: two more windows open the same view at once; no section ends in an error, and each window keeps to three file requests ──
   const crowd = await Promise.all([0, 1].map(async () => {
-    const extra = await browser.newContext({ viewport: { width: 1300, height: 850 } });
+    const extra = await browser.newContext({ viewport: { width: 1500, height: 850 } });
     const tab = await open(extra, false);
     let live = 0, peak = 0;
     tab.on('request', (r) => { if (r.url().includes('/api/changes/file')) { live++; peak = Math.max(peak, live); } });
@@ -296,10 +317,10 @@ try {
   const overflow = await small.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
   assert.ok(overflow <= 1, `no horizontal page scroll (${overflow})`);
   await small.locator('.chg-files-btn').evaluate((el) => el.click());
-  await settle(400);
+  await small.waitForFunction(() => document.querySelector('.chg-list').getBoundingClientRect().left >= 0);
   assert.equal(await small.locator('.chg-list').evaluate((el) => el.getBoundingClientRect().left >= 0), true, 'the drawer opens');
   await small.locator('.chg-row', { hasText: 'schema.sql' }).evaluate((el) => el.click());
-  await settle(500);
+  await small.waitForFunction(() => document.querySelector('.chg-list').getBoundingClientRect().right <= 1);
   assert.equal(await small.locator('.chg-list').evaluate((el) => el.getBoundingClientRect().right <= 1), true, 'choosing a file closes the drawer');
   // the toolbar is one row of finger-sized controls, and the code does not raise a keyboard
   const bar = await small.evaluate(() => {

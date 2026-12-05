@@ -22,23 +22,25 @@ export class El {
     }
   }
   get children() {
-    const kids = this._kids;
+    const kids = this._kids.filter((c) => typeof c._walk === "function");   // a real `children` holds elements, not text nodes
     const col = { length: kids.length, item: (i) => kids[i] || null, namedItem: () => null,
       [Symbol.iterator]: function* () { yield* kids; } };
     for (let i = 0; i < kids.length; i++) col[i] = kids[i];
     return col;
   }
   get _childList() { return this._kids; }          // internal: tests/harness walk this, product code must not
-  get firstElementChild() { return this._kids[0] || null; }
-  get lastElementChild() { return this._kids[this._kids.length - 1] || null; }
+  get firstElementChild() { return this._elementKids()[0] || null; }
+  get lastElementChild() { const k = this._elementKids(); return k[k.length - 1] || null; }
+  _elementKids() { return this._kids.filter((c) => typeof c._walk === "function"); }
   get nextSibling() { const p = this.parentNode; if (!p) return null; const i = p._kids.indexOf(this); return i < 0 ? null : (p._kids[i + 1] || null); }
+  get nextElementSibling() { const p = this.parentNode; if (!p) return null; const k = p._elementKids(), i = k.indexOf(this); return i < 0 ? null : (k[i + 1] || null); }
   get previousSibling() { const p = this.parentNode; if (!p) return null; const i = p._kids.indexOf(this); return i < 0 ? null : (p._kids[i - 1] || null); }
   set className(v) { this._cls = new Set(String(v || "").split(/\s+/).filter(Boolean)); }
   get className() { return [...this._cls].join(" "); }
   get classList() { const s = this._cls; return { add: (...c) => c.forEach((x) => s.add(x)), remove: (...c) => c.forEach((x) => s.delete(x)), contains: (c) => s.has(c), toggle: (c, f) => { const on = f == null ? !s.has(c) : !!f; on ? s.add(c) : s.delete(c); return on; } }; }
   set textContent(v) { this._text = String(v == null ? "" : v); this._kids = []; this._html = ""; }
   get textContent() { if (this._text) return this._text; if (this._kids.length) return this._kids.map((c) => c.textContent).join(""); return this._html ? this._html.replace(/<[^>]+>/g, "") : ""; }
-  set innerHTML(v) { this._html = String(v == null ? "" : v); this._kids = []; }
+  set innerHTML(v) { this._html = String(v == null ? "" : v); this._kids = []; this._text = ""; }
   get innerHTML() { return this._html; }
   get offsetHeight() { return 40; }
   get offsetWidth() { return 200; }
@@ -49,14 +51,22 @@ export class El {
   setAttribute(k, v) { this._attrs[k] = String(v); if (k === "id") this.id = String(v); if (k === "class") this.className = v; }
   getAttribute(k) { return k in this._attrs ? this._attrs[k] : null; }
   hasAttribute(k) { return k in this._attrs; }
-  removeAttribute(k) { delete this._attrs[k]; }
-  appendChild(n) { n.parentNode = this; this._kids.push(n); return n; }
+  removeAttribute(k) { delete this._attrs[k]; if (k === "id") this.id = ""; if (k === "class") this._cls = new Set(); }
+  // Adding a child to a node whose text was set via textContent keeps that text as a leading text node, so
+  // textContent never goes stale; a node that moves leaves its old parent, as in a real tree.
+  _adopt(n) {
+    if (n.parentNode) n.parentNode._kids = n.parentNode._kids.filter((c) => c !== n);
+    if (this._text) { this._kids.unshift({ nodeType: 3, nodeValue: this._text, textContent: this._text, parentNode: this, _kids: [], contains() { return false; } }); this._text = ""; }
+    this._html = "";
+    n.parentNode = this;
+  }
+  appendChild(n) { this._adopt(n); this._kids.push(n); return n; }
   append(...ns) { ns.forEach((n) => n && this.appendChild(n)); }
-  prepend(n) { n.parentNode = this; this._kids.unshift(n); }
-  insertBefore(n, ref) { n.parentNode = this; const i = ref ? this._kids.indexOf(ref) : -1; if (i < 0) this._kids.push(n); else this._kids.splice(i, 0, n); return n; }
+  prepend(n) { this._adopt(n); this._kids.unshift(n); }
+  insertBefore(n, ref) { if (ref && ref.parentNode !== this) throw new Error("insertBefore: ref is not a child of this node"); this._adopt(n); const i = ref ? this._kids.indexOf(ref) : -1; if (i < 0) this._kids.push(n); else this._kids.splice(i, 0, n); return n; }
   replaceChildren(...ns) { this._kids = []; this._text = ""; this._html = ""; ns.forEach((n) => n && this.appendChild(n)); }
   remove() { if (this.parentNode) { this.parentNode._kids = this.parentNode._kids.filter((c) => c !== this); this.parentNode = null; } }
-  replaceWith(n) { if (this.parentNode) { const i = this.parentNode._kids.indexOf(this); this.parentNode._kids[i] = n; n.parentNode = this.parentNode; this.parentNode = null; } }
+  replaceWith(n) { const p = this.parentNode; if (!p) return; if (n.parentNode) n.parentNode._kids = n.parentNode._kids.filter((c) => c !== n); const i = p._kids.indexOf(this); p._kids[i] = n; n.parentNode = p; this.parentNode = null; }
   contains(n) { if (n === this) return true; return this._kids.some((c) => c.contains(n)); }
   // A real tree can hold TEXT nodes beside elements (a hint that is "Detected: X · <button>"), and a selector
   // walk simply never matches one. The harness used to recurse into them and die on the missing _walk.
@@ -64,8 +74,12 @@ export class El {
   querySelector(sel) { return this._walk().find((n) => matchSel(n, sel)) || null; }
   querySelectorAll(sel) { return this._walk().filter((n) => matchSel(n, sel)); }
   closest(sel) { const groups = sel.split(","); let n = this; while (n) { if (groups.some((g) => matchSel(n, g))) return n; n = n.parentNode; } return null; }
-  addEventListener(t, fn) { (this._on[t] || (this._on[t] = [])).push(fn); }
-  removeEventListener(t, fn) { if (this._on[t]) this._on[t] = this._on[t].filter((f) => f !== fn); }
+  addEventListener(t, fn, opts) {
+    const list = this._on[t] || (this._on[t] = []);
+    if (list.includes(fn)) return;                       // the same listener is added once, as in a browser
+    if (opts && typeof opts === "object" && opts.once) { const wrapped = (ev) => { this.removeEventListener(t, wrapped); fn(ev); }; wrapped.original = fn; list.push(wrapped); } else list.push(fn);
+  }
+  removeEventListener(t, fn) { if (this._on[t]) this._on[t] = this._on[t].filter((f) => f !== fn && f.original !== fn); }
   _fire(t, ev = {}) { ev.target = ev.target || this; if (!ev.stopPropagation) ev.stopPropagation = () => {}; if (!ev.preventDefault) ev.preventDefault = () => {}; (this._on[t] || []).slice().forEach((fn) => fn(ev)); }
   set onclick(fn) { this.addEventListener("click", fn); }
   get isConnected() {
@@ -73,6 +87,7 @@ export class El {
     while (n && n.parentNode) n = n.parentNode;
     return !!(globalThis.document && n === globalThis.document.body);
   }
+  click() { this._fire("click"); }   // element.click(): the product code's keyboard activation calls it
   focus() { if (globalThis.document) globalThis.document.activeElement = this; }
   setPointerCapture() {} releasePointerCapture() {}
   cloneNode(deep) {
@@ -83,12 +98,15 @@ export class El {
     return n;
   }
 }
-// selector engine: comma groups, descendant chains ("pre code"), child ">" (treated as descendant), compound
-// tokens ("tag.cls#id.cls2"), and attribute presence/equality ("[data-id]", "[k=v]").
-function parseCompound(tok) {
+// selector engine: comma groups, descendant chains ("pre code"), the child combinator (">"), compound tokens
+// ("tag.cls#id.cls2"), and attribute presence/equality ("[data-id]", "[k=v]"). Anything else (pseudo-classes,
+// sibling combinators, "*", attribute operators) THROWS: a selector this fake cannot evaluate used to read as
+// "no match", which let a test pass for the wrong reason.
+function parseCompound(tok, whole) {
   const c = { classes: [], attrs: [] };
-  tok = tok.replace(/\[([^\]=]+)(?:=["']?([^\]"']*)["']?)?\]/g, (_, k, v) => { c.attrs.push([k.trim(), v]); return ""; });
-  tok.match(/[.#]?[\w-]+/g)?.forEach((t) => { if (t[0] === ".") c.classes.push(t.slice(1)); else if (t[0] === "#") c.id = t.slice(1); else c.tag = t; });
+  tok = tok.replace(/\[([^\]=~|^$*]+)(?:=["']?([^\]"']*)["']?)?\]/g, (_, k, v) => { c.attrs.push([k.trim(), v]); return ""; });
+  if (!(tok === "" && c.attrs.length) && !/^(?:[.#]?[\w-]+)+$/.test(tok)) throw new Error(`fakedom: unsupported selector "${whole}" (at "${tok}")`);
+  (tok.match(/[.#]?[\w-]+/g) || []).forEach((t) => { if (t[0] === ".") c.classes.push(t.slice(1)); else if (t[0] === "#") c.id = t.slice(1); else c.tag = t; });
   return c;
 }
 function attrVal(el, k) {
@@ -125,16 +143,33 @@ export function bubbleFire(el, type, init = {}) {
   return ev;
 }
 
+// A group is compounds joined by " " (descendant) or ">" (child); stored right to left for matching.
+function parseGroup(group) {
+  const text = group.trim();
+  if (!text) throw new Error(`fakedom: empty selector in "${group}"`);
+  const toks = text.replace(/\s*>\s*/g, " > ").split(/\s+/);
+  const parts = []; let combinator = " ";
+  for (const t of toks) { if (t === ">") { combinator = ">"; continue; } parts.push({ c: parseCompound(t, group), via: combinator }); combinator = " "; }
+  return parts;
+}
+function matchParts(el, parts, i) {
+  if (!matchCompound(el, parts[i].c)) return false;
+  if (i === 0) return true;
+  if (parts[i].via === ">") return !!el.parentNode && matchParts(el.parentNode, parts, i - 1);
+  for (let node = el.parentNode; node; node = node.parentNode) if (matchParts(node, parts, i - 1)) return true;
+  return false;
+}
 export function matchSel(el, sel) {
-  return sel.split(",").some((group) => {
-    const parts = group.trim().replace(/\s*>\s*/g, " ").split(/\s+/).filter(Boolean).map(parseCompound);
-    if (!matchCompound(el, parts[parts.length - 1])) return false;
-    let pi = parts.length - 2, node = el.parentNode;
-    while (pi >= 0 && node) { if (matchCompound(node, parts[pi])) pi--; node = node.parentNode; }
-    return pi < 0;
-  });
+  return sel.split(",").some((group) => { const parts = parseGroup(group); return matchParts(el, parts, parts.length - 1); });
 }
 export const matchesSimple = matchSel;   // back-comaptible alias
+
+function addTo(bag, t, fn, opts) {
+  const list = bag[t] || (bag[t] = []);
+  if (list.some((f) => f === fn || f.original === fn)) return;
+  if (opts && typeof opts === "object" && opts.once) { const wrapped = (ev) => { removeFrom(bag, t, fn); fn(ev); }; wrapped.original = fn; list.push(wrapped); } else list.push(fn);
+}
+function removeFrom(bag, t, fn) { if (bag[t]) bag[t] = bag[t].filter((f) => f !== fn && f.original !== fn); }
 
 // Install document/window/etc. as globals. Returns helpers { body, docFire, all, css }.
 export function installFakeDom() {
@@ -151,22 +186,31 @@ export function installFakeDom() {
     getElementById: (id) => body._walk().find((n) => n.id === id) || null,
     querySelector: (sel) => (matchesSimple(body, sel) ? body : body.querySelector(sel)),
     querySelectorAll: (sel) => body.querySelectorAll(sel),
-    addEventListener: (t, fn) => { (docCap[t] || (docCap[t] = [])).push(fn); },
-    removeEventListener: (t, fn) => { if (docCap[t]) docCap[t] = docCap[t].filter((f) => f !== fn); },
+    addEventListener: (t, fn, opts) => { addTo(docCap, t, fn, opts); },
+    removeEventListener: (t, fn) => { removeFrom(docCap, t, fn); },
     documentElement: new El("html"),
   };
   globalThis.document = document;
   const winOn = {};
   globalThis.window = {
     _on: winOn,
-    addEventListener: (t, fn) => { (winOn[t] || (winOn[t] = [])).push(fn); },
-    removeEventListener: (t, fn) => { if (winOn[t]) winOn[t] = winOn[t].filter((f) => f !== fn); },
+    addEventListener: (t, fn, opts) => { addTo(winOn, t, fn, opts); },
+    removeEventListener: (t, fn) => { removeFrom(winOn, t, fn); },
     matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
     innerWidth: 1200, innerHeight: 800, focus() {},
   };
   globalThis.requestAnimationFrame = (fn) => setTimeout(fn, 0);
   globalThis.cancelAnimationFrame = (id) => clearTimeout(id);
-  globalThis.localStorage = { _s: {}, getItem(k) { return k in this._s ? this._s[k] : null; }, setItem(k, v) { this._s[k] = String(v); }, removeItem(k) { delete this._s[k]; } };
+  const store = new Map();   // a Storage: ordered keys, string values, length, key(i), clear()
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(String(k)) ? store.get(String(k)) : null),
+    setItem: (k, v) => { store.set(String(k), String(v)); },
+    removeItem: (k) => { store.delete(String(k)); },
+    clear: () => { store.clear(); },
+    key: (i) => [...store.keys()][i] ?? null,
+    get length() { return store.size; },
+    get _s() { return Object.fromEntries(store); },   // test-side read of everything stored
+  };
   globalThis.matchMedia = globalThis.matchMedia || (() => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   return {
     body,
@@ -189,4 +233,10 @@ export function installFakeWs() {
   globalThis.WebSocket = FakeWS;
   globalThis.location = globalThis.location || { host: "127.0.0.1:0" };
   return { sent, clear: () => { sent.length = 0; }, last: (type) => [...sent].reverse().find((m) => m && m.type === type) || null };
+}
+
+// What a reconnect does to the store: the engine's inventory closes every session it no longer lists (ws.js does
+// the same loop). There is no wholesale reset; `keep` are the ids the engine still has.
+export function reconnectStore(store, keep = []) {
+  for (const id of [...store.sessions.keys()]) if (!keep.includes(id)) store.applyEvent({ type: 'session.closed', sessionId: id });
 }

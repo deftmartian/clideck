@@ -1,5 +1,5 @@
 // Fake-DOM UI integration tests for audit fixes in attachments, drafts, clipboard paste exclusion, and Files UI.
-import { installFakeDom } from "./fakedom.mjs";
+import { installFakeDom, bubbleFire } from "./fakedom.mjs";
 
 const dom = installFakeDom();
 let pass = 0, fail = 0;
@@ -46,8 +46,6 @@ globalThis.XMLHttpRequest = class MockXHR {
 const rp = document.createElement("div"); rp.id = "rp";
 const termHead = document.createElement("div"); termHead.id = "term-head";
 const thActions = document.createElement("div"); thActions.className = "th-actions";
-const thFiles = document.createElement("button"); thFiles.id = "th-files";
-thActions.append(thFiles);
 termHead.append(thActions);
 const paneTabs = document.createElement("div"); paneTabs.id = "pane-tabs";
 const paneBody = document.createElement("div"); paneBody.id = "pane-body";
@@ -58,25 +56,26 @@ const draftContent = document.createElement("div"); draftContent.className = "pc
 draftHost.append(draftContent);
 const sideTerm = document.createElement("div"); sideTerm.className = "side-term";
 const sideInput = document.createElement("div"); sideTerm.append(sideInput);
-const filesBox = document.createElement("div"); filesBox.className = "files-workspace files-stub";
+const filesBox = document.createElement("div"); filesBox.className = "files-dock files-stub";
 const filesInput = document.createElement("div"); filesBox.append(filesInput);
 termPanel.append(termEl, draftHost);
 paneBody.append(termPanel, sideTerm, filesBox);
 const picker = document.createElement("input"); picker.id = "mobile-composer-file"; picker.type = "file"; picker.files = [];
 const attachBtn = document.createElement("button"); attachBtn.id = "mobile-composer-attach";
 rp.append(termHead, paneTabs, paneBody, picker, attachBtn);
-document.body.append(rp);
+const mainEl = document.createElement("div"); mainEl.className = "main"; mainEl.append(rp);
+document.body.append(mainEl);
 
 const { store } = await import("../public/js/store.js");
 const { initContentDock } = await import("../public/js/ui/content-dock.js");
 const { setDraft, getDraft } = await import("../public/js/ui/terminal-draft.js");
 const { stageFiles } = await import("../public/js/ui/attachments.js");
 const { initClipboard } = await import("../public/js/fork-clipboard.js");
-const { initFiles } = await import("../public/js/ui/files.js");
+const { initFilesDock } = await import("../public/js/fork-files-dock.js");
 
 initContentDock();
 initClipboard();
-initFiles();
+initFilesDock();
 
 try {
   // 1. Live session setup
@@ -108,7 +107,7 @@ try {
   ok("completed upload keeps exact item node and marks attachment ready",
     tray?.querySelector(".attachment-item") === itemBefore && getDraft("S1").attachments[0]?.status === "ready");
 
-  // 3. Global paste exclusion in .side-term and .files-workspace
+  // 3. Global paste exclusion in .side-term and .files-dock
   const makePaste = (target) => {
     const pasted = new File(["x"], "clip.png", { type: "image/png" });
     let prevented = false;
@@ -130,7 +129,7 @@ try {
 
   const filesPaste = makePaste(filesInput);
   dom.docFire("paste", filesPaste);
-  ok("paste inside .files-workspace is NOT intercepted into agent draft", !filesPaste.prevented && getDraft("S1").attachments.length === beforeCount);
+  ok("paste inside .files-dock is NOT intercepted into agent draft", !filesPaste.prevented && getDraft("S1").attachments.length === beforeCount);
 
   const termPaste = makePaste(termEl);
   dom.docFire("paste", termPaste);
@@ -147,8 +146,6 @@ try {
 
   // 5. Files UI busy-lock during reloadAfterMutation; destructive confirmations are inline, not browser dialogs
   store.setConnected(true);
-  store.applyEvent({ type: "session.created", sessionId: "S2", provider: "claude-code", cwd: "/proj", name: "Beta", live: true, pid: 11 });
-  store.select("S2");
   let resolveReload;
   let listCount = 0;
   globalThis.fetch = async (url, opts = {}) => {
@@ -174,37 +171,35 @@ try {
   globalThis.prompt = () => { throw new Error("prompt() used"); };
   globalThis.confirm = () => { throw new Error("confirm() used"); };
 
-  // Click header Files button to mount real Files workspace
-  const filesBtn = document.getElementById("th-files");
-  ok("Files header button mounted", !!filesBtn);
-  filesBtn._fire("click");
+  // The dock follows the focused session: selecting S2 loads its tree.
+  store.applyEvent({ type: "session.created", sessionId: "S2", provider: "claude-code", cwd: "/proj", name: "Beta", live: true, pid: 11 });
+  store.select("S2");
   await new Promise((r) => setTimeout(r, 15));
-  const ws = [...paneBody.querySelectorAll(".files-workspace")].find((n) => !n._cls.has("files-stub"));
-  ok("Files workspace rendered with listing", !!ws && listCount === 1);
+  const dockEl = document.getElementById("files-dock");
+  ok("the Files dock listed the focused session's folder once", !!dockEl && listCount === 1 && !document.getElementById("th-files"));
 
-  const row = ws.querySelector(".files-row");
-  row?._fire("click");
-  const labels = [...ws.querySelectorAll("button")].map((b) => b.getAttribute("aria-label"));
-  ok("the action bar has no Edit text and no textarea editor remains", !labels.includes("Edit text") && !ws.querySelector("textarea") && !ws.querySelector(".files-editor"));
+  const row = dockEl.querySelector(".fdock-row");
+  if (row) bubbleFire(row, "click");
+  const buttons = () => [...dockEl.querySelectorAll("button")];
+  const labels = buttons().map((b) => b.getAttribute("aria-label"));
+  ok("no Edit text action and no textarea editor remains", !labels.includes("Edit text") && !dockEl.querySelector("textarea") && !dockEl.querySelector(".files-editor"));
 
-  // Delete -> an inline form asks for the exact name; confirming enters reloadAfterMutation (2nd list call),
-  // where busy MUST stay true
-  const delBtn = [...ws.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === "Delete");
-  delBtn?._fire("click");
-  const form = ws.querySelector(".files-name-form");
+  // Delete -> an inline form asks for the exact name; confirming enters the reload, where busy MUST stay true
+  buttons().find((b) => b.getAttribute("aria-label") === "Delete")?._fire("click");
+  const form = dockEl.querySelector(".fdock-form");
   ok("Delete opens an inline form (no prompt)", !!form && /a\.txt/.test(form.textContent));
   const field = form.querySelector("input");
   field.value = "wrong.txt"; form.onsubmit({ preventDefault() {} });
   await new Promise((r) => setTimeout(r, 15));
-  ok("a wrong name deletes nothing", listCount === 1 && /not the exact name/.test(ws.querySelector(".files-status").textContent));
+  ok("a wrong name deletes nothing", listCount === 1 && /not the exact name/.test(dockEl.querySelector(".fdock-status").textContent));
   field.value = "a.txt"; form.onsubmit({ preventDefault() {} });
   await new Promise((r) => setTimeout(r, 15));
-  ok("reloadAfterMutation keeps busy=true while list reload is in flight",
-    listCount === 2 && ws._cls.has("files-busy") && ws._beforeClose() === false);
+  const panel = dockEl.querySelector(".fdock-panel");
+  ok("the reload after a mutation keeps busy while the list is in flight", listCount === 2 && panel._cls.has("fdock-busy"));
 
   resolveReload();
   await new Promise((r) => setTimeout(r, 15));
-  ok("busy clears cleanly after reloadAfterMutation completes", !ws._cls.has("files-busy"));
+  ok("busy clears cleanly after the reload completes", !panel._cls.has("fdock-busy"));
 
   console.log(`\n${fail === 0 ? "✓" : "✗"} ${pass} passed, ${fail} failed`);
 } catch (error) {

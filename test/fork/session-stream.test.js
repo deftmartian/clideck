@@ -48,7 +48,10 @@ class FakeSocket extends EventEmitter {
   terminate() { this.readyState = 3; }
 }
 
-function fixture() {
+// Mocks the recovery interval and the clock: a test advances the sweep with f.sweep() instead of sleeping
+// past the real 100 ms period.
+function fixture(t) {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
   const clients = new Set();
   const sessions = new Map();
   const captures = new Map();
@@ -76,13 +79,14 @@ function fixture() {
     register(ws);
   };
   stream.start();
-  return { add, captures, clients, resizes, sessions, stream };
+  const sweep = () => t.mock.timers.tick(100);
+  return { add, captures, clients, resizes, sessions, stream, sweep };
 }
 
 function messages(ws, type) { return ws.messages.filter(message => message.type === type); }
 
 test('different subscriptions receive no cross-session output and same-session subscribers both receive it', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const a = f.add('a');
   const b = f.add('b');
@@ -106,7 +110,7 @@ test('different subscriptions receive no cross-session output and same-session s
 });
 
 test('only the most recently interacting subscriber owns validated resize', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   f.add('a');
   const one = new FakeSocket();
@@ -124,7 +128,7 @@ test('only the most recently interacting subscriber owns validated resize', asyn
 });
 
 test('invalid replacement subscriptions retain the previous stream and resize ownership', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   f.add('a'); f.add('b');
   const one = new FakeSocket();
@@ -143,7 +147,7 @@ test('invalid replacement subscriptions retain the previous stream and resize ow
 });
 
 test('resume current, delta, generation changes, and buffer gaps use one recovery state machine', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const session = f.add('a', 'abcdef', 'g1');
   const ws = new FakeSocket();
@@ -172,7 +176,7 @@ test('resume current, delta, generation changes, and buffer gaps use one recover
 });
 
 test('adaptive synchronization chooses snapshots only when materially cheaper', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const middle = 'm'.repeat(100 * 1024);
   const session = f.add('a', middle, 'g1');
@@ -234,7 +238,7 @@ test('adaptive synchronization chooses snapshots only when materially cheaper', 
 });
 
 test('output produced during snapshot capture follows the snapshot exactly once', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const session = f.add('a', 'before', 'g1');
   let release;
@@ -257,7 +261,7 @@ test('output produced during snapshot capture follows the snapshot exactly once'
 });
 
 test('rapid switching discards a stale snapshot and never overlaps replay with live output', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   f.add('a'); f.add('b');
   let releaseA;
@@ -274,7 +278,7 @@ test('rapid switching discards a stale snapshot and never overlaps replay with l
 });
 
 test('backpressured clients stop terminal delivery and request resynchronization after drain', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const session = f.add('a');
   const ws = new FakeSocket();
@@ -286,13 +290,13 @@ test('backpressured clients stop terminal delivery and request resynchronization
   f.stream.deliverOutput('a');
   assert.equal(messages(ws, 'output').length, 0);
   ws.bufferedAmount = 0;
-  await new Promise(resolve => setTimeout(resolve, 130));
+  f.sweep();
   assert.equal(messages(ws, 'session.resyncRequired').at(-1).reason, 'backpressure');
   assert.equal(f.stream._stateFor(ws).phase, 'awaiting-resubscribe');
 });
 
 test('failed terminal sends do not advance the client cursor', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const session = f.add('a');
   const ws = new FakeSocket();
@@ -305,7 +309,7 @@ test('failed terminal sends do not advance the client cursor', async t => {
 });
 
 test('a recoverable delivery gap replays from the ring without another snapshot', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const session = f.add('a', 'abc', 'g1');
   const ws = new FakeSocket();
@@ -328,7 +332,7 @@ test('a recoverable delivery gap replays from the ring without another snapshot'
 });
 
 test('large terminal output is emitted as UTF-8-safe bounded frames', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const session = f.add('a');
   const ws = new FakeSocket();
@@ -347,7 +351,7 @@ test('large terminal output is emitted as UTF-8-safe bounded frames', async t =>
 });
 
 test('withheld acknowledgements stop at application credit while control remains usable', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const session = f.add('a');
   const ws = new FakeSocket({ autoAck: false });
@@ -371,7 +375,7 @@ test('withheld acknowledgements stop at application credit while control remains
 });
 
 test('a cumulative acknowledgement resumes pumping and stale stream acknowledgements are ignored', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const session = f.add('a');
   const ws = new FakeSocket({ autoAck: false });
@@ -406,7 +410,7 @@ test('a cumulative acknowledgement resumes pumping and stale stream acknowledgem
 });
 
 test('ring rollover during a stalled client requests exactly one bounded resynchronization', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const session = f.add('a');
   session.replayRing = new ReplayRing(64);
@@ -438,7 +442,7 @@ test('compression is selective for recovery and large control frames', () => {
 });
 
 test('a control frame on a socket already past high water closes with 1013', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const ws = new FakeSocket();
   f.stream.register(ws);
@@ -448,7 +452,7 @@ test('a control frame on a socket already past high water closes with 1013', asy
 });
 
 test('one control message over 1 MiB is sent on an idle socket (search cache, long history)', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const ws = new FakeSocket();
   f.stream.register(ws);
@@ -458,7 +462,7 @@ test('one control message over 1 MiB is sent on an idle socket (search cache, lo
 });
 
 test('idle stream for over 30s does not trigger false-positive ack-stall on fresh output', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const session = f.add('a');
   const ws = new FakeSocket({ autoAck: false });
@@ -472,15 +476,15 @@ test('idle stream for over 30s does not trigger false-positive ack-stall on fres
   session.replayRing.append('hello', 0);
   session.outputSeq = 5;
   f.stream.deliverOutput('a');
-  await new Promise(resolve => setTimeout(resolve, 150));
+  f.sweep();
   assert.equal(messages(ws, 'session.resyncRequired').length, 0, 'freshly sent frame must not stall');
   state.inFlight[0].sentAt = Date.now() - ACK_STALL_MS - 1;
-  await new Promise(resolve => setTimeout(resolve, 150));
+  f.sweep();
   assert.equal(messages(ws, 'session.resyncRequired').at(-1).reason, 'ack-stall');
 });
 
 test('snapshot capture tolerates advanced atSeq within outputSeq and rejects out-of-range atSeq', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const session = f.add('a', 'first', 'g1');
   let release;
@@ -503,7 +507,7 @@ test('snapshot capture tolerates advanced atSeq within outputSeq and rejects out
 });
 
 test('isCurrent rejects stale planning snapshot after backpressure interrupts phase', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   f.add('a', 'init', 'g1');
   f.add('b', 'init', 'g2');
@@ -529,7 +533,7 @@ test('isCurrent rejects stale planning snapshot after backpressure interrupts ph
 });
 
 test('beginDelta marks missed bytes replay:true and post-target live bytes replay:false', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const session = f.add('a', 'missed', 'g1');
   const ws = new FakeSocket();
@@ -545,7 +549,7 @@ test('beginDelta marks missed bytes replay:true and post-target live bytes repla
 });
 
 test('a failed snapshot asks the client to resubscribe instead of streaming without one', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   f.add('a', 'hello', 'g1');
   f.captures.set('a', async () => { throw new Error('terminal capture is disposed'); });
@@ -557,7 +561,7 @@ test('a failed snapshot asks the client to resubscribe instead of streaming with
 });
 
 test('typing takes ownership and applies that browser size; a same-session resync keeps ownership', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   f.add('a');
   const one = new FakeSocket();
@@ -585,7 +589,7 @@ test('on a real WebSocket a large control message does not make the next small o
     perMessageDeflate: { threshold: 16 * 1024, serverNoContextTakeover: true, clientNoContextTakeover: true, zlibDeflateOptions: { level: 3 } } });
   await new Promise(resolve => server.once('listening', resolve));
   t.after(() => server.close());
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   const connected = new Promise(resolve => server.once('connection', resolve));
   const client = new WebSocket(`ws://127.0.0.1:${server.address().port}`);
@@ -607,7 +611,7 @@ test('on a real WebSocket a large control message does not make the next small o
 });
 
 test('typing never applies the size of a subscriber that could not measure its pane', async t => {
-  const f = fixture();
+  const f = fixture(t);
   t.after(() => f.stream.stop());
   f.add('a');
   const owner = new FakeSocket();
@@ -624,3 +628,73 @@ test('typing never applies the size of a subscriber that could not measure its p
   assert.equal(f.stream.resize(unmeasured, { id: 'a', cols: 90, rows: 30 }), true);
   assert.deepEqual(f.resizes, [{ id: 'a', cols: 90, rows: 30 }]);
 });
+
+// ---- merged from dormant-history.test.js (the keep-list cut); wrapped in a function so its helpers stay private. ----
+(() => {
+  const test = require('node:test');
+  const assert = require('node:assert/strict');
+  const { mkdtempSync, rmSync } = require('node:fs');
+  const { tmpdir } = require('node:os');
+  const { join } = require('node:path');
+  const { HeadlessServer } = require('../../src/server');
+  const { getProvider } = require('../../src/providers');
+
+  test('fork reconnect reads no terminal histories until a dormant session is selected', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'clideck-history-check-'));
+    const server = new HeadlessServer({port:0, dataDir, cwd:dataDir});
+    try {
+      await server.listen();
+      server.persistence.register({id:'dormant', provider:getProvider('shell'), cwd:dataDir, cols:80, rows:24});
+      server.persistence.appendHistory('dormant', 'SAVED HISTORY\r\n');
+      server.persistence.flushHistory('dormant');
+      const original = server.persistence.historyTail.bind(server.persistence);
+      let reads = 0;
+      server.persistence.historyTail = id => { reads++; return original(id); };
+      const frames=[];
+      const socket = {forkTransport:true, readyState:1, bufferedAmount:0, send:data=>frames.push(JSON.parse(data))};
+      server.replayDormantSession(socket, server.persistence.get('dormant'));
+      assert.equal(reads, 0);
+      assert.ok(!frames.some(frame=>frame.type==='output'));
+      await server.forkTransport.selectedHistory(socket, {sessionId:'dormant', requestId:'selected'});
+      assert.equal(reads, 1);
+      const reply = frames.find(frame=>frame.type==='session.history');
+      assert.equal(reply.requestId, 'selected');
+      assert.match(reply.data, /SAVED HISTORY/);
+      assert.ok(Buffer.byteLength(reply.data) <= 1024*1024);
+      reads = 0; frames.length = 0;
+      // Legacy dimensions are normalized; rapid selection keeps only the latest queued capture.
+      Object.assign(server.persistence.get('dormant'), {cols:900, rows:1});
+      await Promise.all(['one','two','three'].map(requestId => server.forkTransport.selectedHistory(socket, {sessionId:'dormant',requestId})));
+      assert.equal(reads, 2);
+      assert.deepEqual(frames.filter(frame=>frame.type==='session.history').map(frame=>frame.requestId), ['three']);
+    } finally { await server.close(); rmSync(dataDir, {recursive:true, force:true}); }
+  });
+})();
+
+// ---- merged from terminal-size.test.js (the keep-list cut); wrapped in a function so its helpers stay private. ----
+(() => {
+  const test = require('node:test');
+  const assert = require('node:assert/strict');
+  const {
+    normalizeTerminalSize,
+    requireTerminalSize,
+  } = require('../../src/fork/terminal-size');
+
+  test('terminal sizes default only when absent and accept inclusive bounds', () => {
+    assert.deepEqual(normalizeTerminalSize(), { ok: true, cols: 80, rows: 24 });
+    assert.deepEqual(normalizeTerminalSize(undefined, 300), { ok: true, cols: 80, rows: 300 });
+    assert.deepEqual(normalizeTerminalSize(20, 5), { ok: true, cols: 20, rows: 5 });
+    assert.deepEqual(normalizeTerminalSize(500, 300), { ok: true, cols: 500, rows: 300 });
+  });
+
+  test('terminal sizes reject supplied coercions, unsafe numbers, and out-of-range values', () => {
+    for (const [cols, rows] of [
+      [null, 24], ['80', 24], [80, null], [80, '24'],
+      [19, 24], [501, 24], [80, 4], [80, 301],
+      [Number.MAX_SAFE_INTEGER + 1, 24], [80, 5.5],
+    ]) {
+      assert.equal(normalizeTerminalSize(cols, rows).ok, false, `${cols} x ${rows}`);
+      assert.throws(() => requireTerminalSize(cols, rows), RangeError);
+    }
+  });
+})();

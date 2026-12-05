@@ -98,3 +98,11 @@ body.engine-banner-on #pwa-update-banner { top:auto; bottom:0; padding:10px 10px
 .attachment-item[data-state="error"] { border-color:var(--danger); }
 /* Attach is the one text button in the header; the 30px icon-button width made "Attach" spill over Trim & Copy. */
 #terminal-attach { width:auto; padding:0 8px; font:12px var(--sans); }
+/* Task Manager: arguments are hidden until a row is expanded (they can hold secrets). */
+.tasks-args-toggle { flex:0 0 auto; border:0; background:transparent; color:var(--dim); font:600 12px/1 var(--sans); padding:2px 6px; border-radius:4px; cursor:pointer; }
+.tasks-args-toggle:hover, .tasks-args-toggle[aria-expanded="true"] { background:var(--fill-subtle); color:var(--text); }
+.tasks-command-full { margin:2px 0 4px 22px; font:11.5px/1.5 var(--mono); color:var(--dim); white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; }
+
+/* ---- Plugin setting groups (moved out of inline styles in settings.js) ---- */
+.plg-setting-group { border-top:1px solid var(--border); padding:14px 0 4px; margin-top:10px; }
+.plg-setting-group-title { cursor:pointer; color:var(--dim); font-size:13px; font-weight:550; padding:4px 0 12px; }

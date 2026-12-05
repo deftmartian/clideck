@@ -54,8 +54,14 @@
 .mobile-short #mobile-composer-accessories{max-height:44px;padding-bottom:0;margin-bottom:5px}
 .mobile-short .mobile-draft-status{font-size:10px;line-height:12px;padding:1px 4px}
 
-/* Keep the explicit layout override reversible on desktop and touch screens. */
-body:not(.mobile-ui) #interface-mode{display:block;position:fixed;right:8px;bottom:8px;z-index:200;max-width:125px;background:var(--surface-2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px}
+/* The Layout override lives in Settings > Appearance on desktop. The select below stays in the phone header menu,
+   so a phone layout chosen on a desktop window can still be undone from there. */
+body:not(.mobile-ui) #interface-mode{display:none}
+/* A narrow window forced into the desktop layout has no phone header menu, and on a phone Settings is cramped, so the
+   select stays reachable in the corner at narrow widths. It keeps clear of the Files dock (its strip or open panel):
+   applyChrome() in fork-files-dock.js publishes that offset as --files-dock-clear. */
+html.layout-select-crowded body:not(.mobile-ui) #interface-mode{display:none !important}
+@media (max-width:700px){body:not(.mobile-ui) #interface-mode{display:block;position:fixed;right:var(--files-dock-clear,8px);bottom:8px;z-index:200;max-width:125px;background:var(--surface-2);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:5px}}
 
 .mobile-session-status{display:none}
 .mobile-ui .mobile-session-status{display:block;width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:var(--faint)}

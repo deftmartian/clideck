@@ -175,6 +175,7 @@ function buildGitEnv(source = process.env) {
   }
   env.GIT_OPTIONAL_LOCKS = '0';
   env.GIT_TERMINAL_PROMPT = '0';
+  env.GIT_NO_LAZY_FETCH = '1';   // a partial clone must not hit the network from a poll
   return env;
 }
 const GIT_ENV = buildGitEnv(process.env);

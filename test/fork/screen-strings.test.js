@@ -79,13 +79,6 @@ test('only Claude reads the faint-free view; other providers keep their faint id
   assert.equal(gemini.hasInputPrompt(screen.lines(), screen.linesWithoutFaint()), gemini.hasInputPrompt(screen.lines()));
 });
 
-test('kitty graphics replies are recognised as terminal reports, not typed input', async () => {
-  const { isTerminalReply } = await import('../../public/js/terminal-replies.js');
-  assert.equal(isTerminalReply('\x1b_Gi=31;OK\x1b\\'), true);
-  assert.equal(isTerminalReply('\x1b_Gi=31;EINVAL:unsupported\x1b\\'), true);
-  assert.equal(isTerminalReply('Gi=31'), false);
-});
-
 test('faint attributes do not leak across wide-cell overwrites, emoji wraps, or resize shrinks', () => {
   // Overwriting the continuation cell of a faint wide character clears faint on its leading cell.
   const overwrite = new Screen(20, 5);

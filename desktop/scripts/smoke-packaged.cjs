@@ -101,20 +101,31 @@ function connect(ws) {
     assert.equal(await evaluate("window.clideckDesktop.openExternal('file:///tmp/forbidden').then(()=>false,()=>true)"), true);
     await evaluate("localStorage.setItem('desktop-smoke-preference', 'retained'); window.clideckDesktop.setPreferences({externalLinks:'app'})");
     const events = [];
-    control = new WebSocket(state.engine.url.replace('http:', 'ws:'));
-    control.on('message', raw => events.push(JSON.parse(raw))); await once(control, 'open');
+    // Fork: the engine requires its transport protocol, and PTY output flows only after session.subscribe.
+    const { PROTOCOL } = require('../../src/fork/transport');
+    control = new WebSocket(state.engine.url.replace('http:', 'ws:') + '?protocol=' + PROTOCOL);
+    control.on('message', raw => {
+      const event = JSON.parse(raw); events.push(event);
+      if (event.type === 'session.snapshot' || event.type === 'output') {
+        control.send(JSON.stringify({ type: 'session.ack', id: event.id, streamId: event.streamId, generation: event.generation,
+          seq: event.type === 'output' ? event.endSeq : event.atSeq, ...(event.type === 'session.snapshot' ? { part: event.part } : {}) }));
+      }
+    });
+    await once(control, 'open');
     await until(() => events.find(event => event.type === 'plugins'));
     const plugins = events.find(event => event.type === 'plugins').plugins;
     assert(plugins.some(plugin => plugin.id === 'git-diff' && plugin.status === 'ready'), 'bundled Node plugin worker loads');
     control.send(JSON.stringify({ type: 'session.create', provider: 'shell', cwd: directory, name: 'packaged smoke', cols: 80, rows: 24 }));
     const created = await until(() => events.find(event => event.type === 'session.created'));
+    control.send(JSON.stringify({ type: 'session.subscribe', id: created.sessionId, strategy: 'snapshot', claimResize: true, cols: 80, rows: 24 }));
+    await until(() => events.find(event => event.type === 'session.sync'));
     // Quit only the client, then use the same engine and PTY while no app is open.
     const exited = once(child, 'exit');
     await evaluate('window.clideckDesktop.quit()'); await exited;
     debuggerSocket.close();
     assert.equal(alive(pid), true);
     control.send(JSON.stringify({ type: 'input', sessionId: created.sessionId, data: "printf 'PACKAGED_%s\\n' 'SURVIVED'\r" }));
-    await until(() => events.some(event => event.type === 'output' && event.data.includes('PACKAGED_SURVIVED')));
+    await until(() => events.some(event => (event.type === 'output' || event.type === 'session.snapshot') && (event.data || '').includes('PACKAGED_SURVIVED')));
     const firstPid = pid;
     ({ evaluate, state } = await launch());
     assert.equal(state.engine.pid, firstPid); assert.equal(state.preferences.externalLinks, 'app');

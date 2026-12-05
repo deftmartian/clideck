@@ -1,4 +1,5 @@
 // Small shared helpers. No deps.
+import { writeClipboardText } from "./terminal-clipboard.js";
 
 // Escapes quotes too: callers put the result in attribute values as well as text.
 export function esc(s) {
@@ -63,19 +64,10 @@ export function debounce(fn, ms) {
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
 }
 
-// Copy text to the clipboard. Localhost is a secure context so the async API works;
-// fall back to a hidden textarea for anything that lacks it. Resolves to success bool.
+// Copy text to the clipboard (async API, then the execCommand fallback; see terminal-clipboard.js).
+// Resolves to a success bool.
 export async function copyText(text) {
-  const s = String(text == null ? "" : text);
-  try {
-    if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(s); return true; }
-  } catch {}
-  try {
-    const ta = document.createElement("textarea");
-    ta.value = s; ta.setAttribute("readonly", ""); ta.style.position = "fixed"; ta.style.opacity = "0";
-    document.body.appendChild(ta); ta.select();
-    const ok = document.execCommand("copy"); ta.remove(); return ok;
-  } catch { return false; }
+  try { await writeClipboardText(String(text == null ? "" : text)); return true; } catch { return false; }
 }
 
 // Inline name-edit, shared by the terminal header and the sidebar row so both behave identically

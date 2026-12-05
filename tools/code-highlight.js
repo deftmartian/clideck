@@ -61,7 +61,7 @@ export const codeTheme = EditorView.theme({
   "&": { height: "100%", color: c("fg"), backgroundColor: c("bg"), fontSize: "12.5px" },
   "&.cm-focused": { outline: "none" },
   ".cm-scroller": { fontFamily: "var(--mono)", lineHeight: "1.65", overflow: "auto", fontVariantLigatures: "none" },
-  ".cm-content": { caretColor: c("cursor"), padding: "10px 0 56px" },   // 56px: clears the fixed bottom-right "Auto layout" control (fork-mobile.css),
+  ".cm-content": { caretColor: c("cursor"), padding: "10px 0 56px" },   // 56px: leaves room at the end of a document (the Layout control is in Settings now; fork-mobile.css),
   ".cm-line": { padding: "0 16px 0 10px" },
 
   // cursor

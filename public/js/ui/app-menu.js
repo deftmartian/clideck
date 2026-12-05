@@ -16,7 +16,6 @@ const ICONS = {
   monitors: '<circle cx="12" cy="12" r="9"/><path d="M12 7a5 5 0 1 0 5 5"/><path d="M12 12l5.5-5.5"/>',
   plugins: '<path d="M9.5 4.5a2 2 0 1 1 4 0V6H17a1 1 0 0 1 1 1v3.5h1.5a2 2 0 1 1 0 4H18V18a1 1 0 0 1-1 1h-3.5v-1.5a2 2 0 1 0-4 0V19H6a1 1 0 0 1-1-1v-3.5h1.5a2 2 0 1 0 0-4H5V7a1 1 0 0 1 1-1h3.5z"/>',
 };
-const esc = (v) => String(v).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 
 let button = null;
 function paint() {
@@ -51,7 +50,7 @@ async function open(event) {
     { label: "Prompt library", icon: icon(ICONS.prompts), onSelect: then(() => openPromptLibrary()) },
     { label: "Task Manager", icon: icon(ICONS.tasks), onSelect: then(() => openTaskManager()) },
     alerts
-      ? { html: `<span class="mi-label">Monitors</span><span class="mi-badge" title="Need attention">${esc(alerts)}</span>`, icon: icon(ICONS.monitors), onSelect: then(() => openMonitors()) }
+      ? { html: `<span class="mi-label">Monitors</span><span class="mi-badge" title="Need attention">${Number(alerts)}</span>`, icon: icon(ICONS.monitors), onSelect: then(() => openMonitors()) }
       : { label: "Monitors", icon: icon(ICONS.monitors), onSelect: then(() => openMonitors()) },
     { separator: true },
     ...plugins,

@@ -4,11 +4,11 @@
 // browser dialogs anywhere in Files. The CodeMirror bundle and the engine are stand-ins.
 import { readFileSync } from "node:fs";
 import { XSS_CASES } from "./fixtures/markdown-xss-cases.mjs";
-import { installFakeDom, installFakeWs } from "./fakedom.mjs";
+import { installFakeDom, installFakeWs, bubbleFire } from "./fakedom.mjs";
 const dom = installFakeDom();
 const ws = installFakeWs();
 const mk = (tag, id, parent = document.body) => { const el = document.createElement(tag); el.id = id; parent.appendChild(el); return el; };
-mk("button", "th-files");
+mk("div", "main").className = "main";
 mk("div", "pane-tabs");
 const paneBody = mk("div", "pane-body"); mk("div", "term-panel", paneBody);
 globalThis.TextEncoder = globalThis.TextEncoder || (await import("node:util")).TextEncoder;
@@ -38,6 +38,7 @@ globalThis.fetch = async (url, options = {}) => {
   if (edit) {
     requests.push({ method, url, body });
     const path = contentPath[edit[1]];
+    if (files[path] === undefined) return respond(404, { ok: false, error: "not_found", message: "Content file was not found." });
     if (edit[2] === "source") return respond(200, { ok: true, writable: true, text: files[path], revision: revisions[path], links: linkCount[path] || 1 });
     if (body.revision !== revisions[path]) return respond(409, { ok: false, error: "conflict", message: "changed" });
     files[path] = body.text; bump(path);
@@ -56,6 +57,7 @@ globalThis.fetch = async (url, options = {}) => {
           ...Object.keys(files).map((p) => ({ name: p.split("/").pop(), kind: "file", size: files[p].length, modified: 1 })),
         ] });
     }
+    if (body.action === "create" && body.kind === "file") { const path = body.path.replace(/\/$/, "") + "/" + body.name; files[path] = ""; bump(path); }
     return respond(200, { ok: true });
   }
   return respond(404, {});
@@ -67,8 +69,9 @@ const { initContentViewer } = await import("../public/js/ui/content-viewer.js");
 const { presentInDock, dockItems } = await import("../public/js/ui/content-dock.js");
 const { initCodeView, __setCodeBundleLoader } = await import("../public/js/fork-code-view.js");
 const { initMarkdownEdit } = await import("../public/js/fork-markdown-edit.js");
-const { initDocTabs, openFile } = await import("../public/js/fork-doc-tabs.js");
-const { initFiles, recoverEditor } = await import("../public/js/ui/files.js");
+const { initDocTabs, openFile, dirtyDocumentUnder, documentsUnder } = await import("../public/js/fork-doc-tabs.js");
+const { recoverEditor } = await import("../public/js/ui/files.js");
+const { initFilesDock } = await import("../public/js/fork-files-dock.js");
 const checks = [];
 const ok = (name, pass) => { checks.push([name, !!pass]); console.log((pass ? "  ok   " : "  FAIL ") + name); };
 const tick = async () => { for (let i = 0; i < 12; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
@@ -94,7 +97,7 @@ __setCodeBundleLoader(async () => ({
 connectWs(); await tick();
 store.applyEvent({ type: "session.created", sessionId: "S", provider: "shell", name: "Shell", cwd: "/proj", live: true, pid: 1 });
 store.select("S"); store.setConnected(true);
-initContentViewer(); initCodeView(); initMarkdownEdit(); initDocTabs(); initFiles();
+initContentViewer(); initCodeView(); initMarkdownEdit(); initDocTabs(); initFilesDock();
 
 let nextId = 0;
 // The engine's answer to a content.open: the file shown, keyed by name, as content.show.
@@ -111,33 +114,35 @@ const tabOf = (name) => document.querySelectorAll(".cd-tab").find((t) => (t.text
 const opens = () => ws.sent.filter((m) => m.type === "content.open");
 const closes = () => ws.sent.filter((m) => m.type === "content.close");
 
-document.getElementById("th-files")._fire("click"); await tick();
-const root = document.querySelector(".files-workspace");
-const row = (name) => root.querySelectorAll(".files-row").find((r) => r.getAttribute("aria-label") === name);
-const label = (name) => [...root.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === name);
-ok("Files lists the folder", !!row("a.py") && !!row("sub") && !!row("notes.md"));
+await tick();
+const root = document.getElementById("files-dock");
+const tree = root.querySelector(".fdock-tree");
+const row = (name) => root.querySelectorAll(".fdock-row").find((r) => r.getAttribute("aria-label") === name);
+const label = (name) => [...root.querySelectorAll("button")].find((b) => (b.getAttribute("aria-label") || "").startsWith(name));
+const key = (name, init = {}) => tree._fire("keydown", { key: name, ...init });
+ok("the Files dock lists the focused session's folder", !!row("a.py") && !!row("sub") && !!row("notes.md"));
 
 // ── 1. the click model ──
-row("a.py")._fire("click"); await tick();
-ok("a single click selects and asks the engine to open it, beside Files", row("a.py").getAttribute("aria-selected") === "true" && opens().length === 1 && opens()[0].path === "/proj/a.py" && opens()[0].split === true);
+bubbleFire(row("a.py"), "click"); await tick();
+ok("a single click selects and asks the engine to open it, beside Files", row("a.py").getAttribute("aria-selected") === "true" && opens().length === 1 && opens()[0].path === "/proj/a.py" && opens()[0].split === true);   // beside the document column, which stays put
 await serve("/proj/a.py", "text");
 ok("it opens in a preview tab (italic), already editable", itemOf("a.py").preview === true && itemOf("a.py").edit === true && /preview/.test(tabOf("a.py").className));
 await tick();
 ok("the code view is editable without pressing Edit, and leaves the keyboard in Files", editors.at(-1).editable === true && editors.at(-1).focused === 0 && editors.at(-1).plain === true);
-ok("the action bar still works on the selection", ["Open", "Download", "Insert path", "Rename", "Move", "Delete"].every((n) => !!label(n)) && !label("Edit text"));
+ok("the toolbar acts on the selection", ["Download", "Insert path", "Rename", "Move", "Delete", "New file", "New folder", "Upload", "Refresh"].every((n) => !!label(n)) && !label("Edit text"));
 
-row("b.py")._fire("click"); await tick();
+bubbleFire(row("b.py"), "click"); await tick();
 await serve("/proj/b.py", "text");
 ok("the next single click replaces the preview tab", !itemOf("a.py") && itemOf("b.py")?.preview === true && items().length === 1);
 ok("and releases the old document with the engine", closes().length === 1);
 
-row("b.py").ondblclick(); await tick();
+bubbleFire(row("b.py"), "dblclick"); await tick();
 ok("a double-click on the open preview pins it", itemOf("b.py").preview === false && !/preview/.test(tabOf("b.py").className));
 const before = opens().length;
-row("b.py")._fire("click"); await tick();
+bubbleFire(row("b.py"), "click"); await tick();
 ok("clicking an open file only brings it forward (no second open)", opens().length === before);
 
-row("c.py")._fire("click"); await tick();
+bubbleFire(row("c.py"), "click"); await tick();
 await serve("/proj/c.py", "text");
 ok("a pinned tab survives the next preview", !!itemOf("b.py") && itemOf("c.py").preview === true && items().length === 2);
 const cEditor = editors.at(-1);
@@ -147,31 +152,37 @@ ok("an edit pins the preview tab, which is marked unsaved", itemOf("c.py").previ
 // A double-click is two clicks and a dblclick before the engine answers: it must pin the document, and the
 // click must still have replaced the old preview.
 {
-  row("d.py")._fire("click"); await tick();
+  bubbleFire(row("d.py"), "click"); await tick();
   await serve("/proj/d.py", "text");
   ok("(setup) d.py is the preview tab", itemOf("d.py").preview === true);
-  row("e.py")._fire("click"); row("e.py")._fire("click"); row("e.py").ondblclick();
+  bubbleFire(row("e.py"), "click"); bubbleFire(row("e.py"), "click"); bubbleFire(row("e.py"), "dblclick");
   ok("a double-click on a new file sends one open", opens().filter((m) => m.path === "/proj/e.py").length === 1);
   await serve("/proj/e.py", "text");
   ok("the document arrives pinned", itemOf("e.py").preview === false);
   ok("and the click still replaced the old preview, leaving pinned tabs", !itemOf("d.py") && !!itemOf("c.py") && !!itemOf("b.py"));
 }
-row("notes.md")._fire("click"); await tick();
+bubbleFire(row("notes.md"), "click"); await tick();
 await serve("/proj/notes.md", "markdown");
 ok("Markdown opens in Preview (not the editor) in the preview tab", itemOf("notes.md").preview === true && !!document.querySelector(".md-view") && !itemOf("notes.md").edit);
 
-row("a.py").onkeydown({ key: "Enter", preventDefault() {} }); await tick();
+const opensBeforeKeys = opens().length;
+key("Home");
+for (let i = 0; i < 30 && row("a.py").getAttribute("aria-selected") !== "true"; i++) key("ArrowDown");
+ok("Up, Down and Home move the selection through the tree without opening anything", row("a.py").getAttribute("aria-selected") === "true" && opens().length === opensBeforeKeys);
+key("Enter"); await tick();
 await serve("/proj/a.py", "text");
 const aEditor = editors.at(-1);
 ok("Enter opens and pins, and focuses the editor", itemOf("a.py").preview === false && aEditor.focused >= 1);
 ok("opening a pinned tab leaves the Markdown preview tab alone", !!itemOf("notes.md"));
 
 const opensBefore = opens().length;
-row("sub")._fire("click"); await tick();
-ok("a folder click selects only; double-click navigates", opens().length === opensBefore && !!label("Rename") && requests.filter((r) => r.body?.action === "list").length === 1);
-row("sub").ondblclick(); await tick();
-ok("double-clicking a folder lists it", requests.filter((r) => r.body?.action === "list").at(-1).body.path === "/proj/sub");
-root.querySelectorAll(".files-row"); // the empty folder
+const lists = () => requests.filter((r) => r.body?.action === "list");
+const listsBefore = lists().length;
+bubbleFire(row("sub"), "click"); await tick();
+ok("a folder click expands it in place and loads it lazily, opening no document", opens().length === opensBefore && lists().length === listsBefore + 1 && lists().at(-1).body.path === "/proj/sub" && row("sub").getAttribute("aria-expanded") === "true" && !!row("a.py"));
+ok("an empty folder says so", /Empty/.test(tree.textContent));
+bubbleFire(row("sub"), "click"); await tick();
+ok("a second click collapses it, without listing it again", row("sub").getAttribute("aria-expanded") === "false" && lists().length === listsBefore + 1);
 
 // ── 2. the Markdown Edit / Preview toggle ──
 const md = itemOf("notes.md");
@@ -205,12 +216,11 @@ const piped = itemOf("piped.md");
 ok("a stdin Markdown document stays read-only (Edit disabled)", piped.node._viewerTools.querySelector(".cv-mode").disabled === true && /no file to save to/.test(piped.node._viewerTools.querySelector(".cv-mode").title));
 
 // ── 3. the guards the textarea had, in the code view's save path ──
-label("Up")._fire("click"); await tick();
-row("hard.py")._fire("click"); await tick();
+bubbleFire(row("hard.py"), "click"); await tick();
 await serve("/proj/hard.py", "text");
 const noteOf = (name) => itemOf(name).node.querySelector(".cv-note").textContent;
 ok("a hard-linked file opens read-only, saying why", editors.at(-1).editable === false && /Hard-linked/.test(noteOf("hard.py")));
-row("mixed.py")._fire("click"); await tick();
+bubbleFire(row("mixed.py"), "click"); await tick();
 await serve("/proj/mixed.py", "text");
 ok("a file with mixed line endings opens read-only, saying why", editors.at(-1).editable === false && /Mixed line endings/.test(noteOf("mixed.py")));
 // a file that becomes hard-linked while open is refused at save time, before anything is written
@@ -223,16 +233,16 @@ ok("a save re-checks the link count and refuses without writing", files["/proj/a
 // ── 3b. a click only previews what it can show cheaply ──
 {
   const before = opens().length, fetched = contentFetches.length;
-  row("huge.log")._fire("click"); row("alias.py")._fire("click"); await tick();
+  bubbleFire(row("huge.log"), "click"); bubbleFire(row("alias.py"), "click"); await tick();
   ok("a single click on an 80 MB file or a symlink only selects", opens().length === before && contentFetches.length === fetched && row("alias.py").getAttribute("aria-selected") === "true");
   ok("the action bar still works on them", !!label("Download") && !!label("Delete"));
-  row("blob.bin")._fire("click"); await tick();
+  bubbleFire(row("blob.bin"), "click"); await tick();
   ok("a small binary is still asked of the engine", opens().at(-1).path === "/proj/blob.bin");
   const refuse = () => store.applyEvent({ type: "session.created", sessionId: "S", cwd: "/proj", name: "Shell", live: true, pid: 1,
     error: { code: "unsupported_type", operation: "content.open", path: "/proj/blob.bin", message: "This file is not UTF-8 text." } });
   refuse();
-  ok("its refusal is quiet: no toast, the message is in Files' status line", !document.getElementById("toast-content-open:/proj/blob.bin") && /not UTF-8 text/.test(root.querySelector(".files-status").textContent));
-  row("blob.bin").ondblclick(); await tick();
+  ok("its refusal is quiet: no toast, the message is in Files' status line", !document.getElementById("toast-content-open:/proj/blob.bin") && /not UTF-8 text/.test(root.querySelector(".fdock-status").textContent));
+  bubbleFire(row("blob.bin"), "dblclick"); await tick();
   refuse();
   ok("a double-click on it still toasts the refusal", !!document.getElementById("toast-content-open:/proj/blob.bin"));
 }
@@ -240,19 +250,44 @@ ok("a save re-checks the link count and refuses without writing", files["/proj/a
 // ── 3c. open documents and renames, moves, deletes ──
 {
   const typed = (name, form) => { form.querySelector("input").value = name; form.onsubmit({ preventDefault() {} }); };
-  const status = () => root.querySelector(".files-status").textContent;
+  const status = () => root.querySelector(".fdock-status").textContent;
   ok("(setup) c.py has unsaved text", !!itemOf("c.py").dirty);
   requests.length = 0;
-  row("c.py")._fire("click"); label("Rename")._fire("click");
-  typed("c2.py", root.querySelector(".files-name-form")); await tick();
+  bubbleFire(row("c.py"), "click"); label("Rename")._fire("click");
+  typed("c2.py", root.querySelector(".fdock-form")); await tick();
   ok("rename is refused while a tab holds unsaved text for the file", /unsaved changes/.test(status()) && !requests.some((r) => r.body?.action === "move") && !!itemOf("c.py"));
   label("Delete")._fire("click");
-  typed("c.py", root.querySelector(".files-name-form")); await tick();
+  typed("c.py", root.querySelector(".fdock-form")); await tick();
+  // Move goes through the folder picker; the engine's listing reply lets it select.
+  bubbleFire(row("c.py"), "click"); label("Move")._fire("click");
+  store.applyEvent({ type: "dirs.list.result", path: "/proj", success: true, resolvedPath: "/proj", entries: [] }); await tick();
+  const pick = document.querySelectorAll("button").find((b) => b.className === "fp-select"); pick && pick._fire("click"); await tick();
+  ok("a move is refused too while a tab holds unsaved text for the file", !!pick && /unsaved changes/.test(status()) && !requests.some((r) => r.body?.action === "move") && !!itemOf("c.py"));
   ok("so is delete", /unsaved changes/.test(status()) && !requests.some((r) => r.body?.action === "delete") && !!itemOf("c.py"));
+  ok("the guard sees a dirty tab in ANY session, not only the acting one", dirtyDocumentUnder("another-session", "/proj/c.py")?.name === "c.py" && dirtyDocumentUnder("another-session", "/proj")?.name === "c.py" && documentsUnder("another-session", "/proj/c.py").length === 1);
   ok("clean tabs exist for b.py", !!itemOf("b.py") && !itemOf("b.py").dirty);
-  row("b.py")._fire("click"); label("Rename")._fire("click");
-  typed("b2.py", root.querySelector(".files-name-form")); await tick();
+  bubbleFire(row("b.py"), "click"); label("Rename")._fire("click");
+  typed("b2.py", root.querySelector(".fdock-form")); await tick();
   ok("a clean document closes after its file is renamed", requests.some((r) => r.body?.action === "move") && !itemOf("b.py"));
+}
+
+// ── 3c2. Save on a file that has gone offers a way out ──
+{
+  const gone = "/proj/c.py", node = itemOf("c.py").node;
+  const typedText = cEditor.doc;
+  delete files[gone];
+  requests.length = 0;
+  cEditor.onSave(); await tick();
+  const bannerOf = () => node.querySelector(".cv-banner");
+  const buttons = () => [...bannerOf().querySelectorAll("button")].map((b) => b.textContent);
+  ok("Save on a deleted file keeps the text and offers Recreate and Download", !bannerOf().hidden && /no longer on disk/.test(bannerOf().textContent) && buttons().join() === "Recreate file,Download text" && cEditor.doc === typedText);
+  [...bannerOf().querySelectorAll("button")].find((b) => b.textContent === "Recreate file")._fire("click"); await tick(); await tick();
+  ok("Recreate puts the file back and saves the text into it", files[gone] === typedText && requests.some((r) => r.body?.action === "create" && r.body.name === "c.py" && r.body.path === "/proj") && bannerOf().hidden === true);
+  ok("and the tab is clean again", !itemOf("c.py").dirty);
+  // A clean tab for a file that is then deleted closes with it, rather than lingering on a file that is gone.
+  bubbleFire(row("c.py"), "click"); label("Delete")._fire("click");
+  const form = root.querySelector(".fdock-form"); form.querySelector("input").value = "c.py"; form.onsubmit({ preventDefault() {} }); await tick(); await tick();
+  ok("a clean document closes after its file is deleted", requests.some((r) => r.body?.action === "delete") && !itemOf("c.py"));
 }
 
 // ── 3d. a same-named or symlinked file never replaces a dirty editor ──
@@ -260,7 +295,7 @@ ok("a save re-checks the link count and refuses without writing", files["/proj/a
   const before = opens().length;
   ok("(setup) a.py is dirty", !!itemOf("a.py").dirty);
   ok("another folder's a.py is refused", openFile("S", "/elsewhere/a.py") === false && opens().length === before && /Unsaved changes in a\.py/.test(document.body.textContent));
-  row("alias.py").ondblclick(); await tick();
+  bubbleFire(row("alias.py"), "dblclick"); await tick();
   ok("a symlink to a dirty file is refused by its target's name", opens().length === before);
 }
 
@@ -306,8 +341,10 @@ ok("a save re-checks the link count and refuses without writing", files["/proj/a
 }
 
 // ── 4. no browser dialogs ──
-const source = readFileSync(new URL("../public/js/ui/files.js", import.meta.url), "utf8");
-ok("files.js calls neither prompt() nor confirm()", !/(^|[^.\w])(prompt|confirm)\s*\(/.test(source.replace(/\/\/.*$/gm, "")));
+for (const file of ["../public/js/ui/files.js", "../public/js/fork-files-dock.js"]) {
+  const source = readFileSync(new URL(file, import.meta.url), "utf8");
+  ok(file.split("/").pop() + " calls neither prompt() nor confirm()", !/(^|[^.\w])(prompt|confirm)\s*\(/.test(source.replace(/\/\/.*$/gm, "")));
+}
 recoverEditor("/proj/x.py", "lost text", "\n");
 const overlay = document.querySelector(".files-recovery");
 const recoveryButton = (text) => [...overlay.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === text);
@@ -321,6 +358,21 @@ ok("Keep window dismisses the question and keeps the text", sure.hidden === true
 recoveryButton("Close recovery")._fire("click"); recoveryButton("Close anyway")._fire("click");
 ok("Close anyway closes it", !document.querySelector(".files-recovery"));
 
+// A dirty Markdown tab asks before closing, and a tab that goes without asking hands its text to the recovery window.
+{
+  const md = itemOf("notes.md"), ed = editors.find((e) => e.doc === XSS_CASES.at(-1).md) || editors.at(-1);
+  ed.type("unsaved tail\n"); await tick();
+  const asked = dialogs.length;
+  ok("a dirty Markdown tab refuses to close when the discard question is declined", md.node._beforeClose() === false && dialogs.length === asked + 1);
+  dialogs.length = asked;   // that one confirm was the point of the check
+  md.node._dispose(); await tick();
+  const rec = document.querySelector(".files-recovery");
+  ok("a Markdown tab dropped with unsaved text opens the recovery window holding it", !!rec && String(rec.querySelector("textarea")?.value).includes("unsaved tail"));
+  const btn = (t) => [...rec.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === t);
+  btn("Close recovery")._fire("click"); btn("Close anyway")._fire("click");
+  ok("(cleanup) recovery closed", !document.querySelector(".files-recovery"));
+}
+
 // deleting a non-empty folder asks inline too
 {
   const original = globalThis.fetch;
@@ -332,12 +384,11 @@ ok("Close anyway closes it", !document.querySelector(".files-recovery"));
     }
     return original(url, options);
   };
-  label("Up")._fire("click"); await tick();
-  row("sub")._fire("click");
+  bubbleFire(row("sub"), "click"); await tick();
   label("Delete")._fire("click");
-  const form = root.querySelector(".files-name-form");
+  const form = root.querySelector(".fdock-form");
   form.querySelector("input").value = "sub"; form.onsubmit({ preventDefault() {} }); await tick();
-  const ask = root.querySelector(".files-name-form");
+  const ask = root.querySelector(".fdock-form");
   ok("a non-empty folder asks an inline question, then deletes recursively on Confirm", !!ask && /not empty/.test(ask.textContent) && !requests.some((r) => r.body?.recursive));
   ask.onsubmit({ preventDefault() {} }); await tick();
   ok("recursive delete sent after the inline confirmation", requests.some((r) => r.body?.action === "delete" && r.body.recursive === true));

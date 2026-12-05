@@ -113,7 +113,71 @@ test('every selectable voice loads its own profile; removed voices use the defau
   assert.equal(loaded.length, options.length, 'removed Dov does not request a missing asset');
 });
 
+test('ONNX Runtime Web is vendored with recorded hashes and nothing loads from a CDN', () => {
+  const root = join(PLUGIN_ROOT, 'supertonic');
+  const notices = readFileSync(join(root, 'THIRD-PARTY-NOTICES.md'), 'utf8');
+  for (const name of ['ort.webgpu.min.mjs', 'ort-wasm-simd-threaded.jsep.mjs', 'ort-wasm-simd-threaded.jsep.wasm']) {
+    const hash = require('crypto').createHash('sha256')
+      .update(readFileSync(join(root, 'public/vendor/onnxruntime-web', name))).digest('hex');
+    assert.ok(notices.includes(`\`${name}\`: \`${hash}\``), `${name} hash is recorded and matches`);
+  }
+  const helper = readFileSync(join(root, 'public/helper.js'), 'utf8');
+  assert.doesNotMatch(helper, /https?:\/\//);
+  assert.match(helper, /from '\.\/vendor\/onnxruntime-web\/ort\.webgpu\.min\.mjs'/);
+});
+
+async function modelAssetsForTest(fileHash) {
+  const path = join(PLUGIN_ROOT, 'supertonic', 'client.js');
+  const source = readFileSync(path, 'utf8')
+    .replaceAll('import.meta.url', JSON.stringify(pathToFileURL(path).href))
+    .replace(/'tts\.json': '[0-9a-f]{64}'/, `'tts.json': '${fileHash}'`);
+  return import(`data:text/javascript;base64,${Buffer.from(source + '\nexport { cachedUrl };').toString('base64')}`);
+}
+
+test('model files are hash-checked before caching and when read back', async (t) => {
+  const good = Buffer.from('model bytes');
+  const goodHash = require('crypto').createHash('sha256').update(good).digest('hex');
+  const { cachedUrl } = await modelAssetsForTest(goodHash);
+  const store = new Map();
+  const cache = {
+    match: async (key) => store.get(key),
+    put: async (key, response) => { store.set(key, response); },
+    delete: async (key) => store.delete(key),
+  };
+  const saved = { caches: globalThis.caches, fetch: globalThis.fetch, create: URL.createObjectURL, revoke: URL.revokeObjectURL };
+  t.after(() => {
+    globalThis.caches = saved.caches; globalThis.fetch = saved.fetch;
+    URL.createObjectURL = saved.create; URL.revokeObjectURL = saved.revoke;
+  });
+  globalThis.caches = { open: async () => cache };
+  URL.createObjectURL = () => 'blob:test';
+  URL.revokeObjectURL = () => {};
+  let served = Buffer.from('tampered');
+  let fetches = 0;
+  globalThis.fetch = async () => { fetches += 1; return new Response(served); };
+
+  await assert.rejects(cachedUrl('onnx/tts.json'), /expected checksum/);
+  assert.equal(store.size, 0, 'a mismatching download is never cached');
+
+  served = good;
+  assert.equal((await cachedUrl('onnx/tts.json')).url, 'blob:test');
+  assert.equal(store.size, 1);
+  assert.equal(fetches, 2);
+  await cachedUrl('onnx/tts.json');
+  assert.equal(fetches, 2, 'a verified cache entry is reused');
+
+  const key = [...store.keys()][0];
+  store.set(key, new Response('poisoned'));
+  served = good;
+  await cachedUrl('onnx/tts.json');
+  assert.equal(fetches, 3, 'a poisoned cache entry is discarded and downloaded again');
+  assert.equal(await (await store.get(key)).text(), 'model bytes');
+});
+
 test('Supertonic dispatches manual speech; global auto-read cannot broadcast automatic speech', async (t) => {
+  const previousClaim = process.env.CLIDECK_SUPERTONIC_CLAIM_MS;
+  process.env.CLIDECK_SUPERTONIC_CLAIM_MS = '300';
+  t.after(() => { if (previousClaim === undefined) delete process.env.CLIDECK_SUPERTONIC_CLAIM_MS; else process.env.CLIDECK_SUPERTONIC_CLAIM_MS = previousClaim; });
   const dataDir = mkdtempSync(join(tmpdir(), 'clideck-supertonic-'));
   const events = [];
   const replies = [];
@@ -220,4 +284,20 @@ test('Supertonic contributes selection and whole-document reader actions', async
   assert.equal(terminalSelectionReads, 0);
   assert.match(toasts.at(-1).options.body, /no readable text/i);
   cleanup();
+});
+
+test('model loading refuses without crypto.subtle and for a file with no pinned hash', async (t) => {
+  const { cachedUrl } = await modelAssetsForTest('0'.repeat(64));
+  const saved = { fetch: globalThis.fetch, caches: globalThis.caches, crypto: Object.getOwnPropertyDescriptor(globalThis, 'crypto') };
+  t.after(() => {
+    globalThis.fetch = saved.fetch; globalThis.caches = saved.caches;
+    Object.defineProperty(globalThis, 'crypto', saved.crypto);
+  });
+  globalThis.caches = undefined;
+  let fetched = 0;
+  globalThis.fetch = async () => { fetched += 1; return new Response('anything'); };
+  await assert.rejects(cachedUrl('onnx/not-a-pinned-file.onnx'), /expected checksum/);
+  Object.defineProperty(globalThis, 'crypto', { value: {}, configurable: true });
+  await assert.rejects(cachedUrl('onnx/tts.json'), /cannot be verified here/);
+  assert.ok(fetched >= 1);
 });

@@ -4,7 +4,7 @@ import { store } from "../store.js";
 import { requestTranscriptPage } from "../ws.js";
 import { h, shortId, copyText } from "../util.js";
 import { toast } from "./toast.js";
-import { openMenu } from "./menu.js";
+import { openMenu, isMenuOpen } from "./menu.js";
 
 const PAGE_SIZE = 30;
 const NEAR_TOP = 64;          // px from the top that pulls the next page in
@@ -26,7 +26,7 @@ let lastError = "";
 let returnFocus = null;
 let offPage = null;
 let offActive = null;
-let offRemove = null, offAppend = null, offConnection = null, offReset = null, offReplay = null;
+let offRemove = null, offAppend = null, offConnection = null, offReplay = null;
 let replaying = false;
 let search = null, clear = null, updates = null, query = "", searchTimer = null;
 let requestId = null, requestSequence = 0, interrupted = false;
@@ -105,8 +105,7 @@ function openHistory(focusTarget) {
   offPage = store.on("transcript:page", onPage);
   offActive = store.on("active", (id) => { if (!replaying && id !== sessionId) closeHistory(); });
   offRemove = store.on("session:remove", (id) => { if (id === sessionId) closeHistory(); });
-  offReset = store.on("reset", () => { replaying = true; });
-  offReplay = store.on("transcripts", () => { replaying = false; if (!store.sessions.has(sessionId)) closeHistory(); });
+    offReplay = store.on("transcripts", () => { replaying = false; if (!store.sessions.has(sessionId)) closeHistory(); });
   offAppend = store.on("transcript:append", (id) => { if (id === sessionId) showUpdates(); });
   offConnection = store.on("connection", (connected) => {
     if (!connected) { interrupted = interrupted || loading; requestId = null; loading = false; renderMore(); return; }
@@ -234,19 +233,28 @@ function turnElement(turn) {
 // ── whole-conversation export ──
 // Reads every saved turn (newest page first, then older), independent of what the list has loaded or matched.
 let exporting = false;
+const EXPORT_PAGE_TIMEOUT_MS = 15000;
 function fetchAllTurns(id) {
   return new Promise((resolve, reject) => {
     const turns = [], tag = "history-all-" + Date.now().toString(36) + "-";
-    let page = 0, before;
+    let page = 0, before, timer = null, offConn = null;
+    // Every way out (done, error, socket loss, silence) releases the listeners and the timer, so a lost
+    // reply can never leave the export buttons locked.
+    const finish = (fn, value) => { clearTimeout(timer); off(); if (offConn) offConn(); fn(value); };
     const off = store.on("transcript:page", (result) => {
       if (result.sessionId !== id || typeof result.requestId !== "string" || result.requestId !== tag + page) return;
-      if (!result.success) { off(); reject(new Error(result.error || "Couldn't read the saved conversation.")); return; }
+      if (!result.success) { finish(reject, new Error(result.error || "Couldn't read the saved conversation.")); return; }
       turns.unshift(...(Array.isArray(result.turns) ? result.turns : []));
       if (result.hasMore === true && Number.isSafeInteger(result.cursor) && page < 2000) { before = result.cursor; next(); }
-      else { off(); resolve(turns); }
+      else finish(resolve, turns);
+    });
+    offConn = store.on("connection", (connected) => {
+      if (!connected) finish(reject, new Error("Offline — reconnect to export the conversation."));
     });
     const next = () => {
-      if (!store.connected) { off(); reject(new Error("Offline — reconnect to export the conversation.")); return; }
+      if (!store.connected) { finish(reject, new Error("Offline — reconnect to export the conversation.")); return; }
+      clearTimeout(timer);
+      timer = setTimeout(() => finish(reject, new Error("The engine didn't answer. Try the export again.")), EXPORT_PAGE_TIMEOUT_MS);
       page++; requestTranscriptPage(id, before, EXPORT_PAGE, { requestId: tag + page });
     };
     next();
@@ -302,6 +310,7 @@ function renderMore(empty = false) {
 
 function onKey(event) {
   if (event.key !== "Escape" || event.isComposing || search?.isComposing) return;
+  if (isMenuOpen()) return;   // the Download menu takes this Escape; the next one closes the dialog
   event.preventDefault(); event.stopPropagation(); closeHistory();
 }
 
@@ -309,8 +318,8 @@ function closeHistory(restore = true) {
   if (!overlay) return;
   document.removeEventListener("keydown", onKey, true);
   if (offPage) offPage(); if (offActive) offActive(); if (offRemove) offRemove();
-  offAppend?.(); offConnection?.(); offReset?.(); offReplay?.();
-  offAppend = offConnection = offReset = offReplay = null;
+  offAppend?.(); offConnection?.(); offReplay?.();
+  offAppend = offConnection = offReplay = null;
   clearTimeout(searchTimer); searchTimer = null; requestId = null;
   offPage = offActive = offRemove = null;
   const node = overlay;

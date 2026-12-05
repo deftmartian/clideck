@@ -1,4 +1,5 @@
 import { installFakeDom, installFakeWs } from "./fakedom.mjs";
+import { waitFor } from './it-harness.mjs';
 const { body } = installFakeDom();
 Object.defineProperty(globalThis, "navigator", { configurable: true, value: { platform: "MacIntel", userAgent: "", clipboard: { writeText: async () => {} } } });
 const ws = installFakeWs();
@@ -32,11 +33,11 @@ ok("search filters existing rows without rebuilding the list", [...document.quer
 const emptyCard = () => document.querySelector(".plg-state.empty");
 ok("a search that still matches something keeps the empty-state card hidden", emptyCard() && emptyCard().hidden === true);
 for (const char of " zzz") { search.value += char; search._fire("input"); }
-ok("filtering everything out hides every row", [...document.querySelectorAll(".plg-row")].every((row) => row.hidden));
+ok("filtering everything out hides every row", document.querySelectorAll(".plg-row").length > 0 && [...document.querySelectorAll(".plg-row")].every((row) => row.hidden));
 ok("…and only then is the empty-state card unhidden", emptyCard() && emptyCard().hidden === false);
 search.value = ""; search._fire("input");
 ok("clearing the search brings the rows back and hides the card again",
-  [...document.querySelectorAll(".plg-row")].every((row) => !row.hidden) && emptyCard().hidden === true);
+  document.querySelectorAll(".plg-row").length > 0 && [...document.querySelectorAll(".plg-row")].every((row) => !row.hidden) && emptyCard().hidden === true);
 document.querySelector(".plg-row-main")._fire("click");
 ok("plugin row opens a focused detail view", document.querySelector(".plg-detail-name")?.textContent === "Echo Tool" && !!document.querySelector(".plg-back"));
 const advanced = document.querySelector(".plg-setting-group");
@@ -56,7 +57,7 @@ ok("enable/disable uses a correlated plugin control", enable && enable.pluginId 
 store.applyEvent({ type: "plugin.result", operation: "setEnabled", success: true, pluginId: "echo-tool", requestId: enable.requestId });
 ok("matching result clears the busy state and reports success", !!document.querySelector(".plg-notice.ok"));
 const prefix = document.querySelector("#plugin-setting-echo-tool-prefix"); prefix.focus(); prefix.value = "next:"; prefix._fire("input");
-await new Promise((resolve) => setTimeout(resolve, 480));
+await waitFor(() => ws.last("plugin.settings.update")?.settings?.prefix === "next:", { label: "the debounced text setting to be saved" });
 const setting = ws.last("plugin.settings.update");
 ok("text settings save quietly with a correlated request", setting && setting.settings.prefix === "next:" && /^ui-/.test(setting.requestId));
 store.applyEvent({ type: "plugins", plugins: [{ ...store.plugins[0], values: { prefix: "next:" } }, store.plugins[1]] });
@@ -91,6 +92,19 @@ ok("a shipped plugin's page says it comes with CliDeck and cannot be removed", /
 document.querySelector(".plg-back")._fire("click"); await tick();
 store.applyEvent({ type: "plugins", plugins: [] });
 ok("the empty state points to the folder action and the plugins folder", /Add a downloaded plugin from its folder/.test(document.querySelector(".plg-state")?.textContent || ""));
+
+// ── T-159: a plugin operation in flight when the socket drops is released, with a note ──
+{
+  store.applyEvent({ type: "plugins", plugins: [echo] });
+  const openFolder = [...document.querySelectorAll("button")].find((b) => /Open folder/.test(b.textContent));
+  openFolder._fire("click"); await tick();
+  const buttons = () => [...document.querySelectorAll(".plg-btn, .plg-tool, .plg-primary")];
+  ok("a plugin operation in flight disables the plugin buttons", buttons().length > 0 && buttons().every((b) => b.disabled));
+  store.setConnected(false); await tick();
+  ok("losing the connection says the operation did not finish", /connection dropped/i.test(document.querySelector(".set-body")?.textContent || document.body.textContent));
+  store.setConnected(true); store.applyEvent({ type: "plugins", plugins: [echo] }); await tick();
+  ok("and the plugin buttons are usable again once reconnected", buttons().some((b) => !b.disabled));
+}
 
 if (checks.some(([, pass]) => !pass)) process.exitCode = 1;
 else console.log(`\n${checks.length}/${checks.length} plugin settings checks passed`);

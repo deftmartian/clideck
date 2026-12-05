@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
 const { readlinkSync } = require('node:fs');
 const { join } = require('node:path');
-const { parseOffline, isLoopbackIp, isLocalName, lookupAllowed, stripAgentEnv } = require('../../src/network-guard');
+const { parseOffline, isLoopbackIp, lookupAllowed, stripAgentEnv } = require('../../src/network-guard');
 
 const root = join(__dirname, '../..');
 const linux = process.platform === 'linux';
@@ -54,10 +54,6 @@ test('only loopback addresses and localhost names count as local', () => {
   ]) {
     assert.equal(isLoopbackIp(address), false, address);
   }
-  assert.equal(isLocalName('localhost'), true);
-  assert.equal(isLocalName('app.localhost'), false, 'subdomains of .localhost can reach an upstream resolver');
-  assert.equal(isLocalName('example.com'), false);
-  assert.equal(isLocalName('localhost.example.com'), false);
   // lookupAllowed performs zero stripping so crafted DNS exfiltration strings never reach getaddrinfo.
   for (const host of ['localhost', 'LOCALHOST', '127.0.0.1', '::1', '0.0.0.0']) {
     assert.equal(lookupAllowed(host), true, host);
@@ -382,4 +378,19 @@ test('hardening: DNS exfil strings, Worker execArgv bypass, fork NODE_OPTIONS, U
   assert.equal(result.udpMulticast.addCode, 'EACCES');
   assert.equal(result.udpMulticast.ssmCode, 'EACCES');
   assert.equal(result.badLookupService, 'ERR_INVALID_ARG_TYPE');
+});
+
+test('monitors keep network access only on an explicit true value', { skip: !linux }, () => {
+  const allowed = flag => run(`require('./src/network-guard').install(); console.log(JSON.stringify(require('./src/network-guard').monitorsAllowed()))`,
+    { CLIDECK_OFFLINE_ALLOW_MONITORS: flag });
+  for (const value of ['1', 'true', 'on', 'yes', ' TRUE ']) assert.equal(allowed(value), true, value);
+  // An unknown value reads as "offline on" for the main switch; for this grant it must read as off.
+  for (const value of ['', '0', 'false', 'off', 'no', 'disabled', 'please']) assert.equal(allowed(value), false, value);
+});
+
+test('the offline policy for the browser pins base-uri, plugins and WebRTC', () => {
+  const { OFFLINE_CSP } = require('../../src/network-guard');
+  for (const directive of ["connect-src 'self'", "base-uri 'self'", "object-src 'none'", "webrtc 'block'"]) {
+    assert.ok(OFFLINE_CSP.split('; ').includes(directive), directive);
+  }
 });

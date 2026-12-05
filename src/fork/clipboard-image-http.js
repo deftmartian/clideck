@@ -1,25 +1,13 @@
 'use strict';
 
 const { PROTOCOL } = require('./transport');
-const { createClipboardImageStore } = require('./clipboard-images');
-const { isLoopbackAddress } = require('../security');
 
 const ROUTE = /^\/api\/session\/([^/?#]+)\/clipboard-image(?:\?.*)?$/;
 
-function sendJson(res, status, body) {
-  if (res.headersSent || res.destroyed) return;
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-  });
-  res.end(JSON.stringify(body));
-}
-
 function createClipboardImageUploadHandler(options) {
   const sessions = options.sessions;
-  const originPolicy = options.originPolicy;
-  const store = options.store || createClipboardImageStore();
+  const { guard, sendJson } = options;   // server.js passes its requireLocal and sendJson
+  const store = options.store;
   const maxConcurrent = options.maxConcurrent ?? 2;
   let active = 0;
 
@@ -28,15 +16,13 @@ function createClipboardImageUploadHandler(options) {
     if (req.method !== 'POST' || !match) return false;
     let id;
     try { id = decodeURIComponent(match[1]); } catch { id = ''; }
-    const origin = req.headers.origin;
-    if (!origin
-      || !isLoopbackAddress(req.socket?.remoteAddress)
-      || req.headers['sec-fetch-site'] === 'cross-site'
-      || !originPolicy.allows(origin, req.headers.host, req)) {
-      sendJson(res, 403, { error: 'A same-origin browser request is required.' });
+    // A browser upload always carries an Origin; the shared guard then checks it, the peer and Sec-Fetch-Site.
+    if (!req.headers.origin) {
+      sendJson(res, 403, { ok: false, error: 'local_only' });
       req.resume?.();
       return true;
     }
+    if (!guard(req, res)) return true;
     if (!id || !sessions.getSessions().has(id)) {
       sendJson(res, 404, { error: 'Session not found.' });
       req.resume?.();
@@ -82,4 +68,4 @@ function createClipboardImageUploadHandler(options) {
   return { handle, activeUploads: () => active };
 }
 
-module.exports = { ROUTE, createClipboardImageUploadHandler, sendJson };
+module.exports = { createClipboardImageUploadHandler };

@@ -108,7 +108,6 @@ export function initReadAloud() {
   // A lost connection is treated like a page refresh: nothing in flight or waiting survives it, so a replay
   // that selects another session can never speak an old reply. Already-heard replies are never replayed.
   const forget = () => { cancel(false); pending.clear(); failed.clear(); };
-  store.on("reset", forget);
   store.on("connection", () => { if (!store.connected) forget(); });
   onPluginHostChange(() => flush());                  // the client finished activating
   if (typeof document !== "undefined") document.addEventListener("visibilitychange", () => { if (!visible()) cancel(true); else flush(); });

@@ -2,9 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { chromium, firefox } from 'playwright-core';
-const browserType = process.env.BROWSER === 'firefox' ? firefox : chromium;
-const launchOptions = { headless: true, ...(browserType === chromium ? {executablePath: process.env.CHROMIUM_PATH || chromium.executablePath(), args:['--no-sandbox']} : {}) };
+import { browserType, launchBrowser, isChromium } from './browser-harness.mjs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const script = process.env.XTERM_JS || require.resolve('@xterm/xterm');
@@ -18,19 +16,19 @@ const server = createServer((req, res) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 let browser;
 try {
-  browser = await browserType.launch(launchOptions);
-  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, ...(browserType === chromium && {isMobile: true}), hasTouch: true });
+  browser = await launchBrowser();
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, ...(isChromium && {isMobile: true}), hasTouch: true });
   await page.goto(`http://127.0.0.1:${server.address().port}`);
   await page.evaluate(async () => {
     window.term = new Terminal({ cols: 40, rows: 30, scrollback: 1000 });
     term.open(document.getElementById('term'));
     const {createMobileTouchScroll}=await import('/mobile-touch-scroll.js');
     window.reports=[];window.nativeMode=false;window.selectMode=false;
-    window.scrollHelper=createMobileTouchScroll({isSelectionActive:()=>selectMode,isNativeScroll:()=>nativeMode,sendInput:(_id,data)=>reports.push(data)});
-    scrollHelper.attach('fixture',term,document.getElementById('term'));
+    window.scrollHelper=createMobileTouchScroll({isSelectionActive:()=>selectMode,isNativeScroll:()=>nativeMode,sendInput:data=>reports.push(data),onLongPress:()=>{window.longPresses=(window.longPresses||0)+1;}});
+    scrollHelper.attach(term,document.getElementById('term'));
     await new Promise(resolve => term.write(Array.from({length: 180}, (_, i) => `history ${i}\r\n`).join(''), resolve));
   });
-  const cdp = browserType === chromium ? await page.context().newCDPSession(page) : null;
+  const cdp = isChromium ? await page.context().newCDPSession(page) : null;
   const touch = async (type,y) => {
     if(cdp)return cdp.send('Input.dispatchTouchEvent',{type,touchPoints:type==='touchEnd'?[]:[{x:150,y}]});
     return page.evaluate(({type,y})=>{
@@ -67,8 +65,20 @@ try {
   const reports=await page.evaluate(()=>mouseReports);
   console.log('Application mouse reports:',JSON.stringify(reports.slice(0,4)));
   assert.ok(reports.some(data=>/^(?:\x1b\[<6[45];\d+;\d+[Mm])+$/.test(data)),'application-controlled touch scroll emits valid wheel coordinates');
-  assert.ok(reports.every(data=>!data.includes('NaN')),'mouse reports never contain NaN');
-  await page.evaluate(()=>{scrollHelper.interrupt('fixture');nativeMode=true;mouseReports.length=0;term.scrollToBottom();});
+  assert.ok(reports.length > 0 && reports.every(data=>!data.includes('NaN')),'mouse reports never contain NaN');
+  // A flick's momentum is cancelled by interrupt() (the session-switch handler calls it): no wheel report follows.
+  await touch('touchStart',180);
+  for(let y=200;y<=400;y+=40){await touch('touchMove',y);await page.waitForTimeout(8);}
+  await touch('touchEnd',400);
+  await page.evaluate(()=>{scrollHelper.interrupt();mouseReports.length=0;});
+  await page.waitForTimeout(400);
+  assert.deepEqual(await page.evaluate(()=>mouseReports),[],'no momentum report is sent after the scroll is interrupted');
+  // A finger held still arms a long press; interrupt() (a session switch) must disarm it.
+  await touch('touchStart',300);await page.evaluate(()=>{scrollHelper.interrupt();});await page.waitForTimeout(700);await touch('touchEnd',300);
+  assert.equal(await page.evaluate(()=>window.longPresses||0),0,'a long press pending at an interrupt never fires');
+  await touch('touchStart',300);await page.waitForTimeout(700);await touch('touchEnd',300);
+  assert.equal(await page.evaluate(()=>window.longPresses||0),1,'precondition: an uninterrupted long press does fire');
+  await page.evaluate(()=>{scrollHelper.interrupt();nativeMode=true;mouseReports.length=0;term.scrollToBottom();});
   const nativeBefore=await page.evaluate(()=>term.buffer.active.viewportY);
   await touch('touchStart',180);for(let y=200;y<=400;y+=20){await touch('touchMove',y);await page.waitForTimeout(16);}await touch('touchEnd',400);await page.waitForTimeout(80);
   assert.ok(await page.evaluate(()=>term.buffer.active.viewportY)<nativeBefore,'minimal mode scrolls native history even with mouse tracking');

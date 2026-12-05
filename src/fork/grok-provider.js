@@ -1,8 +1,6 @@
-const { timingSafeEqual } = require('crypto');
 const { homedir } = require('os');
 const { join } = require('path');
 const { openSync, readSync, fstatSync, closeSync } = require('fs');
-const { isAllowedWebSocketOrigin, isLoopbackAddress } = require('../security');
 const hooks = require('./grok-hooks');
 const { watchGrokContext } = require('./grok-context');
 const { AGENT_SESSION_GUIDE } = require('../agent-session-guide');
@@ -44,11 +42,12 @@ const grokProvider = {
   screen: { ...menu, latestAgentText: () => '', hasInputPrompt, hasSettledPrompt: hasInputPrompt },
   finalText: payload => String(payload.last_assistant_message || '').trim(),
   resumeMetadata: payload => ({ handle: String(payload.session_id || '').trim(), transcriptPath: String(payload.transcript_path || '') }),
-  createLaunch({ command, port, resumeHandle, agentGuide, touchUi, extraArgs = [], hookToken, grokConfigRoot }) {
+  createLaunch({ command, resumeHandle, agentGuide, touchUi, extraArgs = [], hookToken, grokConfigRoot }) {
     const root = grokConfigRoot || join(homedir(), '.grok');
-    // Existing v1 hooks honor CLIDECK_URL and remain valid while both installations coexist.
-    if (!hooks.complete(root)) {
-      const result = hooks.install(root, port);
+    // Only a real session launch has a hook token (the server drops Grok hooks without one); tests and previews
+    // must not install into the user's Grok config.
+    if (hookToken && !hooks.complete(root)) {
+      const result = hooks.install(root);
       if (!result.success) throw new Error(result.message);
     }
     const args = [];
@@ -64,7 +63,33 @@ const grokProvider = {
       else forwarded.push(arg);
     }
     args.push('--rules', [...userRules, agentGuide || AGENT_SESSION_GUIDE].filter(Boolean).join('\n\n'));
-    return { nativeScroll: [...forwarded, ...args].includes('--minimal'), command: command || this.command, args, extraArgs: forwarded, env: { CLIDECK_GROK_LAUNCH: hookToken } };
+    return {
+      nativeScroll: [...forwarded, ...args].includes('--minimal'),
+      command: command || this.command,
+      args,
+      // Fork: Grok consumes --rules itself, so it returns the user's remaining flags as extraArgs and the
+      // custom-command wrapper uses them in place of its own copy of the command's arguments.
+      extraArgs: forwarded,
+      env: hookToken ? { CLIDECK_HOOK_TOKEN: hookToken } : {},
+    };
+  },
+  // Called by the generic hook route (src/server.js) before the payload is archived or handled: returns the
+  // normalized payload, or null to drop the hook (subagent, stale conversation id).
+  prepareHook(session, route, hook) {
+    const raw = hook && typeof hook === 'object' && !Array.isArray(hook) ? hook : {};
+    if (raw.subagentType || raw.subagent_type) return null;
+    const id = String(raw.sessionId || raw.session_id || '').trim();
+    if (route === 'session-start') {
+      if (!acceptGrokSessionStart(session, id)) return null;
+    } else if (session.resumeHandle && id && id !== session.resumeHandle) {
+      return null;
+    }
+    const path = transcriptPath(session.cwd, id, session.launchOptions.grokConfigRoot);
+    const reason = String(raw.reason || '').trim();
+    const assistant = route === 'stop'
+      ? (raw.last_assistant_message || raw.lastAssistantMessage || (!reason || reason === 'end_turn' ? latestReply(path) : ''))
+      : '';
+    return { ...raw, session_id: id, transcript_path: path, last_assistant_message: assistant };
   },
 };
 
@@ -90,49 +115,4 @@ function acceptGrokSessionStart(session, id) {
   return true;
 }
 
-function tokensMatch(actual, expected) {
-  if (typeof actual !== 'string' || typeof expected !== 'string' || !expected) return false;
-  const left = Buffer.from(actual);
-  const right = Buffer.from(expected);
-  return left.length === right.length && timingSafeEqual(left, right);
-}
-
-async function handleLegacyHook(server, req, res, route, readJson) {
-  if (!isLoopbackAddress(req.socket?.remoteAddress)
-    || !isAllowedWebSocketOrigin(req.headers.origin, req.headers.host, server.host)) {
-    res.writeHead(403).end();
-    return;
-  }
-  try {
-    const envelope = await readJson(req);
-    const session = server.sessions.get(envelope.clideck_id);
-    if (!session || session.closed || session.provider.id !== 'grok') { res.writeHead(404).end(); return; }
-    const launch = req.headers['x-clideck-launch'];
-    if (!tokensMatch(launch, session.hookToken)) { res.writeHead(204).end(); return; }
-    let raw = {};
-    try { raw = JSON.parse(envelope.payload || '{}'); } catch {}
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) raw = {};
-    if (raw.subagentType || raw.subagent_type) { res.writeHead(204).end(); return; }
-    const id = String(envelope.session_id || raw.sessionId || raw.session_id || '').trim();
-    if (route === 'session-start') {
-      if (!acceptGrokSessionStart(session, id)) { res.writeHead(204).end(); return; }
-    } else if (session.resumeHandle && id && id !== session.resumeHandle) {
-      res.writeHead(204).end(); return;
-    }
-    const path = transcriptPath(session.cwd, id, session.launchOptions.grokConfigRoot);
-    const reason = String(envelope.reason || raw.reason || '').trim();
-    const assistant = route === 'stop'
-      ? (raw.last_assistant_message || raw.lastAssistantMessage || (!reason || reason === 'end_turn' ? latestReply(path) : ''))
-      : '';
-    const payload = { ...raw, ...envelope, session_id: id, transcript_path: path, last_assistant_message: assistant };
-    const metadata = grokProvider.resumeMetadata(payload);
-    server.archive?.hook?.(session, route, payload, metadata);
-    session.handleHook(route, payload);
-    if (id && (!session.resumeHandle || id === session.resumeHandle)) {
-      session.recordResumeMetadata(metadata);
-      server.persistence.recordResumeMetadata(session.id, metadata);
-    }
-    res.writeHead(204).end();
-  } catch { res.writeHead(400).end(); }
-}
-module.exports = { grokProvider, transcriptPath, latestReply, handleLegacyHook };
+module.exports = { grokProvider, transcriptPath, latestReply };

@@ -2,24 +2,20 @@
 // A single click on a .md file in Files opens it in the preview tab; Edit switches that tab to the code view; typing
 // and Ctrl+S write the file on disk; Preview shows the new text. A second single click replaces a preview tab, an
 // edited one stays. FILES_EDIT_EVIDENCE=<dir> also writes dark and light screenshots of Preview and Edit.
+import { firefox, launchBrowser, HeadlessServer, ONBOARDED, assertBundleServed } from './browser-harness.mjs';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createRequire } from 'node:module';
-import { chromium, firefox } from 'playwright-core';
-const browserType = process.env.BROWSER === 'firefox' ? firefox : chromium;
-const require = createRequire(import.meta.url);
-const root = process.env.CLIDECK_PACKAGE_ROOT || join(import.meta.dirname, '..');
-const { HeadlessServer } = require(join(root, 'src/server'));
 const dir = mkdtempSync(join(tmpdir(), 'clideck-files-edit-'));
 const work = join(dir, 'work');
 mkdirSync(work);
 const server = new HeadlessServer({ port: 0, dataDir: join(dir, 'data'), cwd: work, requireProtocol: true });
 let browser;
 try {
-  server.configStore.update({ onboarding: { completed: true, seenTips: ['about-me', 'guided-tour'] } });
+  server.configStore.update(ONBOARDED);
   const { httpUrl } = await server.listen();
+  await assertBundleServed(httpUrl);
   const fixture = "process.stdin.setRawMode(true);process.stdin.resume();process.stdin.on('data',()=>{});process.stdout.write('READY\\r\\n')";
   const session = server.startSession({ provider: { id: 'shell', supportsAsk: false, statusFromActivity: true, activityIdleMs: 30,
     createLaunch: () => ({ command: process.execPath, args: ['-e', fixture] }) }, cwd: work, name: 'Files fixture', cols: 80, rows: 24, port: server.port }, true);
@@ -30,7 +26,7 @@ try {
   writeFileSync(join(work, 'run.sh'), '#!/bin/sh\necho "hi"\n');
   writeFileSync(join(work, 'todo.txt'), 'plain words\n');
 
-  browser = await browserType.launch({ headless: true, ...(browserType === chromium ? { args: ['--no-sandbox', '--disable-features=LocalNetworkAccessChecks'] } : {}) });
+  browser = await launchBrowser({ args: ['--disable-features=LocalNetworkAccessChecks'] });
   const context = await browser.newContext({ viewport: { width: 1400, height: 880 } });
   const page = await context.newPage();
   const errors = []; page.on('pageerror', (error) => errors.push(error.message));
@@ -48,16 +44,15 @@ try {
   };
   const tab = (name) => page.locator('.cd-tab', { hasText: name });
 
-  // 1. A single click on a .md file in Files opens it, rendered, in a preview tab, with Files still on screen.
-  await page.locator('#th-files').click();
-  const file = (name) => page.locator('.files-row', { has: page.locator('.files-name', { hasText: new RegExp(`^${name.replace('.', '\\.')}$`) }) });
+  // 1. (The Files dock is open by default.) A single click on a .md file in it opens it, rendered, in a preview tab, with Files still on screen.
+  const file = (name) => page.locator('.fdock-row', { has: page.locator('.fdock-name', { hasText: new RegExp(`^${name.replace('.', '\\.')}$`) }) });
   await file('notes.md').waitFor();
   await file('notes.md').click();
   await tab('notes.md').waitFor();
   const view = page.locator('.md-view');
   await view.getByText('Field notes').waitFor();
   assert.ok(/preview/.test(await tab('notes.md').getAttribute('class')), 'the tab is a preview tab');
-  assert.ok(await page.locator('.files-workspace').isVisible(), 'Files stays visible beside the document');
+  assert.ok(await page.locator('#files-dock').isVisible(), 'the Files dock stays visible beside the document');
   assert.equal(await page.locator('.cd-code').count(), 0, 'Markdown opens rendered, without the editor');
   await shoot('files-markdown-preview');
 

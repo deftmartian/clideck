@@ -2,16 +2,14 @@
 // hostile cases through the real public/js/ui/content-renderers.js into a real DOM, lets images fail to load, and
 // asserts nothing executed, no element carries an on* attribute, and the attribute values are what was written.
 // No server and no ports: the page's own origin is served by request interception and everything else is aborted.
+import { browserType, firefox, launchBrowser, root } from './browser-harness.mjs';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { chromium, firefox } from 'playwright-core';
 import { XSS_CASES } from './fixtures/markdown-xss-cases.mjs';
 
-const browserType = process.env.BROWSER === 'firefox' ? firefox : chromium;
-const root = process.env.CLIDECK_PACKAGE_ROOT || join(import.meta.dirname, '..');
 const pub = join(root, 'public');
-const browser = await browserType.launch({ headless: true, ...(browserType === chromium ? { args: ['--no-sandbox'] } : {}) });
+const browser = await launchBrowser();
 try {
   const page = await browser.newPage();
   page.errors = []; page.on('pageerror', (error) => page.errors.push(error.message));
@@ -42,7 +40,8 @@ try {
         text: node.textContent,
       });
     }
-    await new Promise((resolve) => setTimeout(resolve, 1000));      // let the blocked image loads fire any injected onerror
+    await Promise.all([...document.images].filter((img) => !img.complete).map((img) => new Promise((resolve) => { img.addEventListener('load', resolve); img.addEventListener('error', resolve); })));   // blocked loads have failed, so any injected onerror has fired
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     return { out, flags: Object.keys(window).filter((k) => k.startsWith('__xss')),
       handlers: [...document.querySelectorAll('*')].filter((e) => [...e.attributes].some((a) => a.name.toLowerCase().startsWith('on'))).map((e) => e.outerHTML.slice(0, 200)),
       dangerous: document.querySelectorAll('script, iframe, object, embed').length };

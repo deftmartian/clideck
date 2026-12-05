@@ -121,7 +121,7 @@ function watchCounts() {
     try { bridge.setActivity && bridge.setActivity({ working, waiting }); } catch {}
   };
   const schedule = () => { if (!timer) timer = setTimeout(flush, 250); };
-  for (const ev of ["session:update", "session:add", "session:remove", "reset", "active", "chrome"]) store.on(ev, schedule);
+  for (const ev of ["session:update", "session:add", "session:remove", "active", "chrome"]) store.on(ev, schedule);
   schedule();
 }
 

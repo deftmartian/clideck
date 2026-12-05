@@ -62,13 +62,6 @@ function isLoopbackIp(address) {
   return isLoopbackIpv6(value);
 }
 
-function isLocalName(hostname) {
-  const value = String(hostname || '').toLowerCase();
-  // Exactly `localhost`: subdomains of .localhost can reach an upstream resolver on hosts without
-  // systemd-resolved or nss-myhostname.
-  return value === 'localhost' || isLoopbackIp(value);
-}
-
 // A lookup of an IP literal never leaves the process (and covers wildcard binds such as 0.0.0.0);
 // where such an address may connect is decided at the socket layer.
 // Zero stripping here: crafted strings with `%zone`, brackets, or trailing dots never reach getaddrinfo.
@@ -313,7 +306,6 @@ function patchChildProcess() {
     .map(name => [name, childProcess[name]]));
   state.originalSpawnSync = original.spawnSync;
 
-  const { promisify } = require('util');
   for (const name of ['spawn', 'spawnSync', 'execFile', 'execFileSync']) {
     childProcess[name] = function guardedFileSpawn(...args) {
       const call = splitArgs(args);
@@ -405,7 +397,8 @@ function install({ env = process.env, force = false } = {}) {
   const parsed = force ? { offline: true } : parseOffline(env[ENV]);
   state.offline = parsed.offline;
   state.warning = parsed.warning || '';
-  state.allowMonitors = state.offline && parseOffline(env[MONITORS_ENV]).offline;
+  // Only an explicit true value grants it: parseOffline reads an unknown value as on, which is the wrong way here.
+  state.allowMonitors = state.offline && ['1', 'true', 'on', 'yes'].includes(String(env[MONITORS_ENV] ?? '').trim().toLowerCase());
   if (!state.offline) return state;
   state.unshare = findExecutable('unshare', process.env.PATH) || findExecutable('unshare', '/usr/bin:/bin:/usr/sbin:/sbin');
   patchSockets();
@@ -430,16 +423,21 @@ function stripAgentEnv(env) {
 }
 
 // Browser half: same-origin only while offline. 'self' covers the engine's ws:// origin.
-const OFFLINE_CSP = [
+const OFFLINE_DIRECTIVES = [
   "default-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' data: blob:",
   "connect-src 'self'",
   "frame-src 'self' data: blob:",
   "form-action 'self'",
-].join('; ');
+  "frame-ancestors 'self'",
+  "base-uri 'self'",
+  "webrtc 'block'",
+];
+// No plugins or <object>/<embed> either. A PDF response is the exception: the browser's viewer is an embedded object.
+const OFFLINE_CSP = [...OFFLINE_DIRECTIVES, "object-src 'none'"].join('; ');
+const OFFLINE_PDF_CSP = [...OFFLINE_DIRECTIVES, "object-src 'self'"].join('; ');
 
 module.exports = {
-  ENV, MONITORS_ENV, NETWORK_EXEMPT, BLOCKED_CODE, OFFLINE_CSP,
-  install, offline, parseOffline, isLoopbackIp, isLocalName, lookupAllowed, stripAgentEnv,
+  ENV, NETWORK_EXEMPT, OFFLINE_CSP, OFFLINE_PDF_CSP,
+  install, offline, parseOffline, isLoopbackIp, lookupAllowed, stripAgentEnv,
   monitorsAllowed: () => state.allowMonitors,
-  status: () => ({ offline: state.offline, installed: state.installed, allowMonitors: state.allowMonitors }),
 };

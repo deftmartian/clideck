@@ -45,9 +45,10 @@
 .chg-row { display:grid; grid-template-columns:auto minmax(0,1fr) auto auto; align-items:center; gap:8px; width:100%; padding:6px 8px; border:0; border-radius:7px; background:transparent; color:var(--text); text-align:left; font:inherit; cursor:pointer; }
 .chg-row:hover { background:var(--surface-2); }
 .chg-row.on { background:var(--accent-soft); }
-.chg-row .chg-name { display:flex; flex-direction:column; min-width:0; }
-.chg-row .chg-name b { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.chg-row .chg-dir { font-size:11px; }
+/* Only the directory part shrinks (and ends in an ellipsis); the file name stays whole. */
+.chg-row .chg-name { display:flex; align-items:baseline; min-width:0; overflow:hidden; white-space:nowrap; }
+.chg-row .chg-name b { flex:none; font-weight:600; }
+.chg-row .chg-dir { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:11px; }
 .chg-row .chg-counts { font-size:11px; }
 .chg-scrim { display:none; }
 

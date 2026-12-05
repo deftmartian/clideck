@@ -22,7 +22,7 @@ test('fork.css is the last stylesheet in index.html', () => {
 });
 
 test('no stylesheet references an undefined --line token or a literal status colour', () => {
-  for (const file of ['fork.css', 'fork-mobile.css', 'files.css', 'fork-groups.css', 'fork-code-view.css']) {
+  for (const file of ['fork.css', 'fork-mobile.css', 'files.css', 'fork-groups.css', 'fork-code-view.css', 'fork-files-dock.css']) {
     const css = pub(`css/${file}`);
     assert.doesNotMatch(css, /var\(--line\b/, file);
     assert.doesNotMatch(css, /#73ba91|#dfad54|#d87560/i, file);

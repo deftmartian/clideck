@@ -14,6 +14,5 @@ function paint() {
 export function initHistoryRetention() {
   store.on("active", paint);
   store.on("session:update", (id) => { if (id === store.activeId) paint(); });
-  store.on("reset", paint);
   paint();
 }

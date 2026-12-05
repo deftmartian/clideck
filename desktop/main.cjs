@@ -7,6 +7,8 @@ const { pathToFileURL } = require('node:url');
 const { Engine, packagedRuntime } = require('./lib/engine.cjs');
 const { Preferences, validatePreferences } = require('./lib/preferences.cjs');
 const { UiState } = require('./lib/ui-state.cjs');
+const { menuTemplate } = require('./lib/menu.cjs');
+const { hold } = require('./lib/hold.cjs');
 const { externalUrl, externalDestination, trustedDocument, assertFilePath, sameDocument } = require('./lib/policy.cjs');
 
 app.setName('CliDeck');
@@ -17,8 +19,8 @@ const startupUrl = pathToFileURL(path.join(__dirname, 'renderer', 'index.html'))
 const preferences = new Preferences(profile);
 const uiState = new UiState(profile, dataDir);
 let win = null, tray = null, quitting = false, healthTimer = null, boundsTimer = null;
-let engineUrl = '', startupReady = false, lastExternalAt = 0, activity = { working: 0, waiting: 0 };
-const shortcuts = new Map();
+let engineUrl = '', startupReady = false, lastExternalAt = 0, lastSystemAt = 0, activity = { working: 0, waiting: 0 };
+const shortcuts = new Map(), notices = new Set();
 const capabilities = Object.freeze({ desktop: true, notifications: true, badge: true,
   externalLinks: true, revealFile: true, globalShortcuts: true,
   vibrancy: process.platform === 'darwin', titleBarOverlay: process.platform === 'win32' });
@@ -36,7 +38,7 @@ const engine = new Engine({ dataDir, profile,
       if (startupReady && win && !win.isDestroyed() && !sameDocument(win.webContents.getURL(), state.url)) {
         // A crashed engine can return on a different port. Its old origin cannot
         // reconnect there; only then navigate to the new engine's page.
-        void win.loadURL(state.url).catch(error => showError(error));
+        load(state.url);
       }
     }
     publishState();
@@ -53,9 +55,17 @@ function send(channel, value) {
 }
 function publishState() { send('clideck:state', snapshot()); }
 function action(id) { showWindow(); send('clideck:action', id); }
+// A load superseded by a newer one rejects with ERR_ABORTED (-3); that is not an engine failure.
+const aborted = error => error?.code === 'ERR_ABORTED' || error?.errno === -3;
 function showError(error) {
+  if (aborted(error)) return;
   engine.publish({ state: 'error', error: error.message || String(error) });
-  if (win && !win.isDestroyed() && !trustedDocument(win.webContents.getURL(), engineUrl, startupUrl)) void win.loadURL(startupUrl);
+  if (win && !win.isDestroyed() && !trustedDocument(win.webContents.getURL(), engineUrl, startupUrl)) load(startupUrl);
+}
+// Every window load goes through here so a rejection (destroyed window, superseded load) is never unhandled.
+function load(url) {
+  if (!win || win.isDestroyed()) return Promise.resolve();
+  return win.loadURL(url).catch(showError);
 }
 
 function secureSession(target, allowMicrophone) {
@@ -74,7 +84,13 @@ function secureSession(target, allowMicrophone) {
   });
 }
 
-async function systemLink(raw) { return shell.openExternal(externalUrl(raw).href); }
+// One bound for every route to the system browser, so a compromised page cannot open tabs without limit.
+async function systemLink(raw) {
+  const url = externalUrl(raw);
+  if (Date.now() - lastSystemAt < 350) return;
+  lastSystemAt = Date.now();
+  return shell.openExternal(url.href);
+}
 async function openLink(raw) {
   const url = externalUrl(raw);
   if (Date.now() - lastExternalAt < 350) return;
@@ -125,13 +141,15 @@ function createWindow() {
   });
   win.webContents.on('will-attach-webview', event => event.preventDefault());
   win.webContents.on('did-finish-load', publishState);
+  // Page-registered global shortcuts belong to the page: a reload starts clean, so it can register its ids again.
+  win.webContents.on('did-navigate', clearShortcuts);
   win.webContents.on('did-fail-load', (_event, code, description, url, isMainFrame) => {
     if (code === -3 || !isMainFrame || url === startupUrl || !trustedDocument(url, engineUrl, startupUrl)) return;
     engine.publish({ state: 'error', error: `Could not connect to the engine (${description}). Your saved sessions are preserved.` });
-    void win.loadURL(startupUrl).catch(error => console.error(error.message));
+    load(startupUrl);
   });
   win.webContents.on('render-process-gone', (_event, details) => {
-    if (!quitting) { engine.publish({ state: 'error', error: `The window stopped (${details.reason}). Your engine is still running.` }); void win.loadURL(startupUrl); }
+    if (!quitting) { engine.publish({ state: 'error', error: `The window stopped (${details.reason}). Your engine is still running.` }); load(startupUrl); }
   });
   win.on('close', event => {
     saveBounds();
@@ -147,37 +165,19 @@ function createWindow() {
   }).catch(showError);
   return win;
 }
+function clearShortcuts() {
+  for (const accelerator of shortcuts.values()) globalShortcut.unregister(accelerator);
+  shortcuts.clear();
+}
 function showWindow() {
   if (!win || win.isDestroyed()) createWindow();
   if (win.isMinimized()) win.restore(); win.show(); win.focus();
 }
 
-function menuItem(label, accelerator, id) { return { label, accelerator, click: () => action(id) }; }
 function setupMenu() {
-  const mac = process.platform === 'darwin';
-  Menu.setApplicationMenu(Menu.buildFromTemplate([
-    { label: 'CliDeck', submenu: [{ role: 'about' }, menuItem('Settings…', 'CmdOrCtrl+,', 'settings'),
-      menuItem('Check for Updates…', undefined, 'check-updates'), { type: 'separator' },
-      ...(mac ? [{ role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }] : []),
-      { label: 'Quit CliDeck', accelerator: 'CmdOrCtrl+Q', click: () => app.quit() }] },
-    { label: 'File', submenu: [menuItem('New Session', 'CmdOrCtrl+N', 'new-session'),
-      menuItem('New Project', 'CmdOrCtrl+Shift+N', 'new-project'), { type: 'separator' },
-      menuItem('Close Tab', 'CmdOrCtrl+W', 'close-tab'), { label: 'Close Window', accelerator: 'CmdOrCtrl+Shift+W', click: () => win?.close() }] },
-    { role: 'editMenu' },
-    { label: 'View', submenu: [menuItem('Toggle Sidebar', mac ? 'Ctrl+Command+S' : 'Ctrl+Shift+S', 'toggle-sidebar'),
-      menuItem('Find', 'CmdOrCtrl+F', 'find'), menuItem('Conversation History', 'CmdOrCtrl+Y', 'history'),
-      { type: 'separator' }, { role: 'reload' }, { role: 'forceReload' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' },
-      { type: 'separator' }, { role: 'togglefullscreen' }] },
-    { label: 'Go', submenu: [menuItem('Next Session', 'Ctrl+Tab', 'next-session'), menuItem('Previous Session', 'Ctrl+Shift+Tab', 'prev-session'),
-      menuItem('Next Unread', 'CmdOrCtrl+J', 'next-unread'), { type: 'separator' },
-      ...Array.from({ length: 9 }, (_, i) => menuItem(`Session ${i + 1}`, `CmdOrCtrl+${i + 1}`, `session-${i + 1}`))] },
-    { role: 'windowMenu' },
-    { label: 'Help', submenu: [
-      { label: 'CliDeck Help', click: () => { void systemLink('https://clideck.dev'); } },
-      { label: 'Report an Issue', click: () => { void systemLink('https://github.com/rustykuntz/clideck/issues'); } },
-      { label: 'Show Logs', click: () => shell.showItemInFolder(engine.state.logPath) },
-    ] },
-  ]));
+  Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate({ mac: process.platform === 'darwin', action,
+    quit: () => app.quit(), closeWindow: () => win?.close(), systemLink,
+    showLogs: () => shell.showItemInFolder(engine.state.logPath) })));
 }
 function updateTray() {
   tray?.setToolTip('CliDeck');
@@ -237,7 +237,10 @@ function setupBridge() {
         || (value.sessionId !== undefined && (typeof value.sessionId !== 'string' || value.sessionId.length > 200))) throw new Error('Invalid notification.');
       if (!Notification.isSupported()) return false;
       const notice = new Notification({ title: value.title, body: value.body });
+      // Electron may collect a notification nobody references before its click fires: hold it until it closes.
+      hold(notices, notice);
       notice.on('click', () => action(value.sessionId ? { id: 'focus-session', sessionId: value.sessionId } : 'show-window'));
+      for (const event of ['click', 'close', 'failed']) notice.once(event, () => notices.delete(notice));
       notice.show(); return true;
     },
     setBadgeCount: value => { app.setBadgeCount(count(value)); return true; },

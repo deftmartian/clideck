@@ -2,11 +2,17 @@ const {
   constants,
   copyFileSync,
   chmodSync,
+  closeSync,
   existsSync,
+  fsyncSync,
+  linkSync,
   lstatSync,
+  openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } = require('fs');
 const { join, isAbsolute } = require('path');
@@ -191,6 +197,8 @@ class ConfigStore {
     if (!this.dataDir) throw new Error('ConfigStore requires a dataDir.');
     this.path = join(this.dataDir, 'config.json');
     this.recovery = null;
+    this.chmod = options.chmod || chmodSync;   // seams for tests
+    this.link = options.link || linkSync;
     const freshInstall = options.freshInstall ?? !existsSync(this.dataDir);
     ensurePrivateDataDir(this.dataDir);
     this.document = this.load();
@@ -307,8 +315,26 @@ class ConfigStore {
         suffix += 1;
         preserved = join(this.dataDir, `config.json.rejected-${stamp}-${suffix}`);
       }
-      copyFileSync(this.path, preserved, constants.COPYFILE_EXCL);
-      chmodSync(preserved, 0o600);
+      // config.json is never moved: it stays in place until the atomic replace below, so any failure leaves it
+      // there. Copy it; a file recovery exists for because it cannot be read cannot be copied, so link it (a second
+      // name for the same bytes, needing only directory permission), which the replace then leaves behind.
+      try {
+        copyFileSync(this.path, preserved, constants.COPYFILE_EXCL);
+        try { this.chmod(preserved, 0o600); } catch {}   // best effort: the archive is already complete
+      } catch (error) {
+        try { unlinkSync(preserved); } catch {}
+        if (!['EACCES', 'EPERM'].includes(error.code)) throw error;
+        // link(2) does not follow a symlink, so link the real file or the archive would be a second symlink to
+        // the target that the replace is about to overwrite.
+        try {
+          this.link(realpathSync(this.path), preserved);
+        } catch (linkError) {
+          const refused = new Error('config.json cannot be read or archived by this user (it may belong to another user, for example after running clideck with sudo). Nothing was changed. Fix its owner or permissions, for example sudo chown $USER config.json in the data folder, then run clideck config recover again.');
+          refused.code = 'config_recovery_required';
+          refused.cause = linkError;
+          throw refused;
+        }
+      }
     }
     const recovery = this.recovery;
     this.recovery = null;
@@ -316,6 +342,7 @@ class ConfigStore {
       this.replace(clone(DEFAULT_CONFIG));
     } catch (error) {
       this.recovery = recovery;
+      if (preserved) { try { unlinkSync(preserved); } catch {} }
       throw error;
     }
     return { recovered: true, preserved, config: this.get() };
@@ -328,9 +355,27 @@ class ConfigStore {
       error.code = 'config_too_large';
       throw error;
     }
-    const temporary = `${this.path}.${process.pid}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(document, null, 2)}\n`, { mode: 0o600 });
-    renameSync(temporary, this.path);
+    // load() accepts a symlinked config.json, so write beside its target and keep the link. Sync before the rename:
+    // a power loss must not leave an empty config.json, which would land in the recovery hold.
+    let target = this.path;
+    try { target = realpathSync(this.path); } catch {}
+    const temporary = `${target}.${process.pid}.tmp`;
+    const fd = openSync(temporary, 'w', 0o600);
+    try {
+      writeFileSync(fd, `${JSON.stringify(document, null, 2)}\n`);
+      fsyncSync(fd);
+    } catch (error) {
+      closeSync(fd);
+      try { unlinkSync(temporary); } catch {}
+      throw error;
+    }
+    closeSync(fd);
+    try {
+      renameSync(temporary, target);
+    } catch (error) {
+      try { unlinkSync(temporary); } catch {}
+      throw error;
+    }
     this.document = clone(document);
     return this.get();
   }

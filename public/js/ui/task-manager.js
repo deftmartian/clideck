@@ -59,7 +59,7 @@ export function initTaskManager() {
     let closed = false;
     const returnFocus = document.activeElement;
     let timer = null, pending = null, busy = false, snapshot = null, selected = null;
-    let expanded = new Map(), filterProject = '', filterSession = '', page = 0, mode = 'agents';
+    let expanded = new Map(), lines = new Map(), filterProject = '', filterSession = '', page = 0, mode = 'agents';
     const overlay = h("div", "tasks-overlay");
     const dialog = h("section", "tasks-dialog"); dialog.setAttribute("role", "dialog");
     dialog.setAttribute("aria-modal", "true"); dialog.setAttribute("aria-label", "Task Manager");
@@ -248,10 +248,19 @@ export function initTaskManager() {
             } else line.append(text('span', 'tasks-tree-spacer', ''));
             const { name: program, detail } = describe(p.command), name = h('span', 'tasks-command-text');
             name.append(text('span', 'tasks-proc-name', program)); if (detail) name.append(' ', text('span', 'tasks-proc-args', detail));
+            if (p.argc) name.append(' ', text('span', 'tasks-proc-args', `${p.argc} arg${p.argc === 1 ? '' : 's'}`));
             name.title = `${p.command}\nStarted ${p.started} UTC`; line.append(name);
+            // Arguments can hold secrets, so the list carries only the program and a count; a row shows its full line when asked.
+            if (p.argc) {
+              const shown = lines.has(p.token), more = h('button', 'tasks-args-toggle', '…'); more.type = 'button';
+              more.title = shown ? 'Hide arguments' : 'Show arguments'; more.setAttribute('aria-label', `${shown ? 'Hide' : 'Show'} arguments of PID ${p.pid}`);
+              more.setAttribute('aria-expanded', String(shown)); more.dataset.taskControl = `args-${p.token}`;
+              more.onclick = () => toggleArguments(p); line.append(more);
+            }
             const rolled = childRows.length && !isOpen, metrics = rolled ? total(p) : p;
             if (rolled) { const inside = count(p), more = text('span', 'tasks-proc-more', `+${inside}`); more.title = `${inside} more process${inside === 1 ? '' : 'es'} inside`; line.append(more); }
             command.append(line);
+            if (lines.has(p.token)) command.append(text('div', 'tasks-command-full', lines.get(p.token)));
             row.title = rolled ? 'CPU and RAM include the processes inside' : '';
             row.append(command, metricCell(`${metrics.cpu.toFixed(1)}%`, cpuLevel(metrics.cpu)), metricCell(bytes(metrics.memory), metrics.memory < 64 * 1024 ** 2 ? 'quiet' : ''), metricCell(p.elapsed, 'meta'), metricCell(p.pid, 'meta'));
             const action = h('td', 'tasks-action');
@@ -274,11 +283,21 @@ export function initTaskManager() {
       prevPage.disabled = page === 0; nextPage.disabled = page >= pages - 1;
       if (focus) [...tbody.querySelectorAll('button')].find(b => b.dataset.taskControl === focus)?.focus();
     }
+    async function toggleArguments(p) {
+      if (lines.has(p.token)) { lines.delete(p.token); render(); return; }
+      lines.set(p.token, 'Loading…'); render();
+      try {
+        const response = await fetch(`/api/tasks/command?token=${encodeURIComponent(p.token)}`, { signal: AbortSignal.timeout(5000) });
+        const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Unavailable.');
+        if (lines.has(p.token)) lines.set(p.token, result.command);
+      } catch (error) { if (lines.has(p.token)) lines.set(p.token, error.message); }
+      if (!closed) render();
+    }
     function confirmStop(p) {
       selected = p; confirmation.replaceChildren(); confirmation.hidden = false; confirmation.classList.toggle('force', !!p.forceAllowed);
       const title = text('strong', '', `${p.forceAllowed ? 'Force stop' : 'Stop'} PID ${p.pid}?`);
       const label = text('p', '', `This stops the job and its current child processes${p.session ? ` in ${p.project} / ${p.session}` : ''}. ${p.forceAllowed ? 'Unsaved work may be lost. ' : ''}The agent session stays open.`);
-      const command = text('code', '', p.command);
+      const command = text('code', '', p.argc ? `${p.command} (${p.argc} argument${p.argc === 1 ? '' : 's'})` : p.command);
       const cancel = text('button', 'tasks-btn', 'Cancel'); cancel.type = 'button'; cancel.onclick = () => { selected = null; confirmation.hidden = true; };
       const yes = text('button', 'tasks-stop-confirm', p.forceAllowed ? 'Force stop job' : 'Stop job'); yes.type = 'button'; yes.onclick = () => stop(p, yes, cancel);
       const buttons = h('div', 'tasks-confirm-actions'); buttons.append(cancel, yes);

@@ -177,3 +177,42 @@ test('one presence probe supports explicit overrides without browser visibility 
   assert.equal(presence.snapshot().away, true); presence.setMode('here'); assert.equal(presence.snapshot().away, false);
   presence.setMode('away'); assert.equal(presence.snapshot().away, true); await presence.close();
 });
+
+test('the first Phone on creates the topic under its final name and sends no no-op rename', async t => {
+  const f = await fixture(t); await f.paired(); await f.drain();
+  assert.equal(f.calls.filter(c => c.method === 'createForumTopic').length, 1);
+  assert.equal(f.calls.filter(c => c.method === 'editForumTopic').length, 0, 'the name was already right');
+  assert.equal(f.app.state.topics.one.name, f.calls.find(c => c.method === 'createForumTopic').body.name);
+  await f.app.act({ action: 'phone', sessionId: 'one', enabled: false }); await f.drain();
+  assert.equal(f.calls.filter(c => c.method === 'editForumTopic').length, 1, 'turning Phone off really renames it');
+});
+
+test('a failed system rename is not announced as a failed delivery', async t => {
+  const f = await fixture(t, { call: async (method) => { if (method === 'editForumTopic') throw Object.assign(Error('Bad Request: TOPIC_NOT_MODIFIED'), { code: 400 }); } });
+  await f.paired();
+  await f.app.act({ action: 'phone', sessionId: 'one', enabled: false }); await f.drain();
+  assert.equal(f.notices.length, 0, 'no local notice for a failed system rename');
+  assert.equal(f.errors.length, 0);
+});
+
+test('Linux presence reads the session idle and lock hints, and treats missing hints as unsupported', async () => {
+  const { linuxPresence } = require('../plugin-packages/telegram/presence');
+  const run = (hints, calls = [], display = '7\n') => async (cmd, args) => {
+    calls.push([cmd, ...args]);
+    if (args[0] === 'show-user') return { stdout: display };
+    return { stdout: hints };
+  };
+  const calls = [];
+  assert.deepEqual(await linuxPresence(run('IdleHint=no\nLockedHint=no\n', calls), {}, 1000), { supported: true, away: false });
+  assert.deepEqual(calls.at(-1), ['loginctl', 'show-session', '7', '--property=IdleHint', '--property=LockedHint']);
+  assert.equal((await linuxPresence(run('IdleHint=no\nLockedHint=yes\n'), { XDG_SESSION_ID: '3' }, 1000)).away, true);
+  assert.equal((await linuxPresence(run('IdleHint=yes\nLockedHint=no\n'), { XDG_SESSION_ID: '3' }, 1000)).away, true);
+  assert.deepEqual(await linuxPresence(run(''), { XDG_SESSION_ID: '3' }, 1000), { supported: false, away: false });
+  assert.deepEqual(await linuxPresence(run('IdleHint=no\nLockedHint=no\n', [], ''), { XDG_SESSION_ID: '3; rm -rf /' }, 1000), { supported: false, away: false });
+  const sessions = [];
+  await linuxPresence(run('IdleHint=no\nLockedHint=no\n', sessions), { XDG_SESSION_ID: '3' }, 1000);
+  assert.equal(sessions.at(-1)[2], '7', 'the graphical session wins over the login session');
+  const fallback = [];
+  await linuxPresence(run('IdleHint=no\nLockedHint=no\n', fallback, ''), { XDG_SESSION_ID: '3' }, 1000);
+  assert.equal(fallback.at(-1)[2], '3', 'XDG_SESSION_ID is the fallback');
+});

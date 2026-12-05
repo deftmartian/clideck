@@ -5,7 +5,7 @@ const { mkdtempSync, rmSync } = require('fs');
 const { tmpdir } = require('os');
 const { join } = require('path');
 const { AgentSession } = require('../../src/session');
-const { HeadlessServer, installShutdownHandlers } = require('../../src/server');
+const { HeadlessServer, installShutdownHandlers, detachedFromTerminal } = require('../../src/server');
 const { guardListener, installCrashHandlers, settleWithin } = require('../../src/fork/lifecycle');
 
 function hupIgnoringProvider() {
@@ -111,6 +111,29 @@ test('shutdown handlers cover SIGHUP and the crash handlers', () => {
   installShutdownHandlers({ close: () => Promise.resolve(), persistence: {}, serverLock: null }, runtime);
   assert.equal(runtime.listenerCount('SIGHUP'), 1);
   assert.equal(runtime.listenerCount('uncaughtException'), 1);
+});
+
+test('nohup: with no terminal attached SIGHUP no longer stops the engine', () => {
+  let exited = false;
+  const runtime = new EventEmitter();
+  runtime.exit = () => { exited = true; };
+  installShutdownHandlers({ close: () => Promise.resolve(), persistence: {}, serverLock: null }, runtime, () => true);
+  assert.equal(runtime.listenerCount('SIGHUP'), 1);
+  runtime.emit('SIGHUP');
+  assert.equal(exited, false);
+  assert.equal(runtime.listenerCount('SIGTERM'), 1);
+  assert.equal(detachedFromTerminal({ stdin: {}, stdout: {}, stderr: {} }), true);
+  assert.equal(detachedFromTerminal({ stdin: {}, stdout: { isTTY: true }, stderr: {} }), false);
+});
+
+test('with a terminal attached, SIGHUP still shuts the engine down', async () => {
+  let code = null;
+  const runtime = new EventEmitter();
+  runtime.exit = (value) => { code = value; };
+  installShutdownHandlers({ close: () => Promise.resolve(), persistence: {}, serverLock: null }, runtime, () => false);
+  runtime.emit('SIGHUP');
+  for (let i = 0; i < 50 && code === null; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(code, 0);
 });
 
 test('a throwing event listener is contained', () => {
@@ -362,6 +385,8 @@ test('SIGKILL escalation takes the whole process group, including a child that t
   const pid = session.terminal.pid;
   let child = 0;
   try {
+    // The PTY child calls setsid after the fork; assert only once it leads its group.
+    for (let i = 0; i < 100 && !leadsProcessGroup(pid); i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
     assert.equal(leadsProcessGroup(pid), true);
     assert.equal(leadsProcessGroup(1), false);
     for (let i = 0; i < 100 && !child; i += 1) {
@@ -377,7 +402,100 @@ test('SIGKILL escalation takes the whole process group, including a child that t
     assert.equal(alive, false, 'the child that ignores HUP must not survive its session');
   } finally {
     try { process.kill(-pid, 'SIGKILL'); } catch {}
+    try { process.kill(pid, 'SIGKILL'); } catch {}   // the leader too, when the group never formed
     try { if (child > 1) process.kill(child, 'SIGKILL'); } catch {}
     rmSync(marker, { force: true });
   }
+});
+
+test('a live owner is not replaced after a forward clock step, and a changed start or boot is', () => {
+  const identity = { bootId: 'boot-a', startTicks: 4242 };
+  const lock = { pid: 7, startedAt: new Date(Date.now() - 3_600_000).toISOString(), ...identity };
+  const stepped = () => Date.now();   // wall-clock start an hour after startedAt: what a stepped btime reports
+  assert.equal(lockOwnerReplaced(lock, stepped, () => identity), false);
+  assert.equal(lockOwnerReplaced(lock, stepped, () => ({ ...identity, startTicks: 9 })), true, 'pid reused');
+  assert.equal(lockOwnerReplaced(lock, stepped, () => ({ ...identity, bootId: 'boot-b' })), true, 'rebooted');
+  const old = { pid: 7, startedAt: lock.startedAt };
+  assert.equal(lockOwnerReplaced(old, stepped, () => identity), true, 'locks without ticks keep the wall-clock rule');
+});
+
+test('a lock records the owner identity on Linux', { skip: process.platform !== 'linux' }, () => {
+  const { processIdentity } = require('../../src/fork/lock-owner');
+  const identity = processIdentity(process.pid);
+  assert.ok(identity.bootId && Number.isFinite(identity.startTicks));
+  assert.equal(lockOwnerReplaced({ pid: process.pid, startedAt: '2000-01-01T00:00:00.000Z', ...identity }), false);
+});
+
+test('ServerLock stores the owner start ticks and boot id', { skip: process.platform !== 'linux' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'clideck-lock-id-'));
+  try {
+    const result = new (require('../../src/server-lock').ServerLock)({ dataDir: dir }).acquire({ host: '127.0.0.1', port: 1, url: 'http://127.0.0.1:1' });
+    assert.ok(result.lock.bootId && Number.isFinite(result.lock.startTicks));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('history is flushed before the bounded wait for sessions that never close', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'clideck-lifecycle-flush-'));
+  const server = new HeadlessServer({ port: 0, dataDir, autoSaveMs: 0, shutdownWaitMs: 400 });
+  await server.listen();
+  const events = [];
+  const flush = server.persistence.flush.bind(server.persistence);
+  server.persistence.flush = () => { events.push('flush'); return flush(); };
+  server.sessions.set('stuck', {
+    id: 'stuck',
+    close() {},
+    waitForClose: () => new Promise(() => { setTimeout(() => events.push('still waiting'), 100); }),
+  });
+  try {
+    await server.close();
+    assert.ok(events.indexOf('flush') >= 0 && events.indexOf('flush') < events.indexOf('still waiting'),
+      `flush must come before the wait ends: ${events.join(', ')}`);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('a history tail that failed to read is kept, not evicted, and is saved once reading works', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'clideck-history-readerr-'));
+  const p = new SessionPersistence({ dataDir: dir, debounceMs: 60_000 });
+  t.after(() => { p.close(); rmSync(dir, { recursive: true, force: true }); });
+  p.register({ id: 'a', provider: { id: 'shell' }, name: 'a', cwd: dir, cols: 80, rows: 24 });
+  const file = p.historyPath('a');
+  p.appendHistory('a', 'saved ');
+  p.markClosed({ id: 'a', cols: 80, rows: 24 });   // saved, then evicted: the next append must read the file
+  assert.equal(p.history.has('a'), false);
+  rmSync(file);
+  require('node:fs').mkdirSync(file);   // reading a directory fails with EISDIR, not ENOENT
+  const warn = console.warn;
+  console.warn = () => {};
+  try { p.appendHistory('a', 'unsaved'); } finally { console.warn = warn; }
+  assert.equal(p.historyReadErrors.has('a'), true);
+  p.markClosed({ id: 'a', cols: 80, rows: 24 });
+  assert.equal(p.history.has('a'), true, 'a tail that could not be read is not evicted');
+  rmSync(file, { recursive: true });
+  p.flush();
+  assert.equal(readFileSync(file, 'utf8'), 'unsaved', 'flush retries the read and then saves the pending output');
+});
+
+test('a tail read only to show it, which failed, stays marked until a later flush can read it', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'clideck-history-readerr2-'));
+  const p = new SessionPersistence({ dataDir: dir, debounceMs: 60_000 });
+  t.after(() => { p.close(); rmSync(dir, { recursive: true, force: true }); });
+  p.register({ id: 'a', provider: { id: 'shell' }, name: 'a', cwd: dir, cols: 80, rows: 24 });
+  p.appendHistory('a', 'kept');
+  p.markClosed({ id: 'a', cols: 80, rows: 24 });
+  const file = p.historyPath('a');
+  const saved = readFileSync(file);
+  rmSync(file);
+  require('node:fs').mkdirSync(file);
+  const warn = console.warn;
+  console.warn = () => {};
+  try { p.historyTail('a'); } finally { console.warn = warn; }
+  assert.equal(p.historyReadErrors.has('a'), true);
+  p.evictHistory('a');
+  assert.equal(p.history.has('a'), true, 'an unreadable tail is not evicted');
+  rmSync(file, { recursive: true });
+  writeFileSync(file, saved);
+  p.flush();
+  assert.equal(p.historyReadErrors.has('a'), false, 'flush retries a tail that failed to read');
 });

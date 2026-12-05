@@ -25,11 +25,14 @@ function defaultStatusLine(payload) {
   return parts.filter(Boolean).join(' · ');
 }
 
+const MAX_STATUS_BYTES = 8 * 1024;
+
 function runStatusCommand(command, { cwd, input, env, timeoutMs = 3000, run = spawn }) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = run(command, { shell: true, cwd, stdio: ['pipe', 'pipe', 'ignore'], env });
+      // Its own process group, so a timeout can stop the shell's children too.
+      child = run(command, { shell: true, cwd, stdio: ['pipe', 'pipe', 'ignore'], env, detached: process.platform !== 'win32' });
     } catch {
       resolve(null);
       return;
@@ -43,14 +46,30 @@ function runStatusCommand(command, { cwd, input, env, timeoutMs = 3000, run = sp
       clearTimeout(timer);
       resolve(value);
     };
+    const stop = () => {
+      try {
+        if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    };
     const timer = setTimeout(() => {
       failed = true;
-      try { child.kill('SIGKILL'); } catch {}
+      stop();
       finish(null);
     }, timeoutMs);
     timer.unref?.();
     child.stdout?.setEncoding('utf8');
-    child.stdout?.on('data', (chunk) => { stdout += chunk; });
+    child.stdout?.on('data', (chunk) => {
+      if (settled) return;
+      stdout += chunk;
+      if (stdout.length > MAX_STATUS_BYTES) {   // a status line is a line; do not buffer a runaway script
+        failed = true;
+        stop();
+        finish(null);
+      }
+    });
     // A command that ignores stdin can exit before the payload is written; EPIPE still leaves valid output.
     child.stdin?.on('error', (error) => {
       if (error?.code !== 'EPIPE') failed = true;
@@ -60,7 +79,7 @@ function runStatusCommand(command, { cwd, input, env, timeoutMs = 3000, run = sp
       finish(null);
     });
     child.on('close', (code) => {
-      if (!failed && code === 0 && typeof stdout === 'string' && stdout.trim()) finish(stdout);
+      if (!failed && code === 0 && stdout.trim()) finish(stdout);
       else finish(null);
     });
     try {
@@ -82,4 +101,4 @@ async function renderStatusLine(input, env = process.env, run = spawn) {
   return defaultStatusLine(payload);
 }
 
-module.exports = { userStatusLine, defaultStatusLine, renderStatusLine };
+module.exports = { userStatusLine, defaultStatusLine, renderStatusLine, runStatusCommand };

@@ -95,7 +95,6 @@ export function partAt(index, parts) {
   return null;
 }
 
-// The same walk, when the caller only wants the words — an HTML document parsed out of its frame has no
 // Everything a caller needs about one root: the text, where each character came from, and the nodes it lives in.
 export function docTextIndex(root) {
   if (!root) return null;

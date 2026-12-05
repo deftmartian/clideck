@@ -11,15 +11,25 @@ function sendJson(res, statusCode, body) {
 function readJson(req, limit = 100 * 1024) {
   return new Promise((resolve, reject) => {
     let body = '';
+    let settled = false;
+    const fail = (error) => { if (!settled) { settled = true; reject(error); } };
     req.setEncoding('utf8');
     req.on('data', (chunk) => {
+      if (settled) return;
       body += chunk;
-      if (body.length > limit) reject(new Error('request too large'));
+      if (body.length > limit) {
+        // Stop reading: an oversized upload must not keep filling memory.
+        body = '';
+        fail(new Error('request too large'));
+        req.destroy();
+      }
     });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       try { resolve(body ? JSON.parse(body) : {}); } catch (error) { reject(error); }
     });
-    req.on('error', reject);
+    req.on('error', fail);
   });
 }
 
@@ -154,4 +164,4 @@ class PluginHttp {
   }
 }
 
-module.exports = { PluginHttp };
+module.exports = { PluginHttp, readJson };

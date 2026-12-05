@@ -106,7 +106,7 @@ const TIPS = [
     title: "There is a tour now",
     body: "Seven quick stops cover projects, sessions, saved prompts, asking agents, previews, notifications and launch options; replay them in Settings ▸ General.",
     fallback: "Settings ▸ General ▸ Take the tour walks through the deck in seven quick stops.",
-    cta: { label: "Take the tour", run: () => startTour({ replay: true }) },
+    cta: { label: "Take the tour", run: () => startTour() },
   },
   {
     id: TIP_ABOUT_ME,

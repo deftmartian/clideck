@@ -110,26 +110,11 @@ function readCodexTail(path, { wantUsage = true, wantModel = false, modelLimit =
     const bytes = readSync(descriptor, buffer, 0, length, size - length);
     let usage = null;
     let model = null;
-    if (wantUsage && bytes > CODEX_TAIL_BYTES) {
-      const usageLines = buffer.subarray(bytes - CODEX_TAIL_BYTES, bytes).toString('utf8').split('\n');
-      for (let index = usageLines.length - 1; index >= 0; index -= 1) {
-        usage = parseCodexLine(usageLines[index]);
-        if (usage) break;
-      }
-      if (wantModel) {
-        const modelLines = buffer.subarray(0, bytes).toString('utf8').split('\n');
-        for (let index = modelLines.length - 1; index >= 0; index -= 1) {
-          model = parseCodexModelLine(modelLines[index]);
-          if (model) break;
-        }
-      }
-    } else {
-      const lines = buffer.subarray(0, bytes).toString('utf8').split('\n');
-      for (let index = lines.length - 1; index >= 0; index -= 1) {
-        if (wantUsage && !usage) usage = parseCodexLine(lines[index]);
-        if (wantModel && !model) model = parseCodexModelLine(lines[index]);
-        if ((!wantUsage || usage) && (!wantModel || model)) break;
-      }
+    const lines = buffer.subarray(0, bytes).toString('utf8').split('\n');
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      if (wantUsage && !usage) usage = parseCodexLine(lines[index]);
+      if (wantModel && !model) model = parseCodexModelLine(lines[index]);
+      if ((!wantUsage || usage) && (!wantModel || model)) break;
     }
     return { size, usage, model };
   } catch {
@@ -151,9 +136,7 @@ function readLatestCodexModel(path, limit = CODEX_INITIAL_MODEL_BYTES) {
 
 function watchCodexContext(path, onUsage, options = {}) {
   if (!path || typeof onUsage !== 'function') return () => {};
-  const customReaders = Boolean(options.readUsage || options.readModel);
-  const readUsage = options.readUsage || readLatestCodexUsage;
-  const readModel = options.readModel || readLatestCodexModel;
+  const readTail = options.readTail || readCodexTail;   // seam: ({ wantUsage, wantModel, modelLimit }) => { usage, model }
   const watchFile = options.watch || watch;
   const debounceMs = Number(options.debounceMs ?? CODEX_WATCH_DEBOUNCE_MS);
   const readTurns = typeof options.onTurn === 'function'
@@ -181,20 +164,6 @@ function watchCodexContext(path, onUsage, options = {}) {
   const sample = () => {
     if (stopped) return;
     if (readTurns()) schedule(0); // Drain bursts in bounded chunks, yielding between reads.
-    if (customReaders) {
-      if (options.onModel) {
-        let size = -1;
-        try { size = statSync(path).size; } catch {}
-        if (size !== lastSize || !initialModelScanned) {
-          lastSize = size;
-          const limit = initialModelScanned ? CODEX_TAIL_BYTES : CODEX_INITIAL_MODEL_BYTES;
-          initialModelScanned = true;
-          emitModel(readModel(path, limit));
-        }
-      }
-      emitUsage(readUsage(path));
-      return;
-    }
     let stat = null;
     try { stat = statSync(path); } catch {}
     if (!stat) return;
@@ -204,7 +173,7 @@ function watchCodexContext(path, onUsage, options = {}) {
     const wantModel = Boolean(options.onModel);
     const modelLimit = initialModelScanned ? CODEX_TAIL_BYTES : CODEX_INITIAL_MODEL_BYTES;
     if (wantModel) initialModelScanned = true;
-    const { usage, model } = readCodexTail(path, { wantUsage: true, wantModel, modelLimit });
+    const { usage, model } = readTail(path, { wantUsage: true, wantModel, modelLimit });
     emitModel(model);
     emitUsage(usage);
   };

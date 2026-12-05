@@ -13,7 +13,7 @@ const { join } = require('node:path');
 const home = mkdtempSync(join(tmpdir(), 'clideck-changes-home-'));
 process.env.HOME = home; delete process.env.XDG_CONFIG_HOME;
 const changes = require('../../src/fork/changes');
-const { Changes, ChangesError, parseStatus, parseRaw, parseCatFile, cleanRelative, readWorktree, LIMITS } = changes;
+const { Changes, ChangesError, parseStatus, parseRaw, parseCatFile, cleanRelative, readWorktree, statWorktree, LIMITS } = changes;
 test.after(() => rmSync(home, { recursive: true, force: true }));
 
 const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
@@ -229,6 +229,8 @@ test('the worktree side never follows a link out of the worktree', async (t) => 
   symlinkSync(secret, join(root, 'dir'));                                         // a directory link inside the worktree
   symlinkSync(join(secret, 'key.txt'), join(root, 'leak.txt'));                  // a file link
   assert.deepEqual(await readWorktree(root, 'dir/key.txt', 1000), { missing: true });
+  assert.equal(await statWorktree(root, 'dir/key.txt'), null, 'not even a stat (size, times) comes back for a file behind a linked folder');
+  assert.ok(await statWorktree(root, 'leak.txt'), 'a link in the worktree itself is statted as the link');
   const read = await readWorktree(root, 'leak.txt', 1000);
   assert.equal(read.symlink, true); assert.equal(read.data.toString(), join(secret, 'key.txt'));   // the target path, not its contents
   const svc = service(root);
@@ -287,7 +289,7 @@ test('an unusual filter driver name is refused rather than passed to git', async
 test('requests: loopback checks apply and errors carry a code', async () => {
   const sent = [];
   const sendJson = (res, status, body) => sent.push([status, body]);
-  const res = { setHeader() {} };
+  const res = { setHeader() {}, writeHead(status) { this.status = status; }, end(body) { sent.push([this.status, JSON.parse(body)]); } };
   const refused = { allowLocalApi: () => false, allowLocalHost: () => true, persistence: { get: () => null } };
   assert.equal(await changes.handle(refused, { method: 'GET', url: '/api/changes/summary?sessionId=S', headers: {} }, res, '/api/changes/summary', { sendJson }), true);
   assert.deepEqual(sent.pop(), [403, { ok: false, error: 'local_only' }]);
@@ -415,4 +417,84 @@ test('an empty file is a card, whether it is new, untracked or deleted', async (
   assert.equal(gone.kind, 'card'); assert.equal(gone.reason, 'empty'); assert.match(gone.note, /deleted/);
   writeFileSync(join(root, 'a.txt'), '');                              // emptied, not new: still a diff of the lines that went
   assert.equal((await svc.file(q({ path: 'a.txt' }))).kind, 'text');
+});
+
+test('polling: numstat runs again only when a changed file or the file list moved', async (t) => {
+  const root = repo(t);
+  writeFileSync(join(root, 'a.txt'), 'one\ntwo\nthree\nfour\n');
+  const svc = service(root);
+  let runs = 0;
+  const original = svc.numstatFor.bind(svc);
+  svc.numstatFor = (ctx, spec, raw, status) => original({ ...ctx, run: (args, ...rest) => { if (args.includes('--numstat')) runs++; return ctx.run(args, ...rest); } }, spec, raw, status);
+  const first = byPath(await svc.summary(q({ scope: 'uncommitted' })));
+  assert.equal(first['a.txt'].additions, 1); assert.equal(runs, 1);
+  await svc.summary(q({ scope: 'uncommitted' })); await svc.summary(q({ scope: 'uncommitted' }));
+  assert.equal(runs, 1, 'unchanged polls reuse the counts');
+  writeFileSync(join(root, 'a.txt'), 'one\ntwo\nthree\nfour\nfive\nsix\n');
+  const second = byPath(await svc.summary(q({ scope: 'uncommitted' })));
+  assert.equal(runs, 2); assert.equal(second['a.txt'].additions, 3, 'an edit refreshes the counts');
+  writeFileSync(join(root, 'b.txt'), 'x\n'); sh(root, 'add', 'b.txt');
+  await svc.summary(q({ scope: 'uncommitted' }));
+  assert.equal(runs, 3, 'a new file in the list refreshes them too');
+});
+
+test('a file opened after its parent directory was swapped for a link is not read', async (t) => {
+  const root = repo(t), outside = mkdtempSync(join(tmpdir(), 'clideck-changes-out-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  writeFileSync(join(outside, 'secret.txt'), 'secret\n'); writeFileSync(join(root, 'in.txt'), 'in\n');
+  const { promises: fsp } = require('node:fs');
+  const inside = await fsp.open(join(root, 'in.txt'), 'r'), stray = await fsp.open(join(outside, 'secret.txt'), 'r');
+  try {
+    assert.equal(await changes.handleInside(inside, root, 'in.txt'), true);
+    assert.equal(await changes.handleInside(stray, root, 'in.txt'), false, 'a descriptor that resolves outside the worktree is refused');
+  } finally { await inside.close(); await stray.close(); }
+});
+
+test('polling: an edit that keeps its size and restores its mtime still recounts', async (t) => {
+  const { utimesSync, statSync } = require('node:fs');
+  const root = repo(t);
+  writeFileSync(join(root, 'a.txt'), 'one\ntwo\nthree\nfour\n');             // 4 lines, 1 added over the committed 3
+  const svc = service(root);
+  const file = join(root, 'a.txt'), before = statSync(file);
+  assert.equal(byPath(await svc.summary(q({ scope: 'uncommitted' })))['a.txt'].additions, 1);
+  writeFileSync(file, 'one\ntwo\nTHREE\nfour\n');                             // same size, different line
+  utimesSync(file, before.atimeMs / 1000, before.mtimeMs / 1000);                            // mtime restored (touch -r, cp -p)
+  const after = byPath(await svc.summary(q({ scope: 'uncommitted' })));
+  assert.deepEqual([after['a.txt'].additions, after['a.txt'].deletions], [2, 1], 'the counts follow the new content');
+});
+
+test('readWorktree: a file that is not where its path says is not read', async (t) => {
+  const root = repo(t), outside = mkdtempSync(join(tmpdir(), 'clideck-changes-race-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  mkdirSync(join(root, 'sub')); writeFileSync(join(root, 'sub', 'f.txt'), 'inside\n'); writeFileSync(join(outside, 'secret.txt'), 'secret\n');
+  const { promises: fsp } = require('node:fs');
+  assert.equal((await readWorktree(root, 'sub/f.txt', 1024)).data.toString(), 'inside\n');
+  // The parent directory is swapped for a link after the parent check: simulate it at the open.
+  const realOpen = fsp.open;
+  fsp.open = (path, ...rest) => realOpen.call(fsp, String(path).endsWith('f.txt') ? join(outside, 'secret.txt') : path, ...rest);
+  try { assert.deepEqual(await readWorktree(root, 'sub/f.txt', 1024), { missing: true }); }
+  finally { fsp.open = realOpen; }
+});
+
+test('file requests reuse the listing the summary just made; a summary always reads fresh', async (t) => {
+  const root = repo(t);
+  for (let i = 0; i < 4; i++) writeFileSync(join(root, `f${i}.txt`), `${i}\n`);
+  writeFileSync(join(root, 'a.txt'), 'one\ntwo\nthree\nfour\n');
+  const svc = service(root);
+  let listings = 0;
+  const original = svc.listNow.bind(svc);
+  svc.listNow = (...args) => { listings++; return original(...args); };
+  await svc.summary(q({ scope: 'uncommitted' }));
+  assert.equal(listings, 1);
+  for (const path of ['a.txt', 'f0.txt', 'f1.txt', 'f2.txt', 'f3.txt']) assert.equal((await svc.file(q({ scope: 'uncommitted', path }))).ok, true);
+  assert.equal(listings, 1, 'five file requests after one summary list nothing again');
+  await svc.summary(q({ scope: 'uncommitted' }));
+  assert.equal(listings, 2, 'the next summary lists afresh');
+  await rejects(svc.file(q({ scope: 'uncommitted', path: 'not-changed.txt' })), 'not_changed');
+  assert.equal(listings, 3, 'a path that is not in a reused listing is checked against a fresh one before it is refused');
+  writeFileSync(join(root, 'f0.txt'), 'changed since\nmore\n');
+  const moved = await svc.file(q({ scope: 'uncommitted', path: 'f0.txt' }));
+  assert.equal(moved.ok, true);
+  assert.equal(listings, 4, 'a file whose stat moved since the listing forces a fresh one');
+  assert.equal(moved.additions, 2, 'and the answer follows the file');
 });

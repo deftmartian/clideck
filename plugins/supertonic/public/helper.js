@@ -1,9 +1,9 @@
-import * as ort from 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.webgpu.min.mjs';
+import * as ort from './vendor/onnxruntime-web/ort.webgpu.min.mjs';
 export { chunkText, chunkTextRanges } from './text-chunks.js';
 import { chunkText } from './text-chunks.js';
 
 ort.env.logLevel = 'error';
-ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/';
+ort.env.wasm.wasmPaths = new URL('./vendor/onnxruntime-web/', import.meta.url).href;
 ort.env.wasm.numThreads = 1;
 
 // Available languages for multilingual TTS

@@ -1,5 +1,10 @@
 # Upgrading to CliDeck 2
 
+> **Local fork.** These notes are upstream's, with fork notes where the fork differs.
+> `npm install -g clideck` installs upstream, not this fork; the fork is deployed
+> by hand and has no registry update. [LOCAL-MAINTENANCE.md](LOCAL-MAINTENANCE.md)
+> covers install, update and development.
+
 Use **CliDeck 2.1.0 or newer** when upgrading from v1. Install with
 `npm install -g clideck`, stop the old CliDeck process, then run `clideck` again.
 Updating npm does not replace a process that is already running.
@@ -77,6 +82,12 @@ dialog edits first. The check runs only in a connected, visible tab, at low freq
 and when returning to the app. An engine that still needs restarting does not offer
 Refresh as a substitute for that restart.
 
+> **Local fork:** the update check only reports that upstream released a newer version, and
+> the app shows manual instructions instead of an **Update** install (`clideckUpdatePolicy:
+> local`). Nothing is installed from the registry. To update, rebase the fork onto the new
+> release, build and verify a tarball, and install it outside CliDeck
+> (see [LOCAL-MAINTENANCE.md](LOCAL-MAINTENANCE.md)).
+
 CliDeck checks for updates in the background when the engine starts and periodically
 while it runs. When a newer version is available, the app shows a small notification
 with an **Update** button. You can also check from Settings. Failed checks retry
@@ -97,6 +108,11 @@ Older releases without an update checker need one manual upgrade:
 
 ## Old agent hooks
 
+> **Local fork (2.7.0-fork.16 and later):** the v1 hook cleanup below was removed. This fork never edits
+> `~/.claude/settings.json` or `~/.codex/hooks.json` for v1 hooks. If you still have v1 entries (commands that
+> run `.../bin/claude-hook.js <port> <route>`), delete them by hand, or run an older fork or upstream 2.x once
+> so it cleans them up.
+
 Before launching or resuming Claude Code or Codex, CliDeck removes obsolete v1
 CliDeck command hooks from that agent's profile. This also applies if you already
 upgraded to v2. Profiles selected through `CLAUDE_CONFIG_DIR` or `CODEX_HOME` are
@@ -110,6 +126,11 @@ warning. Current v2 hooks are supplied automatically for the new agent process;
 already-running processes must be restarted to load the corrected configuration.
 
 ## Your sessions come with you
+
+> **Local fork (2.7.0-fork.16 and later):** the v1 import below was removed. This fork imports nothing from
+> `~/.clideck`, and a start on a fresh default data directory prints a one-line notice when v1 data exists.
+> To migrate: install an older CliDeck 2.x fork (or upstream 2.x), start it once so it imports your sessions
+> into `~/.clideck-next`, stop it, then upgrade to this fork. The data directory carries over.
 
 On startup, CliDeck imports saved v1 sessions, projects, prompts, command settings,
 and conversation transcripts from `~/.clideck` into `~/.clideck-next`. Sessions
@@ -142,3 +163,14 @@ For backups and recovery, see [SESSION-BACKUP.md](SESSION-BACKUP.md).
 
 To return to v1, stop v2, run `npm install -g clideck@1.33.1`, and start CliDeck.
 V1 continues using its original data. New v2 work is not copied back to v1.
+
+## Older Voice Agent copies in the plugins folder
+
+Voice Agent now ships with CliDeck and uses CliDeck's own `ws`. If an earlier version
+copied it into your plugins folder (`plugins/voice-agent` in the CliDeck data
+directory), that copy takes priority and still carries its own `vendor/ws` 8.21.0,
+which has GHSA-37g9-w4hg-h9qr. CliDeck does not delete plugin folders for you. Check
+in Settings > Plugins: if Voice Agent is shown as a folder install rather than
+bundled, use its Remove button (or delete that folder
+while CliDeck is stopped) and restart. The bundled copy comes back switched off, and
+your settings stay.

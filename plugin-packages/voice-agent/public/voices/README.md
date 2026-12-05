@@ -13,5 +13,5 @@ Generated through the [official Live primary WebSocket API](https://developers.o
 with recording storage disabled. PCM output was trimmed, loudness-normalized
 and encoded as mono 24 kHz MP3 at 64 kbps. No user speech or session context was
 included. The opt-in maintainer tool is
-`parity/probes/generate-voice-previews.cjs --generate [voice...]`; it uses billable
+`node tools/generate-voice-previews.cjs --generate [voice...]` in the repository checkout; it uses billable
 API sessions and skips existing files.

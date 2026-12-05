@@ -1,4 +1,4 @@
-const { workerMetadata } = require('./fork-workers');
+const { workerMetadata } = require('./fork/workers');
 const {
   existsSync,
   mkdirSync,

@@ -6,11 +6,10 @@ import { enableTerminalRenderer } from '../terminal-renderer.js';
 // term.write(). Focusing a session resets the terminal and rewrites its buffer.
 // No composer — the terminal IS the input surface.
 import { configureTerminalStream, resetTerminalOutput, subscribeTerminal, suspendTerminal } from "../terminal-stream.js";
-import { reconnectWs } from "../ws.js";
-import { isTerminalReply } from "../terminal-replies.js";
 import { store } from "../store.js";
 import { installScrollbackPreservation } from "../terminal-scrollback.js";
-import { sendAttachmentInput, send, renameSession, openContentPath } from "../ws.js";
+import { reconnectWs, sendAttachmentInput, send, renameSession, openContentPath } from "../ws.js";
+import { isTouchUiEnabled } from "../touch-ui.js";
 import { sessionFace } from "../providers-ui.js";
 import { esc, relTime, shortId, debounce, copyText, inlineRename, askAddress, SESSION_NAME_MAX, limitSessionName } from "../util.js";
 import { onTheme } from "../theme.js";
@@ -27,7 +26,7 @@ import { onTerminalTabShown, appWorkspaceOpen, syncAppWorkspace } from "./conten
 import { candidatesIn, linkFor, probeDebounced } from "./paths.js";
 import { resolveActions, runAction } from "./action-registry.js";
 import { registerReadAlongSurface, matchable } from "./read-along.js";
-import { FONT_FAMILY, FONT_SIZE, LINE_HEIGHT, FOCUS_REPORTS, cellSize, clampCols, clampRows } from "../terminal-shared.js";
+import { createXterm, gridFor, isDroppedInput } from "../terminal-shared.js";
 const URL_RE = /https?:\/\/[^\s]+/g;
 const URL_TRAIL = "),.;:!?]}'\"";       // trailing punctuation to peel off a matched URL (v1 terminals.js:199-210)
 // The browser's own URL parser decides what is a link: any http(s) URL with a host — localhost, IPv4, IPv6,
@@ -65,7 +64,6 @@ function applyActiveTheme() {
 }
 
 let term = null;
-export function mobileTerminalEntry() { return term && mount ? {term, host: mount} : null; }
 let mount = null;
 let scrollBtn = null;
 let nameEl = null;
@@ -75,6 +73,7 @@ let renaming = false;
 let chipBounceStop = null;                                                        // header working animation (see updateHeader)
 const stopChipBounce = () => { if (chipBounceStop) { chipBounceStop(); chipBounceStop = null; } };
 let renameHandle = null;
+export function mobileTerminalEntry() { return term && mount ? {term, host: mount} : null; }
 let replayWrites = 0;
 const clockFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const stampFormat = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
@@ -91,27 +90,32 @@ function writeTerminal(data, replay = false, done) {
   } catch (error) { replayWrites--; throw error; }
 }
 
+// A tab-strip redraw (a preview opening, an agent showing a document) must not pull the keyboard out of a place the
+// reader put it: the plugin composition, the Files dock (tree, rename and delete forms), or any text field or
+// editor outside the terminal (a code or Markdown editor). xterm's own helper textarea does not count.
+function keyboardElsewhere() {
+  const el = document.activeElement;
+  if (!el || !el.closest || el === document.body || el.closest(".xterm")) return false;
+  return !!el.closest(".plugin-composition, #files-dock")
+    || !!(el.matches && el.matches("input, textarea, select, [contenteditable]:not([contenteditable=false])"));
+}
+
 export function initTerminal() {
   mount = document.getElementById("term");
   if (!window.Terminal) { mount.textContent = "xterm failed to load (/vendor/xterm.js)"; return; }
 
   if (!window.Unicode11Addon?.Unicode11Addon) { mount.textContent = "Terminal Unicode support failed to load — restart CliDeck and refresh this page."; return; }
 
-  term = new window.Terminal({
-    fontFamily: FONT_FAMILY, fontSize: FONT_SIZE, lineHeight: LINE_HEIGHT, letterSpacing: 0.3,
-    cursorStyle: "block", cursorBlink: true, theme: appliedXterm(store.activeId),
-    scrollback: 10000, cols: 120, rows: 34, allowProposedApi: true,
-    minimumContrastRatio: 4.5, smoothScrollDuration: 180,        // v1 parity: legibility floor + gentle scroll
-    macOptionIsMeta: true, drawBoldTextInBrightColors: true,
-    mouseEventsRequireAlt: true,
+  term = createXterm({
+    theme: appliedXterm(store.activeId),
+    scrollback: 10000, cols: 120, rows: 34,
+    smoothScrollDuration: 180,        // v1 parity: gentle scroll
     // OSC8 links bypass our text providers. Keep their destination confirmation, but never on a menu gesture.
     linkHandler: { activate: (event, uri) => {
       if (event.button !== 0 || linkContextGesture) return;
       if (window.confirm(`Do you want to navigate to ${uri}?\n\nWARNING: This link could potentially be dangerous`)) openUrl(uri);
     } },
   });
-  term.loadAddon(new window.Unicode11Addon.Unicode11Addon());
-  term.unicode.activeVersion = "11";
   term.open(mount);
   initTerminalSearch(term);
   installScrollbackPreservation(term);
@@ -122,7 +126,7 @@ export function initTerminal() {
   registerTerminalFocus(() => { if (term) term.focus(); });
   // The terminal tab hides rather than unmounts (scrollback must survive), and a hidden element measures 0 so
   // fit() correctly no-ops while away. Coming back therefore needs an EXPLICIT refit + focus.
-  onTerminalTabShown(() => requestAnimationFrame(() => { fit(true); if (!renaming && !window.matchMedia?.("(pointer: coarse)").matches && !document.activeElement?.closest(".plugin-composition")) term && term.focus(); updateScrollBtn(); }));          // prompt-paste refocuses the terminal
+  onTerminalTabShown(() => requestAnimationFrame(() => { fit(true); if (!renaming && !isTouchUiEnabled() && !keyboardElsewhere()) term && term.focus(); updateScrollBtn(); }));          // prompt-paste refocuses the terminal
 
   // Full per-terminal key + clipboard pipeline (OSC52 → Ctrl+C-copy → Shift+Enter → clear/Ctrl+K → // trigger
   // → registry) lives in hotkeys.js. The pane is shared across sessions, so Shift+Enter's Claude-compatible
@@ -190,9 +194,9 @@ export function initTerminal() {
   // Dormant sessions are read-only: the PTY is gone, so input goes nowhere — drop it locally.
   // Focus reports (DECSET 1004: ESC[I / ESC[O) are optional notifications, not input. Forwarding them made a mere
   // focus change count as typing and cancel a phone-tracked reply, so a chunk made ONLY of them is dropped.
-  // Terminal query replies are dropped too: the server's headless terminal owns them (fork).
+  // Query replies never get here: the browser terminal answers none (createXterm), the server's headless one does.
   term.onData((data) => {
-    if (FOCUS_REPORTS.test(data) || isTerminalReply(data)) return;
+    if (isDroppedInput(data)) return;
     const s = store.active(); if (s && s.live !== false) send({ type: "input", sessionId: s.id, data });
   });
 
@@ -228,11 +232,10 @@ export function initTerminal() {
     sentDims.delete(id);
     subscribeTerminal({ snapshot: true });
   });
-  store.on("session:output", (id, data, replay, parsed, streamed) => { if (!streamed && id === store.activeId) writeTerminal(data, replay, () => { updateScrollBtn(); probeVisiblePaths(); parsed?.(); }); });   // callback fires post-parse, so baseY is current
+  store.on("session:output", (id, data, replay, streamed) => { if (!streamed && id === store.activeId) writeTerminal(data, replay, () => { updateScrollBtn(); probeVisiblePaths(); }); });   // callback fires post-parse, so baseY is current
   store.on("session:update", (id) => { if (id === store.activeId) updateHeader(); });
-  store.on("connection", () => { updateHeader(); updateEmpty(); });   // connect lands AFTER reset paints "offline"; with no sessions nothing else ever repaints it
+  store.on("connection", () => { updateHeader(); updateEmpty(); });   // with no sessions nothing else repaints the empty state or the offline header
   store.on("chrome", updateEmpty);
-  store.on("reset", () => { closePromptDropdown(); resetTerminalOutput(); applyActiveTheme(); updateHeader(); updateEmpty(); updateScrollBtn(); sentDims.clear(); });
   store.on("session:remove", (id) => sentDims.delete(id));
 
   // Buffer row numbers stop meaning what they meant after a reflow or a session change, so a selection anchor
@@ -240,7 +243,6 @@ export function initTerminal() {
   let epochCols = term.cols;
   term.onResize(({ cols }) => { if (cols === epochCols) return; epochCols = cols; bufferEpoch++; });
   store.on("active", () => bufferEpoch++);
-  store.on("reset", () => bufferEpoch++);
 
   updateHeader(); updateEmpty();
 }
@@ -261,7 +263,7 @@ function focusSession(id) {
   // nothing. Observer ticks after that still dedupe, which is the whole point of the cache.
   sentDims.delete(id);
   if (!store.connected && s.outputBuf) writeTerminal(s.outputBuf, true);   // offline replay only; connected sessions fetch a fresh snapshot
-  requestAnimationFrame(() => { fit(true); subscribeTerminal({ snapshot: true }); if (!renaming && !window.matchMedia?.("(pointer: coarse)").matches) term.focus(); updateScrollBtn(); probeVisiblePaths(); });   // don't steal focus from an inline rename
+  requestAnimationFrame(() => { fit(true); subscribeTerminal({ snapshot: true }); if (!renaming && !isTouchUiEnabled()) term.focus(); updateScrollBtn(); probeVisiblePaths(); });   // don't steal focus from an inline rename
 
 }
 
@@ -531,7 +533,7 @@ function terminalReadAlong(meta) {
   // player appearing is itself a change of rows, in the middle of the reading it belongs to.
   const preparedCols = term.cols;
   const resize = term.onResize(({ cols }) => { if (cols !== preparedCols) stand(); });
-  const offs = [() => resize.dispose(), store.on("active", stand), store.on("reset", stand)];
+  const offs = [() => resize.dispose(), store.on("active", stand)];
   // The words may have left the screen while the plugin was synthesising — an agent that keeps printing
   // scrolls them off the top, and a mark on a line nobody can see reads exactly like no mark at all. So the
   // first thing a reading does is bring its own text into view. ONCE, at the start: after that the user is
@@ -672,13 +674,10 @@ function probeVisiblePaths() {
 function fit(sendResize) {
   if (!term || !mount || mount.clientWidth === 0) return;
   const cs = getComputedStyle(mount);
-  const padX = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight);
-  const padY = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
-  const cell = cellSize(term);
-  let scrollW = 0;
-  try { scrollW = (term._core && term._core.viewport && term._core.viewport.scrollBarWidth) || 0; } catch {}
-  const cols = clampCols(Math.floor((mount.clientWidth - padX - scrollW) / cell.w), 80);
-  const rows = clampRows(Math.floor((mount.clientHeight - padY) / cell.h), 24);
+  const { cols, rows } = gridFor(term, mount, {
+    padX: parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight),
+    padY: parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom),
+  });
   if (!isFinite(cols) || !isFinite(rows)) return;
   store.setTermSize(cols, rows);                    // remembered for the session.restart dims
   if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows);

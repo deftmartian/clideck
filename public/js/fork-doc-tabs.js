@@ -12,7 +12,7 @@
 import { store } from "./store.js";
 import { send } from "./ws.js";
 import { toast } from "./ui/toast.js";
-import { closeDocument, dockItems, onPresent, repaintDock, showDocument } from "./ui/content-dock.js";
+import { allDocumentItems, closeDocument, dockItems, onPresent, repaintDock, showDocument } from "./ui/content-dock.js";
 
 const INTENT_MS = 15000;
 const intents = new Map();   // "<session>\0<file name>" -> { path, preview, at }
@@ -51,13 +51,14 @@ export function openFile(sid, path, { pin = false, name = base(path) } = {}) {
   return true;
 }
 
-// Documents showing `path` or anything under it (a folder being renamed, moved or deleted).
-export function documentsUnder(sid, path) {
+// Documents showing `path` or anything under it (a folder being renamed, moved or deleted), in EVERY session: two
+// sessions in one folder can hold the same file, and one session's delete would strand the other's unsaved text.
+export function documentsUnder(_sid, path) {
   const prefix = String(path).replace(/[\\/]+$/, "") + "/";
-  return dockItems(sid).filter((item) => item.sourcePath && (item.sourcePath === path || item.sourcePath.startsWith(prefix)));
+  return allDocumentItems().filter((item) => item.sourcePath && (item.sourcePath === path || item.sourcePath.startsWith(prefix)));
 }
 export const dirtyDocumentUnder = (sid, path) => documentsUnder(sid, path).find((item) => item.dirty) || null;
-export function closeDocumentsUnder(sid, path) { for (const item of documentsUnder(sid, path)) closeDocument(sid, item.id); }
+export function closeDocumentsUnder(sid, path) { for (const item of documentsUnder(sid, path)) closeDocument(item.sessionId || sid, item.id); }
 
 export function initDocTabs() {
   onPresent((item, ev) => {

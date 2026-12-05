@@ -38,7 +38,10 @@ class FakeSocket extends EventEmitter {
   terminate() { this.readyState = 3; }
 }
 
-function fixture() {
+// The recovery sweep runs on an interval; the fixture mocks it (and the clock) so a test advances it with
+// f.sweep() instead of sleeping past the real 100 ms period.
+function fixture(t) {
+  t.mock.timers.enable({ apis: ['setInterval', 'Date'] });
   const clients = new Set(), sessions = new Map(), resizes = [];
   const stream = createSessionStream({
     clients,
@@ -58,9 +61,11 @@ function fixture() {
   };
   const socket = () => { const ws = new FakeSocket(); ws.acknowledge = m => stream.acknowledge(ws, m); stream.register(ws); return ws; };
   stream.start();
-  return { add, emit, resizes, sessions, socket, stream };
+  const sweep = () => t.mock.timers.tick(100);
+  return { add, emit, resizes, sessions, socket, stream, sweep };
 }
 const of = (ws, type, slot) => ws.messages.filter(m => m.type === type && (slot === undefined || (m.slot || 'main') === slot));
+const { until: waitFor } = require('../../test-support/wait');
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 
 test('the slot set and credits are bounded and advertised', () => {
@@ -72,7 +77,7 @@ test('the slot set and credits are bounded and advertised', () => {
 });
 
 test('slots are isolated: output for one slot never lands in another, and main frames carry no slot', async t => {
-  const f = fixture(); t.after(() => f.stream.stop());
+  const f = fixture(t); t.after(() => f.stream.stop());
   f.add('agent'); f.add('shell1'); f.add('shell2');
   const ws = f.socket();
   await f.stream.subscribe(ws, { id: 'agent', replay: 'snapshot' });
@@ -90,7 +95,7 @@ test('slots are isolated: output for one slot never lands in another, and main f
 });
 
 test('a stalled side slot stops at its own credit and never stalls main', async t => {
-  const f = fixture(); t.after(() => f.stream.stop());
+  const f = fixture(t); t.after(() => f.stream.stop());
   f.add('agent'); f.add('shell');
   const ws = f.socket();
   await f.stream.subscribe(ws, { id: 'agent', replay: 'snapshot' });
@@ -113,12 +118,12 @@ test('a stalled side slot stops at its own credit and never stalls main', async 
   const sideState = f.stream._slotState(ws, 'side1');
   sideState.lastAckAt = Date.now() - ACK_STALL_MS - 1;
   sideState.inFlight[0].sentAt = sideState.lastAckAt;
-  await new Promise(resolve => setTimeout(resolve, 130));
+  f.sweep();
   assert.deepEqual(of(ws, 'session.resyncRequired').map(m => [m.slot || 'main', m.reason]), [['side1', 'ack-stall']]);
 });
 
 test('acknowledgements route by slot', async t => {
-  const f = fixture(); t.after(() => f.stream.stop());
+  const f = fixture(t); t.after(() => f.stream.stop());
   f.add('agent'); f.add('shell');
   const ws = f.socket();
   ws.acknowledge = null;              // acknowledge by hand
@@ -135,7 +140,7 @@ test('acknowledgements route by slot', async t => {
 });
 
 test('invalid and conflicting slots are refused; main takes a session back from a side slot', async t => {
-  const f = fixture(); t.after(() => f.stream.stop());
+  const f = fixture(t); t.after(() => f.stream.stop());
   f.add('agent'); f.add('shell');
   const ws = f.socket();
   assert.equal(await f.stream.subscribe(ws, { id: 'shell', slot: 'side9', replay: 'snapshot' }), false);
@@ -153,7 +158,7 @@ test('invalid and conflicting slots are refused; main takes a session back from 
 });
 
 test('slots are cleaned up on unsubscribe, session removal and socket close', async t => {
-  const f = fixture(); t.after(() => f.stream.stop());
+  const f = fixture(t); t.after(() => f.stream.stop());
   f.add('agent'); f.add('s1'); f.add('s2'); f.add('s3');
   const ws = f.socket();
   await f.stream.subscribe(ws, { id: 'agent', replay: 'snapshot', claimResize: true, cols: 100, rows: 30 });
@@ -178,7 +183,7 @@ test('slots are cleaned up on unsubscribe, session removal and socket close', as
 });
 
 test('socket backpressure asks every subscribed slot to resubscribe', async t => {
-  const f = fixture(); t.after(() => f.stream.stop());
+  const f = fixture(t); t.after(() => f.stream.stop());
   f.add('agent'); f.add('shell');
   const ws = f.socket();
   await f.stream.subscribe(ws, { id: 'agent', replay: 'snapshot' });
@@ -189,12 +194,12 @@ test('socket backpressure asks every subscribed slot to resubscribe', async t =>
   f.emit('shell', 'x');
   assert.equal(of(ws, 'output').length, 0);
   ws.bufferedAmount = 0;
-  await new Promise(resolve => setTimeout(resolve, 130));
+  f.sweep();
   assert.deepEqual(of(ws, 'session.resyncRequired').map(m => [m.slot || 'main', m.reason]).sort(), [['main', 'backpressure'], ['side1', 'backpressure']]);
 });
 
 test('a resubscribe with a cursor resumes one slot by delta, leaving the others alone', async t => {
-  const f = fixture(); t.after(() => f.stream.stop());
+  const f = fixture(t); t.after(() => f.stream.stop());
   f.add('agent'); const shell = f.add('shell');
   const ws = f.socket();
   await f.stream.subscribe(ws, { id: 'agent', replay: 'snapshot' });
@@ -213,7 +218,7 @@ test('a resubscribe with a cursor resumes one slot by delta, leaving the others 
 });
 
 test('a subscriber that could not measure its pane claims the size with its first real resize', async t => {
-  const f = fixture(); t.after(() => f.stream.stop());
+  const f = fixture(t); t.after(() => f.stream.stop());
   f.add('agent'); f.add('shell');
   const one = f.socket(), two = f.socket();
   await f.stream.subscribe(one, { id: 'shell', slot: 'side1', replay: 'snapshot', claimResize: false, cols: 120, rows: 34 });
@@ -277,14 +282,14 @@ test('the engine advertises slots in sessions.inventory and an old slot-less cli
   assert.ok(frames.filter(m => m.id === agent.id && ['output', 'session.sync', 'session.snapshot', 'session.sync'].includes(m.type)).every(m => !('slot' in m)),
     'main frames never carry slot');
   socket.send(JSON.stringify({ type: 'session.unsubscribe', id: 'anything' }));
-  await new Promise(r => setTimeout(r, 100));
   const live = [...server.forkTransport.clients][0];
+  await waitFor(() => server.forkTransport.stream._stateFor(live).sessionId === null, { message: 'main released' });
   assert.equal(server.forkTransport.stream._stateFor(live).sessionId, null, 'a slot-less unsubscribe still releases main');
   assert.equal(server.forkTransport.stream._slotState(live, 'side1').sessionId, shell.id, 'and leaves side slots alone');
 });
 
 test('backpressure does not re-mark a slot already waiting for its client to resubscribe', async t => {
-  const f = fixture(); t.after(() => f.stream.stop());
+  const f = fixture(t); t.after(() => f.stream.stop());
   f.add('agent'); f.add('shell');
   const ws = f.socket();
   await f.stream.subscribe(ws, { id: 'agent', replay: 'snapshot' });
@@ -296,12 +301,12 @@ test('backpressure does not re-mark a slot already waiting for its client to res
   f.emit('agent', 'x');
   assert.equal(f.stream._slotState(ws, 'side1').phase, 'awaiting-resubscribe');
   ws.bufferedAmount = 0;
-  await new Promise(resolve => setTimeout(resolve, 130));
+  f.sweep();
   assert.deepEqual(of(ws, 'session.resyncRequired').map(m => [m.slot || 'main', m.reason]), [['main', 'backpressure']]);
 });
 
 test('backpressure on one slot while another is mid-snapshot resynchronizes both, and the snapshot resumes cleanly', async t => {
-  const f = fixture(); t.after(() => f.stream.stop());
+  const f = fixture(t); t.after(() => f.stream.stop());
   f.add('shell1'); const big = f.add('shell2');
   const ws = f.socket();
   await f.stream.subscribe(ws, { id: 'shell1', slot: 'side1', replay: 'snapshot' });
@@ -318,7 +323,7 @@ test('backpressure on one slot while another is mid-snapshot resynchronizes both
   assert.equal(of(ws, 'output').length, 0, 'nothing is sent into a full socket');
   assert.equal(f.stream._slotState(ws, 'side2').phase, 'network-backpressured', 'the mid-snapshot slot is marked too');
   ws.bufferedAmount = 0;
-  await new Promise(resolve => setTimeout(resolve, 130));
+  f.sweep();
   assert.deepEqual(of(ws, 'session.resyncRequired').map(m => [m.slot, m.reason]).sort(), [['side1', 'backpressure'], ['side2', 'backpressure']]);
   const stale = { slot: 'side2', id: 'shell2', streamId: f.stream._slotState(ws, 'side2').streamId, generation: big.outputGeneration, part: 0 };
   assert.equal(f.stream.acknowledge(ws, stale), false, 'a late ack for the abandoned snapshot changes nothing');

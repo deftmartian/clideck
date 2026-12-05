@@ -20,7 +20,6 @@ export function loadLayout(sid) {
   if (n < 2 || n > MAX_GROUPS || !Number.isInteger(data.term) || data.term < 0 || data.term >= n) return null;
   if (!data.groups.every((g) => g && Array.isArray(g.tabs) && g.tabs.every((key) => typeof key === "string"))) return null;
   return {
-    dir: data.dir === "column" ? "column" : "row",
     term: data.term,
     focus: Number.isInteger(data.focus) && data.focus >= 0 && data.focus < n ? data.focus : data.term,
     sizes: data.groups.map((_, i) => { const s = Number(data.sizes && data.sizes[i]); return s > 0 && s <= 1 ? s : 1 / n; }),
@@ -33,7 +32,6 @@ export function hydrateEntry(entry, saved) {
   if (!saved) return;
   entry.saved = saved;
   entry.restoreUntil = Date.now() + RESTORE_MS;
-  entry.dir = saved.dir;
   const g = entry.groups[0];
   g.slot = saved.term;
   g.size = saved.sizes[saved.term];
@@ -44,7 +42,6 @@ export function serializeEntry(entry, normalizeFn) {
   normalizeFn(entry);
   if (entry.groups.length < 2) return null;
   return {
-    dir: entry.dir,
     sizes: entry.groups.map((g) => round(g.size)),
     term: entry.termGroup,
     focus: entry.focus,
@@ -96,17 +93,6 @@ export function flushDirty(force, getEntry, normalizeFn) {
     saveTimer = setTimeout(() => flushDirty(false, getEntry, normalizeFn), retry + 50);
     if (saveTimer.unref) saveTimer.unref();
   }
-}
-
-// On reconnect documents are released and replayed. Write the layout first and remember it, so each replayed
-// tab returns to its group without changing active tabs or focus.
-export function snapshotLayout(entry, normalizeFn) {
-  if (!entry || !entry.sid) return;
-  if (restoring(entry)) { entry.restoreUntil = Date.now() + RESTORE_MS; return; }   // still restoring: keep that
-  if (entry.groups.length < 2 && !entry.saved) return;
-  dirty.delete(entry.sid);
-  writeEntry(entry, normalizeFn);
-  if (entry.saved) entry.restoreUntil = Date.now() + RESTORE_MS;
 }
 
 export function forgetLayout(sid) {

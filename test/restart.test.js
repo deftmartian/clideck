@@ -60,8 +60,6 @@ process.stdin.on('data', (data) => {
 process.stdin.resume();
 `);
   chmodSync(command, 0o755);
-  process.env.HOME = home;
-
   const server = new HeadlessServer({
     port: 0,
     cwd,
@@ -70,6 +68,7 @@ process.stdin.resume();
   });
   let socket;
   try {
+    process.env.HOME = home;
     const address = await server.listen();
     socket = new WebSocket(address.url);
     const messages = [];

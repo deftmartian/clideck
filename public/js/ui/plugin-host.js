@@ -1,8 +1,9 @@
 import { actionIcon } from "./action-icon.js";
 import { commitCompositionDraft } from "./terminal-draft.js";
-// Browser plugin host. client.js runs in a module Worker, never in CliDeck's window. The host owns every
-// visible surface and converts Worker registrations into action/viewer/workspace records with deterministic
-// teardown on disable, failure, replacement, or reconnect.
+// Browser plugin host. client.js runs in a module Worker, never in CliDeck's window (DOM-isolated, not a
+// sandbox: the Worker is same-origin). The host owns every visible surface and converts Worker registrations
+// into action/viewer/workspace records with deterministic teardown on disable, failure, replacement, or
+// reconnect.
 import { store } from "../store.js";
 import { sendPluginMessage } from "../ws.js";
 import { terminalSelection, terminalFocusTarget, getTerminalSelectionSnapshot } from "./terminal.js";
@@ -160,7 +161,11 @@ class Runtime {
       if (message.success) pending.resolve(message.value); else pending.reject(new Error(message.error || "Plugin action failed."));
       return;
     }
-    if (message.type === "register-action") this.setCleanup("action:" + message.definition.id, registerAction(id, message.definition, (...args) => this.invoke(...args)));
+    if (message.type === "register-action") {
+      const definition = message.definition;
+      if (!definition || typeof definition !== "object" || typeof definition.id !== "string" || !definition.id) { clientError(id, "Plugin action registration needs a definition with an id."); return; }
+      this.setCleanup("action:" + definition.id, registerAction(id, definition, (...args) => this.invoke(...args)));
+    }
     else if (message.type === "unregister-action") this.dropCleanup("action:" + message.id);
     else if (message.type === "register-viewer") {
       if (!declaredViewer(this.plugin, message.definition)) { clientError(id, "Client viewer is not declared in the plugin manifest."); return; }
@@ -173,7 +178,7 @@ class Runtime {
       const def = workspaceFor(id, message.id); if (def) openWorkspaceTab(id, def, message.options || {});
     } else if (message.type === "register-hotkey") {
       const combo = String(message.combo || "");
-      if (registerHotkey(id, combo, (event) => this.invoke("hotkey", combo, { key: event.key, code: event.code }))) this.setCleanup("hotkey:" + combo, () => unregisterHotkey(id, combo));
+      if (registerHotkey(id, combo, (event) => { this.invoke("hotkey", combo, { key: event.key, code: event.code }).catch((error) => clientError(id, error && error.message)); })) this.setCleanup("hotkey:" + combo, () => unregisterHotkey(id, combo));
     } else if (message.type === "unregister-hotkey") this.dropCleanup("hotkey:" + String(message.combo || ""));
     else if (message.type === "send") sendPluginMessage(id, message.event, message.data);
     else if (message.type === "play-audio") playPluginAudio(id, message.buffer, message.options || {}).catch((error) => clientError(id, error.message));

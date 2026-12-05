@@ -2,22 +2,21 @@ const { writeFileSync, unlinkSync } = require('fs');
 const { join } = require('path');
 const { tmpdir } = require('os');
 const { randomUUID } = require('crypto');
+const { shellQuote } = require('./fork/shell-quote');
 
 function createClaudeSettings(port, sessionId, serverUrl = '') {
   const node = process.execPath.replace(/\\/g, '/');
   const script = join(__dirname, 'claude-hook.js').replace(/\\/g, '/');
+  const command = (route) => `${shellQuote(node)} ${shellQuote(script)} ${port} ${sessionId} ${route}`
+    + (serverUrl ? ` ${shellQuote(serverUrl)}` : '');
   const hook = (route) => ({
-    hooks: [{
-      type: 'command',
-      command: `"${node}" "${script}" ${port} ${sessionId} ${route}` + (serverUrl ? ` ${JSON.stringify(serverUrl)}` : ''),
-      timeout: 5,
-    }],
+    hooks: [{ type: 'command', command: command(route), timeout: 5 }],
   });
   const settings = {
     theme: 'auto',
     statusLine: {
       type: 'command',
-      command: `"${node}" "${script}" ${port} ${sessionId} context` + (serverUrl ? ` ${JSON.stringify(serverUrl)}` : ''),
+      command: command('context'),
     },
     hooks: {
       UserPromptSubmit: [hook('start')],

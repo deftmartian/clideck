@@ -1,7 +1,7 @@
 // IT — the generic plugin requester for active document text. The host returns only the text currently visible
 // in a core text/markdown/html viewer, never its controls or another tab's content.
 import { installFakeDom } from "./fakedom.mjs";
-installFakeDom();
+globalThis.__dom = installFakeDom();
 for (const id of ["pane-tabs", "pane-body", "term-panel"]) {
   const node = document.createElement("div"); node.id = id; document.body.appendChild(node);
 }
@@ -16,8 +16,9 @@ globalThis.fetch = async (url) => {
   return { ok: true, text: async () => payloads[url] || "", json: async () => ({ type: "bar", series: [] }) };
 };
 
+globalThis.DOMParser = class { parseFromString(source) { const body = document.createElement("div"); body.textContent = String(source).replace(/<[^>]+>/g, ""); return { body }; } };
 const { store } = await import("../public/js/store.js");
-const { initContentDock, presentInDock, getActiveViewerText, getActiveViewerTextSnapshot } = await import("../public/js/ui/content-dock.js");
+const { initContentDock, presentInDock, getActiveViewerText, getActiveViewerTextSnapshot, __previewsForTest } = await import("../public/js/ui/content-dock.js");
 const checks = [];
 const ok = (name, pass) => { checks.push([name, !!pass]); console.log((pass ? "  ok   " : "  FAIL ") + name); };
 const tick = async () => { for (let i = 0; i < 6; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
@@ -69,6 +70,31 @@ document.querySelector(".cd-tab-term")._fire("click");
 resolveHtml({ ok: true, text: async () => "<h1>Wrong tab</h1>" });
 const staleResult = await stale;
 ok("a changed tab discards HTML text and selection without falling through to terminal selection", staleResult?.id === "html-1" && staleResult.kind === "html" && staleResult.text === "" && staleResult.selection === "");
+
+// ── T-158: a second selection request settles the first instead of orphaning it ──
+{
+  payloads["/agreed-html"] = "<p>Hello world</p>";
+  presentInDock({ sessionId: "S", contentId: "html-2", kind: "html", name: "agreed.html", url: "/agreed-html" });
+  await tick();
+  const frame = document.querySelectorAll("iframe").find((f) => f.srcdoc);
+  const posts = [];
+  frame.contentWindow = { postMessage: (m) => posts.push(m) };
+  const preview = __previewsForTest().find((p) => p.id === "html-2");
+  const { winFire } = globalThis.__dom;
+  winFire("message", { source: frame.contentWindow, data: { ck: "ready", fp: preview.fp } });
+  ok("the preview agrees with the host's reading of the text", __previewsForTest().find((p) => p.id === "html-2").agreed === true);
+  const first = getActiveViewerTextSnapshot();
+  await tick();
+  const second = getActiveViewerTextSnapshot();
+  await tick();
+  const asked = posts.filter((m) => m.ck === "selection");
+  ok("each snapshot asks the frame for its selection", asked.length === 2);
+  const settled = await Promise.race([first.then(() => "settled"), new Promise((resolve) => setTimeout(() => resolve("pending"), 100))]);
+  ok("the replaced request is settled at once, not left to its 400 ms timer", settled === "settled");
+  winFire("message", { source: frame.contentWindow, data: { ck: "selection", id: asked[1].id, text: "world", offset: 6 } });
+  const answer = await second;
+  ok("the newer request still gets its answer", answer.selection === "world" && answer.selectionOffset === 6);
+}
 
 if (checks.some(([, pass]) => !pass)) process.exitCode = 1;
 else console.log(`\n${checks.length}/${checks.length} viewer text checks passed`);

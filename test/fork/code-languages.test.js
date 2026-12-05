@@ -386,3 +386,24 @@ test('Shell: the nesting state is capped however many parentheses stay open', as
   }
   assert.ok(state.stack.length <= 64 && state.saved.length <= 64, 'stack ' + state.stack.length);
 });
+
+test('Shell: heredoc tags with dashes, and backslash quoting end at the tag', async () => {
+  const run = async (source) => (await roles('a.sh', source)).list;
+  // `END-OF` used to close on `END`, so the rest of the file became one string.
+  let list = await run('cat <<END-OF\nbody tar\nEND-OF\nls\n');
+  assert.deepEqual(commandsOf(list), ['cat', 'ls']);
+  list = await run('cat <<\\EOF\nbody tar\nEOF\nls\n');
+  assert.deepEqual(commandsOf(list), ['cat', 'ls']);
+  list = await run('cat <<-v1.2\n\tbody tar\n\tv1.2\nls\n');
+  assert.deepEqual(commandsOf(list), ['cat', 'ls']);
+});
+
+test('Shell: process substitution runs a command and an indexed assignment is not a command', async () => {
+  const run = async (source) => (await roles('a.sh', source)).list;
+  let list = await run('diff <(sort a) <(sort b)\n');
+  assert.deepEqual(commandsOf(list), ['diff', 'sort', 'sort']);
+  list = await run('tee >(gzip) < in\n');
+  assert.deepEqual(commandsOf(list), ['tee', 'gzip']);
+  list = await run('arr[0]=x\narr[i]+=y\nls\n');
+  assert.deepEqual(commandsOf(list), ['ls']);
+});

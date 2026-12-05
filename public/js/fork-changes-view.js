@@ -291,10 +291,11 @@ function buildChanges(session, { focus = false } = {}) {
   }
   const statusBadge = (status) => badge(status);
   function nameOnly(meta) {
-    const wrap = t("span", "chg-name");
+    const wrap = t("span", "chg-name"); wrap.title = meta.path + (meta.oldPath ? "  \u2190 " + meta.oldPath : "");
     const slash = meta.path.lastIndexOf("/");
+    // One line, directory first and dimmed, so the list (sorted by full path) reads in the order it is sorted in.
+    if (slash >= 0) wrap.append(t("span", "chg-dir", meta.path.slice(0, slash + 1)));
     wrap.append(t("b", "", meta.path.slice(slash + 1)));
-    if (slash >= 0) wrap.append(t("span", "chg-dir", meta.path.slice(0, slash)));
     if (meta.oldPath) wrap.append(t("span", "chg-dir", "← " + meta.oldPath));
     return wrap;
   }

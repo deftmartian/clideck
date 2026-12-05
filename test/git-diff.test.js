@@ -138,3 +138,40 @@ test('bundled Git plugin loads and returns a real diff through its worker', { ti
   assert.equal(reply.data.requestId, 'worker-request');
   assert.match(reply.data.patch, /\+worker change/);
 });
+
+test('one diff resolves the repository once and the page uses defined colour variables', async (t) => {
+  const { root } = fixture(t);
+  const childProcess = require('node:child_process');
+  const real = childProcess.execFile;
+  let toplevels = 0;
+  childProcess.execFile = (file, args, ...rest) => {
+    if (Array.isArray(args) && args.includes('--show-toplevel')) toplevels += 1;
+    return real(file, args, ...rest);
+  };
+  const resolved = ['git.js', 'server.js', 'untracked.js'].map((name) => require.resolve(`../plugins/git-diff/${name}`));
+  resolved.forEach((path) => delete require.cache[path]);
+  try {
+    const fresh = require('../plugins/git-diff/server');
+    assert.equal((await fresh.buildDiff({ cwd: root }, {})).ok, true);
+  } finally {
+    childProcess.execFile = real;
+    resolved.forEach((path) => delete require.cache[path]);
+  }
+  assert.equal(toplevels, 1, 'rev-parse --show-toplevel runs once per diff');
+  const page = readFileSync(join(__dirname, '../plugins/git-diff/public/index.html'), 'utf8');
+  assert.doesNotMatch(page, /var\(--warn\)/);
+});
+
+test('git run by the panel does not inherit GIT_* variables or secrets from the service environment', async (t) => {
+  const { root } = fixture(t);
+  const { execFileSync: run } = require('node:child_process');
+  const script = `
+    const { makeGit, resolveRepo } = require(${JSON.stringify(join(__dirname, '../plugins/git-diff/git.js'))});
+    resolveRepo(makeGit(), process.argv[1]).then((repo) => console.log(JSON.stringify(repo.ok)));`;
+  const out = run(process.execPath, ['-e', script, root], { encoding: 'utf8', env: {
+    PATH: process.env.PATH, HOME: process.env.HOME,
+    GIT_DIR: '/nonexistent', GIT_WORK_TREE: '/nonexistent', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'false',
+    GIT_EXTERNAL_DIFF: '/bin/false', ANTHROPIC_API_KEY: 'x',
+  } });
+  assert.equal(out.trim(), 'true', 'a hostile GIT_DIR in the service environment must not reach git');
+});

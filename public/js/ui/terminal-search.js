@@ -103,7 +103,7 @@ export function mountTerminalSearch(term, panel, { app = false } = {}) {
     }
   };
   document.addEventListener("keydown", onKey, true);
-  offs.push(store.on("active", () => dismiss()), store.on("reset", () => dismiss()));
+  offs.push(store.on("active", () => dismiss()));
   return {
     open: () => open(),
     dispose() {

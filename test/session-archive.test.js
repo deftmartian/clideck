@@ -57,7 +57,7 @@ test('archive validates explicit opt-in and absolute directory; disabled perform
   assert.equal(f.archive.snapshot().state, 'off');
 });
 
-test('lifecycle archives exact text, does not record draft bytes or terminal repaints', async t => {
+test('lifecycle archives exact text and does not record terminal repaints', async t => {
   const f = await fixture(t); await f.enable(); await f.start();
   f.archive.event(f.session, { type: 'turn.user', text: '  hello\nworld  ' });
   f.archive.event(f.session, { type: 'output', data: 'screen not a message' });
@@ -191,7 +191,7 @@ test('disable stops recording and changing destination starts a new archive', as
   assert((await f.read()).some(r => r.type === 'run.ended'));
 });
 
-test('write failure and queue overflow are visible, nonthrowing, and leave source files alone', async t => {
+test('write failure and queue overflow are visible and nonthrowing', async t => {
   const f = await fixture(t); await f.enable(); await f.start();
   const row = (await f.read())[0]; await fs.unlink(row.file); await fs.mkdir(row.file);
   f.archive.event(f.session, { type: 'turn.user', text: 'cannot append to directory' }); await f.archive.flush();

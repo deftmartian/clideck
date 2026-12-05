@@ -11,10 +11,7 @@ const {
 } = require('fs');
 const { join } = require('path');
 const crypto = require('crypto');
-const { homedir } = require('os');
-const DATA_DIR = join(homedir(), '.clideck-next');
 
-const DEFAULT_DIRECTORY = join(DATA_DIR, 'uploads', 'images');
 const DEFAULT_MAX_IMAGE_BYTES = 25 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
 const DEFAULT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -53,11 +50,11 @@ function looksLikeImage(buf, mime) {
 }
 
 function createClipboardImageStore(options = {}) {
-  const directory = options.directory || DEFAULT_DIRECTORY;
+  const { directory } = options;
+  if (typeof directory !== 'string' || !directory) throw new TypeError('A clipboard image directory is required.');
   const maxImageBytes = options.maxImageBytes ?? DEFAULT_MAX_IMAGE_BYTES;
   const maxTotalBytes = options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
   const maxAgeMs = options.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
-  let commitTail = Promise.resolve();
 
   function ensureDirectory() {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
@@ -104,12 +101,6 @@ function createClipboardImageStore(options = {}) {
     return total + incomingBytes <= maxTotalBytes;
   }
 
-  function withCommitLock(task) {
-    const result = commitTail.then(task, task);
-    commitTail = result.then(() => {}, () => {});
-    return result;
-  }
-
   function saveRequest(req, { id, mime, contentLength }) {
     const normalizedMime = normalizeImageMime(mime);
     const ext = IMAGE_MIME_EXT.get(normalizedMime);
@@ -142,8 +133,8 @@ function createClipboardImageStore(options = {}) {
       const output = createWriteStream(tempPath, { flags: 'wx', mode: 0o600 });
       let bytes = 0;
       let prefix = Buffer.alloc(0);
-      let complete = false;
-      let failed = false;
+      let settled = false;
+      let ended = false;
       let opened = false;
       let committedOk = false;
 
@@ -152,9 +143,8 @@ function createClipboardImageStore(options = {}) {
       }
 
       function finish(result, { drain = false } = {}) {
-        if (complete) return;
-        complete = true;
-        failed = true;
+        if (settled) return;
+        settled = true;
         if (drain) req.resume?.();
         try { output.destroy(); } catch {}
         if (opened) removeTemp();
@@ -163,16 +153,17 @@ function createClipboardImageStore(options = {}) {
 
       output.on('open', () => {
         opened = true;
-        if (failed) {
+        if (settled && !committedOk) {
           try { output.destroy(); } catch {}
           removeTemp();
         }
       });
       output.on('close', () => {
-        if (failed && !committedOk) removeTemp();
+        if (settled && !committedOk) removeTemp();
       });
 
-      req.on('aborted', () => finish({ success: false, aborted: true, status: 499 }));
+      // 'close' also follows a finished request, so only one that never reached its end is an abort.
+      req.on('close', () => { if (!ended) finish({ success: false, aborted: true, status: 499 }); });
       req.on('error', error => finish({
         success: false,
         status: 400,
@@ -185,8 +176,8 @@ function createClipboardImageStore(options = {}) {
       }, { drain: true }));
       output.on('drain', () => req.resume?.());
       req.on('data', chunk => {
-        if (complete) return;
-        const data = Buffer.from(chunk);
+        if (settled) return;
+        const data = chunk;
         bytes += data.length;
         if (bytes > maxImageBytes) {
           req.pause?.();
@@ -197,10 +188,11 @@ function createClipboardImageStore(options = {}) {
         if (!output.write(data)) req.pause?.();
       });
       req.on('end', () => {
-        if (!complete) output.end();
+        ended = true;
+        if (!settled) output.end();
       });
-      output.on('finish', async () => {
-        if (complete) return;
+      output.on('finish', () => {
+        if (settled) return;
         if (!bytes) {
           finish({ success: false, status: 400, error: 'Clipboard image was empty.' });
           return;
@@ -217,16 +209,18 @@ function createClipboardImageStore(options = {}) {
           });
           return;
         }
-        const committed = await withCommitLock(() => {
-          if (!prune(bytes)) return null;
-          const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-          const sessionPart = String(id || '').replace(/[^a-zA-Z0-9-]/g, '').slice(0, 8) || 'session';
-          const nonce = crypto.randomUUID().slice(0, 8);
-          const path = join(directory, `${stamp}-${sessionPart}-${nonce}.${ext}`);
-          renameSync(tempPath, path);
-          chmodSync(path, 0o600);
-          return path;
-        }).catch(error => ({ error }));
+        // Synchronous from prune to rename, so concurrent uploads cannot interleave their quota checks.
+        let committed;
+        try {
+          if (prune(bytes)) {
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+            const sessionPart = String(id || '').replace(/[^a-zA-Z0-9-]/g, '').slice(0, 8) || 'session';
+            const nonce = crypto.randomUUID().slice(0, 8);
+            committed = join(directory, `${stamp}-${sessionPart}-${nonce}.${ext}`);
+            renameSync(tempPath, committed);
+            chmodSync(committed, 0o600);
+          } else committed = null;
+        } catch (error) { committed = { error }; }
         if (!committed) {
           finish({ success: false, status: 507, error: 'Clipboard image storage is full.' });
           return;
@@ -240,19 +234,13 @@ function createClipboardImageStore(options = {}) {
           return;
         }
         committedOk = true;
-        complete = true;
+        settled = true;
         resolve({ success: true, path: committed, bytes });
       });
     });
   }
 
-  return { directory, maxImageBytes, prune, saveRequest };
+  return { directory, maxImageBytes, saveRequest };
 }
 
-module.exports = {
-  DEFAULT_MAX_IMAGE_BYTES,
-  IMAGE_MIME_EXT,
-  createClipboardImageStore,
-  looksLikeImage,
-  normalizeImageMime,
-};
+module.exports = { createClipboardImageStore };

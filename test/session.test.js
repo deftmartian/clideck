@@ -80,7 +80,8 @@ test('built-in extra arguments prefix provider-managed launch arguments', () => 
   }
 });
 
-test('prompt submission uses bracketed paste and retries Enter only while idle', async () => {
+test('prompt submission uses bracketed paste and retries Enter only while idle', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const create = () => new AgentSession({
     provider: getProvider('codex'),
     port: 4100,
@@ -92,7 +93,7 @@ test('prompt submission uses bracketed paste and retries Enter only while idle',
   idle.status = 'idle';
   idle.terminal = { write: (value) => idleWrites.push(value) };
   assert.equal(idle.sendPrompt('line one\nline two'), true);
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  t.mock.timers.tick(30);
   assert.deepEqual(idleWrites, [
     '\x1b[200~line one\nline two\x1b[201~',
     '\r',
@@ -106,12 +107,13 @@ test('prompt submission uses bracketed paste and retries Enter only while idle',
   working.terminal = { write: (value) => workingWrites.push(value) };
   working.sendPrompt('question');
   working.setStatus('working');
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  t.mock.timers.tick(30);
   assert.deepEqual(workingWrites, ['\x1b[200~question\x1b[201~', '\r']);
   working.handleExit(0, null);
 });
 
-test('steering submits once without resetting the active turn', async () => {
+test('steering submits once without resetting the active turn', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const session = new AgentSession({
     provider: getProvider('codex'),
     port: 4100,
@@ -127,7 +129,7 @@ test('steering submits once without resetting the active turn', async () => {
   session.on('event', (event) => events.push(event));
 
   assert.equal(session.steerPrompt('new constraint'), true);
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  t.mock.timers.tick(30);
 
   assert.deepEqual(writes, ['\x1b[200~new constraint\x1b[201~', '\r']);
   assert.equal(session.status, 'working');
@@ -139,7 +141,8 @@ test('steering submits once without resetting the active turn', async () => {
   session.handleExit(0, null);
 });
 
-test('steering refuses an approval menu pending in the screen buffer', async () => {
+test('steering refuses an approval menu pending in the screen buffer', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const session = new AgentSession({
     provider: getProvider('claude-code'),
     port: 4100,
@@ -159,7 +162,7 @@ test('steering refuses an approval menu pending in the screen buffer', async () 
   ].join('\r\n');
 
   assert.equal(session.steerPrompt('new constraint'), false);
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  t.mock.timers.tick(15);
 
   assert.deepEqual(session.menu.map((choice) => choice.label), ['Yes', 'No']);
   assert.deepEqual(writes, []);
@@ -167,7 +170,8 @@ test('steering refuses an approval menu pending in the screen buffer', async () 
   session.handleExit(0, null);
 });
 
-test('PTY output leads immediately and batches sustained redraws', async () => {
+test('PTY output leads immediately and batches sustained redraws', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const session = new AgentSession({
     provider: getProvider('claude-code'),
     port: 4100,
@@ -187,7 +191,8 @@ test('PTY output leads immediately and batches sustained redraws', async () => {
   assert.deepEqual(output, ['event:one', 'screen:one']);
   assert.equal(analyses, 1);
 
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  t.mock.timers.tick(10);
+  t.mock.timers.tick(20);
   assert.deepEqual(output, ['event:one', 'screen:one', 'event: two three', 'screen: two three']);
   assert.equal(analyses, 2);
 
@@ -202,7 +207,8 @@ test('session output batching defaults to 16ms', () => {
   session.handleExit(0, null);
 });
 
-test('session tracks bracketed-paste mode for every provider and snapshots changes after output', async () => {
+test('session tracks bracketed-paste mode for every provider and snapshots changes after output', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const session = new AgentSession({
     provider: getProvider('shell'),
     port: 4100,
@@ -213,7 +219,7 @@ test('session tracks bracketed-paste mode for every provider and snapshots chang
 
   session.handleOutput('\x1b[?20');
   session.handleOutput('04h');
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  t.mock.timers.tick(15);
 
   assert.equal(session.snapshot().bracketedPaste, true);
   const enabled = events.findIndex((event) => event.type === 'session.created' && event.bracketedPaste === true);
@@ -221,16 +227,17 @@ test('session tracks bracketed-paste mode for every provider and snapshots chang
   assert.equal(events[enabled - 1].type, 'output');
 
   session.handleOutput('\x1b[?2004l');
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  t.mock.timers.tick(15);
   assert.equal(session.snapshot().bracketedPaste, false);
 
   session.handleOutput('\x1b[?2004h\x1bc');
-  await new Promise((resolve) => setTimeout(resolve, 15));
+  t.mock.timers.tick(15);
   assert.equal(session.snapshot().bracketedPaste, false);
   session.handleExit(0, null);
 });
 
-test('protocol events cannot strand a pending settled screen', async () => {
+test('protocol events cannot strand a pending settled screen', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const provider = {
     id: 'screen-repro',
     command: 'true',
@@ -253,7 +260,7 @@ test('protocol events cannot strand a pending settled screen', async () => {
 
   session.handleOutput('some agent output\r\n> ');
   session.emitProtocol('turn.user', { text: 'hello' });
-  await new Promise((resolve) => setTimeout(resolve, 30));
+  t.mock.timers.tick(30);
 
   assert.equal(session.screenBuffer, '');
   assert.equal(session.status, 'idle');
@@ -442,7 +449,8 @@ test('session context usage updates status without changing lifecycle state', ()
   assert.equal(session.snapshot().lastAgentAt, 654321);
 });
 
-test('Shell derives status from output activity without agent events', async () => {
+test('Shell derives status from output activity without agent events', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const provider = { ...getProvider('shell'), activityIdleMs: 30 };
   const session = new AgentSession({ provider, port: 4100 });
   const events = [];
@@ -450,11 +458,11 @@ test('Shell derives status from output activity without agent events', async () 
 
   session.handleOutput('shell output');
   assert.equal(session.status, 'working');
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  t.mock.timers.tick(20);
   session.handleOutput('more shell output');
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  t.mock.timers.tick(20);
   assert.equal(session.status, 'working');
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  t.mock.timers.tick(20);
   assert.equal(session.status, 'idle');
   assert.deepEqual(
     events.filter((event) => event.type === 'status').map((event) => event.state),
@@ -463,7 +471,8 @@ test('Shell derives status from output activity without agent events', async () 
   assert.equal(events.some((event) => event.type.startsWith('agent.')), false);
 });
 
-test('Antigravity finalizes Claude-style output after activity settles', async () => {
+test('Antigravity finalizes Claude-style output after activity settles', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const provider = { ...getProvider('antigravity'), activityIdleMs: 20 };
   const session = new AgentSession({ provider, port: 4100, outputBatchMs: 5 });
   const events = [];
@@ -474,7 +483,7 @@ test('Antigravity finalizes Claude-style output after activity settles', async (
 
   session.writeInput('\r');
   session.handleOutput('❯ Reply with READY\r\n⏺ READY\r\n❯\r\n');
-  await new Promise((resolve) => setTimeout(resolve, 45));
+  t.mock.timers.tick(45);
 
   assert.equal(session.status, 'idle');
   assert.equal(session.turnOpen, false);
@@ -814,21 +823,23 @@ test('Claude expanded paste echoes match only complete paired native markers', (
   } finally { session.handleExit(0, null); }
 });
 
-test('Codex mobile paste submits separately, preserves following input order and cancels safely', async () => {
+test('Codex mobile paste submits separately, preserves following input order and cancels safely', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const session = new AgentSession({provider:getProvider('codex'),port:4100,promptSubmitDelay:()=>10});
   const writes=[];session.terminal={write:data=>writes.push(data)};
   session.writeInput('\x1b[200~line one\nline two\x1b[201~\r');
   session.writeInput('next');
   assert.deepEqual(writes,['\x1b[200~line one\nline two\x1b[201~']);
-  await new Promise(resolve=>setTimeout(resolve,30));
+  t.mock.timers.tick(30);
   assert.deepEqual(writes,['\x1b[200~line one\nline two\x1b[201~','\r','next']);
   writes.length=0;session.writeInput('\x1b[200~cancel this\x1b[201~\r');session.writeInput('\x03');
-  await new Promise(resolve=>setTimeout(resolve,30));assert.deepEqual(writes,['\x1b[200~cancel this\x1b[201~','\x03']);
+  t.mock.timers.tick(30);assert.deepEqual(writes,['\x1b[200~cancel this\x1b[201~','\x03']);
   writes.length=0;session.writeInput('\x1b[200~close this\x1b[201~\r');session.handleExit(0,null);
-  await new Promise(resolve=>setTimeout(resolve,30));assert.deepEqual(writes,['\x1b[200~close this\x1b[201~']);
+  t.mock.timers.tick(30);assert.deepEqual(writes,['\x1b[200~close this\x1b[201~']);
 });
 
-test('session.close clears activityTimer, guards late handleOutput, failTurn ends reply, and writeAttachmentDraft requires terminal', async () => {
+test('session.close clears activityTimer, guards late handleOutput, failTurn ends reply, and writeAttachmentDraft requires terminal', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1_000_000 });
   const provider = {
     id: 'shell',
     statusFromActivity: true,
@@ -862,7 +873,7 @@ test('session.close clears activityTimer, guards late handleOutput, failTurn end
   statuses.length = 0;
   session.handleOutput('late bytes during close');
   assert.equal(session.activityTimer, null, 'closeRequested does not re-arm activityTimer');
-  await new Promise((resolve) => setTimeout(resolve, 60));
+  t.mock.timers.tick(60);
   assert.deepEqual(statuses, [], 'no idle status after close');
   session.handleExit(0, null);
   outputs.length = 0;

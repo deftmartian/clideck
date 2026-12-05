@@ -12,8 +12,10 @@
 //   6. a link target containing a newline is never rendered as patch content, an oversized file
 //      spends no part of the byte budget, and both budgets firing at once report every path left out
 //
-//   node tests/plugins/git-diff/untracked.test.js
+//   node --test test/git-diff-untracked.test.js
 
+const test = require('node:test');
+const assert = require('node:assert/strict');
 const { execFileSync } = require('child_process');
 const { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } = require('fs');
 const { tmpdir } = require('os');
@@ -24,10 +26,10 @@ const {
   MAX_UNTRACKED_BYTES, MAX_UNTRACKED_FILES, MAX_UNTRACKED_TOTAL_BYTES,
 } = require('../plugins/git-diff/untracked');
 
-let failed = 0;
+// Every check is collected and reported together, so one failing check does not hide the ones after it.
+const failures = [];
 function check(name, cond, detail) {
-  console.log(`  ${cond ? '\x1b[32mPASS\x1b[0m' : '\x1b[31mFAIL\x1b[0m'}  ${name}`);
-  if (!cond) { failed++; if (detail) console.log(`        ${String(detail).replace(/\n/g, '\n        ')}`); }
+  if (!cond) failures.push(`${name}${detail ? `\n    ${String(detail).replace(/\n/g, '\n    ')}` : ''}`);
 }
 
 const root = mkdtempSync(join(tmpdir(), 'clideck-git-diff-'));
@@ -268,10 +270,8 @@ async function main() {
     JSON.stringify(bothHit.entries.slice(0, 3).map((e) => e.path)));
 }
 
-main()
-  .catch((e) => { console.error(e); failed++; })
-  .finally(() => {
-    rmSync(root, { recursive: true, force: true });
-    if (failed) { console.log(`\n${failed} check(s) failed`); process.exit(1); }
-    console.log('\nall git-diff untracked checks passed');
-  });
+test('untracked files render safely: no symlink follow, no special-file reads, bounded scan', async (t) => {
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  await main();
+  assert.deepEqual(failures, []);
+});

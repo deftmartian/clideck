@@ -1,23 +1,20 @@
 // Browser lane: the fork stylesheet's overrides, in the real app, in both themes. Menus opened from Settings sit
 // above it, dot-folders show in the folder picker, toasts sit above modals, --faint and the white-on-danger fills
 // meet 4.5:1 on every surface, and reduced motion stops decorative animation but not spinners.
+import { browserType, launchBrowser, HeadlessServer, ONBOARDED, assertBundleServed } from './browser-harness.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createRequire } from 'node:module';
-import { chromium, firefox } from 'playwright-core';
-const browserType = process.env.BROWSER === 'firefox' ? firefox : chromium;
-const require = createRequire(import.meta.url);
-const { HeadlessServer } = require(process.env.CLIDECK_PACKAGE_ROOT ? join(process.env.CLIDECK_PACKAGE_ROOT, 'src/server') : '../src/server');
 const dir = mkdtempSync(join(tmpdir(), 'clideck-css-overrides-'));
 mkdirSync(join(dir, '.dotdir')); mkdirSync(join(dir, 'plain'));
 const server = new HeadlessServer({ port: 0, dataDir: dir, cwd: dir, requireProtocol: true });
 let browser;
 try {
-  server.configStore.update({ onboarding: { completed: true, seenTips: ['about-me', 'guided-tour'] } });
+  server.configStore.update(ONBOARDED);
   const { httpUrl } = await server.listen();
-  browser = await browserType.launch({ headless: true, ...(browserType === chromium ? { args: ['--no-sandbox'] } : {}) });
+  await assertBundleServed(httpUrl);
+  browser = await launchBrowser();
   for (const theme of ['dark', 'light']) {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: theme });
     const page = await context.newPage();
@@ -113,7 +110,7 @@ try {
     const animated = () => probe('<div class="presence attention"></div><div class="pcard-glow"></div><div class="fp-spin"></div>', (h) =>
       [...h.children].map((e) => { const c = getComputedStyle(e); return [c.animationName, c.animationIterationCount]; }));
     const normal = await animated();
-    assert.ok(normal.every(([name]) => name !== 'none'), `${theme}: probe elements have no animation (${normal})`);
+    assert.ok(normal.length > 0 && normal.every(([name]) => name !== 'none'), `${theme}: probe elements have no animation (${normal})`);
     assert.ok(normal[0][1] === 'infinite' && normal[1][1] === 'infinite', `${theme}: probe animations do not loop`);
     await page.emulateMedia({ reducedMotion: 'reduce' });
     const reduced = await animated();
@@ -130,7 +127,7 @@ try {
         document.getElementById('pwa-update-message').textContent = 'A new version is ready.';
         document.getElementById('engine-banner').hidden = false; document.getElementById('pwa-update-banner').hidden = false;
         const cs = document.createElement('aside'); cs.className = 'connection-status'; cs.textContent = 'Connecting'; cs.id = 'cs-probe'; document.body.append(cs);
-        await new Promise((resolve) => setTimeout(resolve, 400));   // the engine banner drops in with an animation
+        await Promise.all(document.getAnimations().map((animation) => animation.finished));   // the engine banner drops in with an animation
         const r = (e) => { const b = e.getBoundingClientRect(); return [b.top, b.bottom]; };
         const out = [document.getElementById('engine-banner'), document.getElementById('pwa-update-banner'), cs].map(r);
         document.getElementById('engine-banner').hidden = true; document.getElementById('pwa-update-banner').hidden = true; cs.remove();

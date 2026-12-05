@@ -1,11 +1,10 @@
-const { workerMetadata } = require('./fork-workers');
+const { workerMetadata } = require('./fork/workers');
 const { EventEmitter } = require('events');
 const { randomUUID } = require('crypto');
 const { delimiter, join } = require('path');
 const pty = require('./pty');
 const { desktopEnvironment } = require('./desktop-env');
 const { Screen } = require('./screen');
-const { migrateLegacyHooks } = require('./legacy-hooks');
 const { hasNonemptyFile, waitForNonemptyFile } = require('./transcript-file');
 const { augmentedPath } = require('./custom-command');
 const { nativeProfile } = require('./session-archive');
@@ -165,7 +164,6 @@ class AgentSession extends EventEmitter {
     const env = sessionEnvironment(launch.env, this.id, this.port, this.colorfgbg, this.serverUrl);
     // Keep only the transcript boundary, never the environment/credentials.
     this.archiveProfileRoot = nativeProfile(this.provider.id, env, this.cwd);
-    migrateLegacyHooks(this.provider.id, env, this.cwd);
     try {
       this.terminal = pty.spawn(launch.command, [...extraArgs, ...(launch.args || [])], {
         name: 'xterm-256color',

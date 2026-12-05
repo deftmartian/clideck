@@ -10,7 +10,7 @@
 // hundred thousand paths on the list, and asynchronous because a slow or dead mount would
 // otherwise freeze the event loop for as long as the filesystem takes to answer.
 //
-// Kept out of index.js so the tests can drive it without the plugin's npm dependencies.
+// Kept out of server.js so the tests can drive it without the plugin's npm dependencies.
 
 const { promises: fsp, constants } = require('fs');
 const { join } = require('path');
@@ -50,8 +50,9 @@ async function readRegularFile(abs) {
     const st = await handle.stat();
     if (!st.isFile()) return { kind: describeKind(st) };
     if (st.size > MAX_UNTRACKED_BYTES) return { oversizedBytes: st.size };
-    // The file can grow after stat. Read at most the limit plus one byte.
-    const buf = Buffer.alloc(MAX_UNTRACKED_BYTES + 1);
+    // The file can grow after stat. Read at most its stat size plus one byte (never more than the
+    // limit plus one): a file that grew is shown as it was when stat ran, and the next poll sees the rest.
+    const buf = Buffer.alloc(Math.min(st.size, MAX_UNTRACKED_BYTES) + 1);
     let length = 0;
     while (length < buf.length) {
       const { bytesRead } = await handle.read(buf, length, buf.length - length, length);
@@ -59,7 +60,7 @@ async function readRegularFile(abs) {
       length += bytesRead;
     }
     if (length > MAX_UNTRACKED_BYTES) return { oversizedBytes: length };
-    return { buf: buf.subarray(0, length) };
+    return { buf: buf.subarray(0, Math.min(length, st.size)) };
   } catch {
     return null; // vanished, unreadable, or swapped for a symlink since the lstat
   } finally {

@@ -13,10 +13,10 @@
 // agent terminal's draft (its composer is anchored to the agent terminal), so from a side shell it would land in the
 // wrong place. Its chord is swallowed with a short toast; every other key goes to the shell.
 import { store } from "./store.js";
+import { isTouchUiEnabled } from "./touch-ui.js";
 import { send, setEventInterceptor } from "./ws.js";
 import { copyText, debounce } from "./util.js";
-import { isTerminalReply } from "./terminal-replies.js";
-import { FONT_FAMILY, FONT_SIZE, LINE_HEIGHT, FOCUS_REPORTS, cellSize, clampCols, clampRows } from "./terminal-shared.js";
+import { createXterm, gridFor, isDroppedInput } from "./terminal-shared.js";
 import { appliedXterm } from "./terminal-themes.js";
 import { onTheme, resolvedTheme } from "./theme.js";
 import { openWorkspaceTab, dropWorkspaceTab } from "./ui/content-dock.js";
@@ -69,6 +69,8 @@ export function initSideShells() {
   const retheme = () => { for (const shell of shells.values()) if (shell.term) { try { shell.term.options.theme = appliedXterm(shell.parent); } catch {} } };
   onTheme(retheme); store.on("config", retheme);
   store.on("session:remove", (id) => { for (const shell of [...shells.values()]) if (shell.parent === id) forget(shell); });
+  // A shell's session.created can arrive before its parent's; its tab waits for the parent to be known.
+  store.on("session:add", (id) => { for (const shell of liveShellsOf(id)) if (!shell.tabbed) showTab(shell, false); });
 }
 
 // The tab menu row and the shortcut need a tab strip or a known key. A session with nothing open beside its
@@ -85,11 +87,11 @@ function initEntryPoints() {
     headerButton.hidden = true;
     // aria-disabled, not disabled: the button stays focusable, so a keyboard or screen-reader user still hears why.
     headerButton.addEventListener("click", () => { const parent = store.active(); if (parent && canOpenFor(parent.id)) openSideShell(parent.id); });
-    // Beside Files: both open a tab in this session's pane.
-    const files = document.getElementById("th-files");
+    // Beside Files (the mobile header entry for the Files dock).
+    const files = document.getElementById("th-files-dock");
     actions.insertBefore(headerButton, (files && files.parentNode === actions ? files.nextElementSibling : actions.firstElementChild) || null);
   }
-  for (const event of ["active", "session:update", "session:remove", "connection", "reset"]) store.on(event, syncEntryPoints);
+  for (const event of ["active", "session:update", "session:remove", "connection"]) store.on(event, syncEntryPoints);
   onSlotsReady(syncEntryPoints);
   syncEntryPoints();
   registerAction("clideck-fork", {
@@ -131,7 +133,7 @@ export function openSideShell(parentId) {
   send({
     type: "session.create", provider: "shell", sideOf: parentId, cols: 80, rows: 24,
     theme: resolvedTheme(),
-    touchUi: window.matchMedia?.("(pointer: coarse)").matches === true,
+    touchUi: isTouchUiEnabled(),
   });
   return true;
 }
@@ -207,18 +209,13 @@ function buildBody(shell) {
   // terminal's hotkeys, drafts, composer) ever acts on them.
   for (const type of ["keydown", "keyup", "keypress", "beforeinput", "input", "paste"]) node.addEventListener(type, (e) => e.stopPropagation());
   node._focus = () => shell.term?.focus();
-  node._beforeClose = () => closeTab(shell);
   node._dispose = () => disposeTerm(shell);
   return node;
 }
 
 function createTerm(shell) {
   if (shell.term || !window.Terminal || !shell.mount) return shell.term;
-  const term = new window.Terminal({ fontFamily: FONT_FAMILY, fontSize: FONT_SIZE, lineHeight: LINE_HEIGHT, letterSpacing: 0.3,
-    cursorStyle: "block", cursorBlink: true, theme: appliedXterm(shell.parent), scrollback: 5000, cols: 80, rows: 24,
-    allowProposedApi: true, minimumContrastRatio: 4.5, macOptionIsMeta: true, drawBoldTextInBrightColors: true,
-    mouseEventsRequireAlt: true });   // like the main terminal: a plain drag selects text even under a mouse-tracking app
-  if (window.Unicode11Addon?.Unicode11Addon) { term.loadAddon(new window.Unicode11Addon.Unicode11Addon()); term.unicode.activeVersion = "11"; }
+  const term = createXterm({ theme: appliedXterm(shell.parent), scrollback: 5000, cols: 80, rows: 24 });   // see terminal-shared.js for how it differs from the main terminal
   term.open(shell.mount);
   shell.search = shell.node ? mountTerminalSearch(term, shell.node) : null;   // Ctrl+F searches this shell's own scrollback
   term.attachCustomKeyEventHandler?.((e) => {
@@ -234,7 +231,7 @@ function createTerm(shell) {
     return true;
   });
   term.onData((data) => {
-    if (FOCUS_REPORTS.test(data) || isTerminalReply(data)) return;
+    if (isDroppedInput(data)) return;
     if (shell.live) send({ type: "input", sessionId: shell.id, data });
   });
   if (typeof ResizeObserver === "function") {
@@ -251,11 +248,7 @@ const visible = (shell) => !!shell.node && shell.node.isConnected !== false && !
 function fit(shell, sendResize) {
   const term = shell.term, mount = shell.mount;
   if (!term || !mount || !visible(shell) || !(mount.clientWidth > 0) || !(mount.clientHeight > 0)) return false;
-  const cell = cellSize(term);
-  let scrollbar = 0;
-  try { scrollbar = term._core?.viewport?.scrollBarWidth || 0; } catch {}
-  const cols = clampCols(Math.floor((mount.clientWidth - scrollbar) / cell.w), 80);
-  const rows = clampRows(Math.floor(mount.clientHeight / cell.h), 24);
+  const { cols, rows } = gridFor(term, mount);
   if (cols !== term.cols || rows !== term.rows) term.resize(cols, rows);
   const dims = cols + "x" + rows;
   if (sendResize && shell.handle && shell.sent !== dims) { shell.sent = dims; send({ type: "resize", sessionId: shell.id, cols, rows }); }
@@ -279,7 +272,10 @@ function acquire(shell) {
   if (!term) return;
   const used = new Set([...shells.values()].filter((s) => s.handle).map((s) => s.handle.slot));
   const slot = SIDE_SLOTS.find((name) => !used.has(name));
-  if (!slot) return;
+  if (!slot) {
+    toast.info({ id: "side-slots-full", title: "Side shell waiting", body: `At most ${SIDE_SLOTS.length} side shells stream at once. Hide or close another to show this one.` });
+    return;
+  }
   shell.handle = subscribeSlot(shell.id, slot, {
     write: (data, _replay, parsed) => term.write(data, parsed),
     reset: () => term.write("\x1bc"),

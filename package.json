@@ -1,6 +1,6 @@
 {
   "name": "clideck",
-  "version": "2.7.0-fork.15",
+  "version": "2.7.0-fork.16",
   "description": "Run AI agents from different providers, let them work with you and each other, and view their work in one place",
   "main": "src/server.js",
   "bin": {
@@ -24,32 +24,19 @@
   ],
   "scripts": {
     "start": "node bin/clideck.js",
-    "smoke": "node smoke.js",
-    "smoke:codex": "node smoke-codex.js",
-    "smoke:gemini": "node smoke-gemini.js",
-    "smoke:opencode": "node smoke-opencode.js",
-    "smoke:pi": "node smoke-pi.js",
-    "smoke:menu": "node smoke-menu.js",
-    "smoke:multi": "node smoke-multi.js",
-    "smoke:ask": "node smoke-ask.js",
-    "smoke:resume": "node smoke-resume.js",
     "smoke:shell": "node smoke-shell.js",
-    "test": "node --test",
-    "test:backend": "node --test test/*.test.js test/fork/*.test.js",
+    "test": "node --require ./test-support/hermetic.js --test",
+    "test:backend": "node --require ./test-support/hermetic.js --test test/*.test.js test/*.test.mjs test/fork/*.test.js",
     "build:client": "node tools/build-client.js",
     "prepack": "npm run build:client",
-    "test:browser:fork": "node test-ui/xterm-replies-browser.mjs && node test-ui/xterm-scroll-browser.mjs && node test-ui/fork-integration-browser.mjs && node test-ui/code-view-browser.mjs && node test-ui/changes-view-browser.mjs && node test-ui/draft-integration-browser.mjs && node test-ui/terminal-cursor-browser.mjs && node test-ui/groups-browser.mjs && node test-ui/side-shells-browser.mjs && node test-ui/markdown-xss-browser.mjs && node test-ui/key-bindings-browser.mjs && node test-ui/css-overrides-browser.mjs && node test-ui/files-edit-browser.mjs",
+    "test:browser:fork": "node test-ui/xterm-replies-browser.mjs && node test-ui/xterm-scroll-browser.mjs && node test-ui/fork-integration-browser.mjs && node test-ui/code-view-browser.mjs && node test-ui/changes-view-browser.mjs && node test-ui/side-shells-browser.mjs && node test-ui/markdown-xss-browser.mjs && node test-ui/key-bindings-browser.mjs && node test-ui/css-overrides-browser.mjs && node test-ui/files-edit-browser.mjs && node test-ui/files-dock-browser.mjs && node test-ui/files-dock-scale-browser.mjs && node test-ui/files-dock-focus-browser.mjs && node test-ui/mermaid-browser.mjs",
     "check:client": "node tools/check-client.js",
     "test:browser:mobile": "node test-ui/mobile-restoration-browser.mjs",
     "test:ui": "node tools/run-ui-tests.js"
   },
   "dependencies": {
     "@xterm/addon-serialize": "0.15.0-beta.301",
-    "@xterm/addon-unicode11": "0.10.0-beta.301",
-    "@xterm/addon-webgl": "0.20.0-beta.300",
     "@xterm/headless": "6.1.0-beta.303",
-    "@xterm/xterm": "6.1.0-beta.304",
-    "mermaid": "^11.16.0",
     "node-pty": "1.2.0-beta.15",
     "ws": "8.23.0"
   },
@@ -61,10 +48,6 @@
   "repository": {
     "type": "git",
     "url": "git+https://github.com/rustykuntz/clideck.git"
-  },
-  "homepage": "https://clideck.dev/",
-  "bugs": {
-    "url": "https://github.com/rustykuntz/clideck/issues"
   },
   "devDependencies": {
     "@codemirror/commands": "6.11.2",
@@ -78,8 +61,13 @@
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.44.2",
     "@lezer/highlight": "1.2.5",
+    "@xterm/addon-unicode11": "0.10.0-beta.301",
+    "@xterm/addon-webgl": "0.20.0-beta.300",
+    "@xterm/xterm": "6.1.0-beta.304",
     "esbuild": "0.28.2",
-    "playwright-core": "1.61.1"
+    "mermaid": "^11.16.0",
+    "playwright-core": "1.61.1",
+    "style-mod": "4.1.5"
   },
   "clideckUpdatePolicy": "local",
   "clideckUpstreamVersion": "2.7.0"

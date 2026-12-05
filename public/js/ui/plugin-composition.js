@@ -1,4 +1,4 @@
-// A single host-owned terminal composition surface for sandboxed plugin Workers. Plugins provide plain state
+// A single host-owned terminal composition surface for plugin Workers (DOM-isolated, not sandboxed). Plugins provide plain state
 // and draft text; CliDeck owns markup, focus, accessibility, actions, responsive layout and session binding.
 import { store } from "../store.js";
 import { h } from "../util.js";
@@ -54,7 +54,7 @@ function build(record) {
     send.textContent = "Send"; stop.textContent = "Paste"; cancel.textContent = "Close";
   }
   controls.append(cancel, stop, send); shell.append(signal, content, controls);
-  record.elements = { shell, title, state, draft, hint, stop, send }; paint(record);
+  record.elements = { shell, title, state, draft, hint, stop, send }; record.builtEditable = record.options.editable; paint(record);
   ((document.body.classList.contains("mobile-ui") && document.getElementById("mobile-voice-slot")) || document.getElementById("term-panel") || document.body).appendChild(shell);
 }
 function paint(record) {
@@ -76,6 +76,15 @@ function fire(type, reason) {
   if (!current) return;
   try { current.onAction({ type, draft: current.options.draft, sessionId: current.sessionId, ...(reason ? { reason } : {}) }); } catch {}
 }
+// The surface is a div for a read-only draft and a textarea for an editable one, so a patch that flips
+// `editable` needs a new surface, not just new text in the old one.
+function refresh(record) {
+  if (record.elements && record.builtEditable !== record.options.editable) {
+    const hadFocus = record.elements.shell.contains(document.activeElement);
+    record.elements.shell.remove(); build(record);
+    if (hadFocus) focusComposition();
+  } else paint(record);
+}
 function closeRecord(record, reason) {
   if (!record || current !== record) return false;
   current = null; record.elements.shell.remove();
@@ -90,7 +99,6 @@ function initialize() {
     const session = store.sessions.get(id);
     if (!session || session.live === false) closeRecord(current, "session-ended");
   });
-  store.on("reset", () => { if (current) closeRecord(current, "session-changed"); });
 }
 
 export function openPluginComposition(pluginId, options, onAction) {
@@ -99,13 +107,13 @@ export function openPluginComposition(pluginId, options, onAction) {
   if (!session || session.live === false) throw new Error("A live terminal session is required.");
   beforeOpen(pluginId);
   if (current && current.pluginId !== pluginId) throw new Error("Another plugin is already using the terminal composition surface.");
-  if (current) { current.options = clean(options, current.options); current.onAction = typeof onAction === "function" ? onAction : current.onAction; paint(current); showTerminalTab(); return { sessionId: current.sessionId }; }
+  if (current) { current.options = clean(options, current.options); current.onAction = typeof onAction === "function" ? onAction : current.onAction; refresh(current); showTerminalTab(); return { sessionId: current.sessionId }; }
   current = { pluginId, sessionId: session.id, options: clean(options), onAction: typeof onAction === "function" ? onAction : () => {}, elements: null };
   build(current); showTerminalTab(); return { sessionId: current.sessionId };
 }
 export function updatePluginComposition(pluginId, patch) {
   if (!current || current.pluginId !== pluginId) return false;
-  current.options = clean(patch, current.options); paint(current); return true;
+  current.options = clean(patch, current.options); refresh(current); return true;
 }
 export function closePluginComposition(pluginId) { return !current || (pluginId && current.pluginId !== pluginId) ? false : closeRecord(current); }
 export function pluginCompositionState() { return current ? { pluginId: current.pluginId, sessionId: current.sessionId, state: current.options.state } : null; }

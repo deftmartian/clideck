@@ -117,7 +117,8 @@ function attachEditing(item, controller, ui, text) {
   const say = (message, tone = "") => { flash = { text: message, tone }; paint(); };
   const refuse = (reason) => { idle = "Read-only \u00b7 " + reason; editButton.disabled = true; flash = null; paint(); };
   host._onDirty = () => {
-    if (dirty()) { flash = null; pinDocument(item); }   // an edit keeps a Files preview tab from being replaced
+    flash = null;                                       // any edit retires a transient note ("Saved", "Keeping your version")
+    if (dirty()) pinDocument(item);                     // an edit keeps a Files preview tab from being replaced
     item.dirty = dirty(); paint(); repaintDock();
   };
 
@@ -133,7 +134,7 @@ function attachEditing(item, controller, ui, text) {
     controller.setText(base.text); item.dirty = false; repaintDock();
   };
   const showBanner = (disk) => {
-    diskChange = disk;
+    diskChange = disk; flash = null;                     // a stuck "Saving…" would sit behind the banner
     banner.replaceChildren();
     const message = h("span"); message.textContent = "This file changed on disk while you were editing.";
     const reload = h("button", "cv-btn", "Reload"); reload.type = "button"; reload.title = "Discard your changes and load the file from disk";
@@ -146,6 +147,31 @@ function attachEditing(item, controller, ui, text) {
       say("Keeping your version · Save overwrites the file", "dirty");
     });
     banner.append(message, reload, keep); banner.hidden = false;
+  };
+
+  // The file was deleted or moved away while its text was open. The text is still here: say so, and offer to put the
+  // file back (an empty file at the same path, then this text saved over it) or to take the text away as a download.
+  const showGone = () => {
+    flash = null; banner.replaceChildren();
+    const message = h("span"); message.textContent = "This file is no longer on disk. Your text is still here.";
+    const recreate = h("button", "cv-btn", "Recreate file"); recreate.type = "button"; recreate.title = "Create the file again at its old path and save your text to it";
+    const download = h("button", "cv-btn", "Download text"); download.type = "button"; download.title = "Save a copy of your text as a download";
+    recreate.addEventListener("click", async () => {
+      const path = String(item.sourcePath || ""), cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+      recreate.disabled = true;
+      try {
+        await api("POST", "/api/files", { sessionId: item.sessionId, action: "create", path: path.slice(0, cut) || "/", name: path.slice(cut + 1), kind: "file" });
+        const disk = await readDisk();
+        base = { revision: disk.revision, eol: base.eol, text: lf(disk.text) };   // the new, empty file is the baseline; the buffer stays unsaved
+        hideBanner(); controller.focus(); await save();
+      } catch (error) { recreate.disabled = false; say(error.message || "Could not recreate the file.", "bad"); }
+    });
+    download.addEventListener("click", () => {
+      const url = URL.createObjectURL(new Blob([controller.text().replace(/\n/g, base.eol)], { type: "text/plain;charset=utf-8" }));
+      const link = h("a"); link.href = url; link.download = (item.name || "file") + ".unsaved.txt";
+      document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+    banner.append(message, recreate, download); banner.hidden = false; paint();
   };
 
   // The engine's view of the file. "Not editable now" arrives as an error with a code.
@@ -188,7 +214,7 @@ function attachEditing(item, controller, ui, text) {
   // Belt and braces: while editing, Ctrl/Cmd+S saves wherever focus is inside the viewer (the editor's own keymap
   // handles it first and marks the event prevented).
   const onSaveKey = (event) => {
-    if (event.defaultPrevented || !editing || !(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== "s") return;
+    if (event.defaultPrevented || !editing || !(event.ctrlKey || event.metaKey) || event.altKey || String(event.key).toLowerCase() !== "s") return;
     event.preventDefault(); save();
   };
   host.addEventListener("keydown", onSaveKey);
@@ -206,9 +232,12 @@ function attachEditing(item, controller, ui, text) {
       base = { ...base, revision: result.revision, text: value };
       hideBanner();
       controller.markSaved(value);   // the disk holds `value`; anything typed during the save stays unsaved
-      item.dirty = dirty(); say("Saved"); repaintDock();
+      item.dirty = dirty();
+      if (dirty()) { flash = null; paint(); } else say("Saved");   // typing during the save leaves unsaved text: say so
+      repaintDock();
     } catch (error) {
-      if (error.code === "conflict") { try { const disk = await readDisk(); if (!disposed) showBanner(disk); } catch (again) { say(again.message, "bad"); } }
+      if (error.code === "not_found") showGone();
+      else if (error.code === "conflict") { try { const disk = await readDisk(); if (!disposed) showBanner(disk); } catch (again) { say(again.message, "bad"); } }
       else { say(error.message || "Could not save.", "bad"); toast({ type: "error", body: "Could not save " + (item.name || "the file") + ": " + (error.message || "unknown error") }); }
     } finally { busy = false; paint(); }
   }

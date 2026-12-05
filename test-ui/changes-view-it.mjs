@@ -2,6 +2,7 @@
 // is a stand-in (the fake DOM cannot run CodeMirror) and the engine is a fetch stub; under test are the decisions: what
 // is requested, what is drawn for each kind of file, what a refresh refetches, and what the toolbar and keys do.
 import { installFakeDom } from "./fakedom.mjs";
+import { waitFor } from './it-harness.mjs';
 installFakeDom();
 globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => "" });
 const { parsePatch, buildPatchBody } = await import("../public/js/fork-diff-ui.js");
@@ -99,7 +100,7 @@ ok("no request carries a free path or revision, only the session, worktree, scop
   ok("the section is marked Updated", q('.chg-file[data-path="a.js"] .chg-updated').hidden === false);
   const quiet = state.requests.length;
   await root._changes.refresh(); await tick(8);
-  ok("an unchanged summary refetches no file", state.requests.slice(quiet).every((r) => r.startsWith("summary")));
+  ok("an unchanged summary refetches no file", state.requests.length > quiet && state.requests.slice(quiet).every((r) => r.startsWith("summary")));
 }
 
 // navigation and keys (focus inside the view only)
@@ -120,9 +121,9 @@ ok("no request carries a free path or revision, only the session, worktree, scop
 {
   const click = (el) => (el._on.click || []).forEach((fn) => fn({ target: el }));
   click(q('[data-mode="split"]'));
-  ok("Split reaches the open merge views and is remembered", controllers.filter((c) => !c.destroyed).every((c) => c.modes.includes("split")) && localStorage.getItem("clideck.changesMode") === "split");
+  ok("Split reaches the open merge views and is remembered", controllers.some((c) => !c.destroyed) && controllers.filter((c) => !c.destroyed).every((c) => c.modes.includes("split")) && localStorage.getItem("clideck.changesMode") === "split");
   click(q(".chg-wrap"));
-  ok("the wrap toggle reaches them too", controllers.filter((c) => !c.destroyed).every((c) => c.wraps.includes(true)));
+  ok("the wrap toggle reaches them too", controllers.some((c) => !c.destroyed) && controllers.filter((c) => !c.destroyed).every((c) => c.wraps.includes(true)));
   const before = state.requests.length;
   state.summary = summaryOf([meta("only.js")], { scope: "branch" }); state.files["only.js"] = text("only.js", "a\n", "b\n");
   const base = q(".chg-base"); base.value = "dev"; (base._on.change || []).forEach((fn) => fn());
@@ -213,7 +214,7 @@ root._dispose();
   };
   controllers.length = 0;
   const many = view.buildChanges({ id: "S" }, { focus: true }); document.body.appendChild(many);
-  await tick(10); await new Promise((resolve) => setTimeout(resolve, 1200)); await tick(20);
+  await tick(10); await waitFor(() => controllers.some((c) => c.options.name === "f3.js") && /f3\.js/.test(many.textContent) && !/Couldn’t load/.test(many.querySelector('.chg-file[data-path="f3.js"]').textContent), { timeout: 8000, label: "the busy file to be retried and loaded" }); await tick(20);
   ok("twelve open sections never have more than three file requests out at once", peak <= 3 && peak >= 2);
   ok("a busy answer is retried until the file loads", controllers.some((c) => c.options.name === "f3.js") && !/Couldn’t load/.test(many.querySelector('.chg-file[data-path="f3.js"]').textContent));
   ok("the view takes focus when the tab opens, so the keys work at once", document.activeElement === many);
@@ -301,7 +302,7 @@ root._dispose();
   ok("the file opened as a diff, not an error card", !lag.querySelector(".chg-retry") && !!lag.querySelector('.chg-file[data-path="lag.js"] .cm-editor'));
   const filesBefore = fileRequests;
   summaryFails = true;                                           // and from here on the summary cannot catch up
-  await lag._changes.refresh(); await new Promise((resolve) => setTimeout(resolve, 600)); await tick(20);
+  await lag._changes.refresh(); await waitFor(() => summaryRequests - summariesBefore >= 3, { timeout: 8000, label: "the lagging summary to be asked for again" }); await tick(20);
   ok("a file newer than a lagging or failing summary is loaded once, not in a loop (" + (fileRequests - filesBefore) + " more file requests)", fileRequests - filesBefore <= 1);
   ok("it asks for a fresh summary instead of reloading the file, and keeps its diff", summaryRequests - summariesBefore >= 3 && !lag.querySelector(".chg-retry") && !!lag.querySelector('.chg-file[data-path="lag.js"] .cm-editor'));
   lag._dispose();
@@ -317,6 +318,24 @@ root._dispose();
   ok("a mode-only change says mode, not +0 −0", /mode/.test(rowText("run.sh")) && !/\+0/.test(rowText("run.sh")));
   ok("an empty file is a card, not an empty editor", /Empty file/.test(kinds.querySelector('.chg-file[data-path="empty.txt"]').textContent));
   kinds._dispose();
+}
+// ── the list reads in its sort order: directory (dimmed) first, then the name, on one line ──
+{
+  const files = [meta("src/a/one.js"), meta("src/b/two.js"), meta("top.js")];
+  globalThis.fetch = async (url) => {
+    const u = new URL(url, "http://x"); const route = u.pathname.split("/").pop();
+    if (route === "info") return { ok: true, status: 200, json: async () => baseInfo() };
+    if (route === "summary") return { ok: true, status: 200, json: async () => summaryOf(files) };
+    const path = u.searchParams.get("path"); return { ok: true, status: 200, json: async () => text(path, "a\n", "b\n", { sig: "s-" + path }) };
+  };
+  const v = view.buildChanges({ id: "S" }); document.body.appendChild(v); await tick(30);
+  const names = [...v.querySelectorAll(".chg-row .chg-name")];
+  const kids = (n) => n.children.map((c) => c.className || c.tag);
+  ok("a row shows the directory before the name, as a dimmed prefix", names[0].children[0].className === "chg-dir" && names[0].children[0].textContent === "src/a/" && names[0].children[1].tag === "b" && names[0].children[1].textContent === "one.js");
+  ok("a row carries the full path as its tooltip, name included", names[0].title === "src/a/one.js" && names[2].title === "top.js");
+  ok("the rows read in path order", names.map((n) => n.textContent).join() === "src/a/one.js,src/b/two.js,top.js");
+  ok("a file in the top directory has no prefix", names[2].children.length === 1 && names[2].children[0].tag === "b");
+  v._dispose();
 }
 const failed = checks.filter(([, pass]) => !pass);
 console.log(failed.length ? `✗ ${failed.length} failed` : `✓ ${checks.length} passed, 0 failed`);

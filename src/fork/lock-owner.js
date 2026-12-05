@@ -35,6 +35,19 @@ function psStartMs(pid) {
   }
 }
 
+// The owner's raw start ticks and the boot id. Neither moves when the wall clock is stepped, unlike `btime`.
+function processIdentity(pid) {
+  if (process.platform !== 'linux' || !Number.isInteger(pid) || pid < 1) return null;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const startTicks = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19]);
+    const bootId = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    return Number.isFinite(startTicks) && bootId ? { bootId, startTicks } : null;
+  } catch {
+    return null;
+  }
+}
+
 // Milliseconds since the epoch at which `pid` started, or null when this platform cannot say.
 function processStartMs(pid) {
   if (!Number.isInteger(pid) || pid < 1) return null;
@@ -42,11 +55,17 @@ function processStartMs(pid) {
 }
 
 // True only when the lock names a live pid that provably started after the lock was written.
-function lockOwnerReplaced(lock, startMs = processStartMs) {
+function lockOwnerReplaced(lock, startMs = processStartMs, identity = processIdentity) {
+  // A lock that recorded the owner's ticks and boot id is compared on those: a clock step cannot fool them.
+  if (lock?.bootId && Number.isFinite(lock.startTicks)) {
+    const now = identity(Number(lock.pid));
+    if (now) return now.bootId !== lock.bootId || now.startTicks !== lock.startTicks;
+  }
+  // Older locks, and platforms without /proc: compare wall-clock start times.
   const written = Date.parse(lock?.startedAt);
   if (!Number.isFinite(written)) return false;
   const started = startMs(Number(lock.pid));
   return started !== null && started > written + TOLERANCE_MS;
 }
 
-module.exports = { TOLERANCE_MS, lockOwnerReplaced, processStartMs };
+module.exports = { TOLERANCE_MS, lockOwnerReplaced, processIdentity, processStartMs };

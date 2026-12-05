@@ -1,4 +1,5 @@
 const { createReadStream, existsSync } = require('fs');
+const { pipeline } = require('stream');
 const { readFile, stat } = require('fs/promises');
 const { dirname, extname, resolve, sep } = require('path');
 
@@ -9,18 +10,27 @@ function offlineHeaders() {
   const guard = require('./network-guard');
   return guard.offline() ? { 'Content-Security-Policy': guard.OFFLINE_CSP } : {};
 }
-const XTERM_JS = require.resolve('@xterm/xterm');
-const MERMAID_JS = resolve(
-  dirname(require.resolve('mermaid/package.json')),
-  'dist/mermaid.min.js',
-);
-const VENDOR_FILES = new Map([
-  ['/vendor/xterm.js', XTERM_JS],
-  ['/vendor/xterm-webgl.js', require.resolve('@xterm/addon-webgl')],
-  ['/vendor/addon-unicode11.js', require.resolve('@xterm/addon-unicode11')],
-  ['/vendor/xterm.css', resolve(dirname(XTERM_JS), '../css/xterm.css')],
-  ['/vendor/mermaid.js', MERMAID_JS],
-]);
+// Fork: the xterm packages are build-time inputs. tools/build-client.js stages them (and the esbuild-built mermaid)
+// under dist/public/vendor, and that staged copy is what an installed package serves. Only a source checkout without
+// a staged build falls back to node_modules, resolved on first use so a production install without them still starts.
+// /vendor/mermaid.js has no node_modules fallback: mermaid's prebuilt bundle embeds its own DOMPurify, so it is only
+// served from the esbuild build, which ships the lockfile's copy.
+let vendorFiles = null;
+function resolveOptional(specifier) { try { return require.resolve(specifier); } catch { return null; } }
+function getVendorFiles() {
+  if (vendorFiles) return vendorFiles;
+  vendorFiles = new Map();
+  const xterm = resolveOptional('@xterm/xterm');
+  const webgl = resolveOptional('@xterm/addon-webgl');
+  const unicode = resolveOptional('@xterm/addon-unicode11');
+  if (xterm) {
+    vendorFiles.set('/vendor/xterm.js', xterm);
+    vendorFiles.set('/vendor/xterm.css', resolve(dirname(xterm), '../css/xterm.css'));
+  }
+  if (webgl) vendorFiles.set('/vendor/xterm-webgl.js', webgl);
+  if (unicode) vendorFiles.set('/vendor/addon-unicode11.js', unicode);
+  return vendorFiles;
+}
 const CONTENT_TYPES = new Map([
   ['.html', 'text/html; charset=utf-8'],
   ['.js', 'text/javascript; charset=utf-8'],
@@ -45,14 +55,15 @@ const CONTENT_TYPES = new Map([
   ['.svg', 'image/svg+xml'],
 ]);
 
-function publicFile(pathname) {
+function publicFile(pathname, root = PUBLIC_DIR) {
   const relativePath = pathname === '/' ? 'index.html' : `.${pathname}`;
-  const filePath = resolve(PUBLIC_DIR, relativePath);
-  if (filePath !== PUBLIC_DIR && !filePath.startsWith(`${PUBLIC_DIR}${sep}`)) return null;
+  const filePath = resolve(root, relativePath);
+  if (filePath !== root && !filePath.startsWith(`${root}${sep}`)) return null;
   return filePath;
 }
 
-async function serveStatic(req, res, { uiVersion } = {}) {
+// publicDir lets a test serve a fixture tree; the engine always serves the staged build or public/.
+async function serveStatic(req, res, { uiVersion, publicDir = PUBLIC_DIR } = {}) {
   let pathname;
   try {
     pathname = decodeURIComponent(new URL(req.url, 'http://localhost').pathname);
@@ -61,8 +72,8 @@ async function serveStatic(req, res, { uiVersion } = {}) {
     return;
   }
 
-  const stagedVendor = VENDOR_FILES.has(pathname) && publicFile(pathname);
-  const filePath = (stagedVendor && existsSync(stagedVendor) ? stagedVendor : VENDOR_FILES.get(pathname)) || publicFile(pathname);
+  const staged = publicFile(pathname, publicDir);
+  const filePath = (staged && existsSync(staged) ? staged : getVendorFiles().get(pathname)) || staged;
   const contentType = filePath && CONTENT_TYPES.get(extname(filePath));
   if (!filePath || !contentType) {
     res.writeHead(404).end();
@@ -70,7 +81,7 @@ async function serveStatic(req, res, { uiVersion } = {}) {
   }
 
   try {
-    const isIndex = filePath === resolve(PUBLIC_DIR, 'index.html');
+    const isIndex = filePath === resolve(publicDir, 'index.html');
     const injectVersion = isIndex && uiVersion;
     const accepted = new Map(String(req.headers['accept-encoding'] || '').toLowerCase().split(',').map(part => {
       const [name, ...params] = part.trim().split(';');
@@ -169,9 +180,8 @@ async function servePluginStatic(req, res, pluginManager) {
       'Content-Length': end - start + 1,
       ...(partial && { 'Content-Range': `bytes ${start}-${end}/${info.size}` }),
     });
-    createReadStream(filePath, { start, end })
-      .on('error', () => res.destroy())
-      .pipe(res);
+    // pipeline closes the file when the client goes away or the read fails; a bare pipe() would leak the descriptor.
+    pipeline(createReadStream(filePath, { start, end }), res, () => {});
   } catch {
     if (!res.headersSent) res.writeHead(404).end();
     else res.destroy();

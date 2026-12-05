@@ -12,6 +12,8 @@ const { AgentSession } = require('../src/session');
 const { getProvider } = require('../src/providers');
 
 function fixture(t) {
+  // The plugin must never reach the network or the real home from a test: HOME is the hermetic root, and fetch throws.
+  t.mock.method(globalThis, 'fetch', () => { throw new Error('google tests never use the network'); });
   const dir = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), 'clideck-google-')));
   const bin = join(dir, 'gog fixture');
   fs.writeFileSync(bin, '#!' + process.execPath + '\n' + String.raw`
@@ -19,7 +21,7 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(process.argv[1]+'.calls', JSON.stringify(args)+'\n');
 const done = (stdout, code = 0, stderr = '') => { process.stdout.write(stdout); process.stderr.write(stderr); process.exitCode = code; };
-if (args.includes('--version')) done('v0.45.0 fixture\n');
+if (args.includes('--version')) done('v0.48.0 fixture\n');
 else if (args.includes('--help')) done('Usage: gog gmail search <query>\n');
 else if (args.includes('credentials')) done(JSON.stringify({clients:[{client:'default'},{client:'clideck'}]}));
 else if (args.includes('services')) done(JSON.stringify({services:[{service:'gmail',user:true,apis:['Gmail API']}]}));

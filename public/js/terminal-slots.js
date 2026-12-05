@@ -1,5 +1,5 @@
 // Side terminal streams (fork, transport slots). The selected session streams through terminal-stream.js on the
-// socket's `main` slot. Up to three more terminals (step 4's side shells) stream at the same time through the side
+// socket's `main` slot. Up to three more terminals (the side shells) stream at the same time through the side
 // slots side1..side3: each has its own subscription, cursor, snapshot and acknowledgements, and every frame for
 // it carries `slot`, so output for one slot can never land in another.
 //
@@ -15,10 +15,9 @@
 //   forgetSize()                     — drop the size it last sent the engine (called when fit() returned false)
 //   onSubscribed(cols, rows, meas)   — called after session.subscribe is actually sent (optional)
 //   closed(reason)                   — the engine refused or dropped the slot (optional)
-import { createTerminalChannel } from "./terminal-channel.js";
+import { createTerminalChannel, PERMANENT_REFUSALS } from "./terminal-channel.js";
 
 export const SIDE_SLOTS = Object.freeze(["side1", "side2", "side3"]);
-const PERMANENT = new Set(["invalid-slot", "slot-conflict", "session-missing"]);
 
 let config = null, supported = false;
 const slots = new Map();               // slot -> instance
@@ -83,14 +82,13 @@ function createInstance(sessionId, slot, sink) {
     resetOutput: () => sink.reset?.(),
     write: (event, isReplay, parsed) => sink.write(event.data, isReplay, parsed),
     onResyncRequired: (event) => {
-      if (PERMANENT.has(event.reason)) { instance.drop(event.reason); return true; }
+      if (PERMANENT_REFUSALS.has(event.reason)) { instance.drop(event.reason); return true; }
       return false;
     },
   });
   instance.subscribe = (opts) => channel.subscribe(opts);
   instance.suspend = () => channel.suspend({ sendUnsubscribe: connected() });
   instance.disconnect = () => channel.disconnect();
-  instance.reset = () => channel.reset();
   instance.release = () => { channel.release(); if (slots.get(slot) === instance) slots.delete(slot); };
   instance.close = () => { if (slots.get(slot) !== instance) return; instance.suspend(); instance.release(); };
   instance.drop = (reason) => { if (slots.get(slot) !== instance) return; instance.release(); try { sink.closed?.(reason); } catch {} };
@@ -108,5 +106,4 @@ export function handleSlotFrame(event) {
 export function resumeSlots() { for (const instance of slots.values()) instance.subscribe(); }
 export function suspendSlots() { for (const instance of slots.values()) instance.suspend(); }
 export function disconnectSlots() { for (const instance of slots.values()) instance.disconnect(); }
-export function resetSlots() { for (const instance of slots.values()) instance.reset(); }
 export function __slotsForTest() { return [...slots.keys()]; }

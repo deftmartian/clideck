@@ -2,6 +2,7 @@
 // Trim & Copy chord, and the unload guard. Fake DOM, Linux platform; a second import covers the Mac fold of Meta.
 import assert from 'node:assert/strict';
 import { installFakeDom } from './fakedom.mjs';
+import { waitFor } from './it-harness.mjs';
 const dom = installFakeDom();
 const written = [];
 Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { platform: 'Linux x86_64', clipboard: { writeText: async (t) => { written.push(t); } } } });
@@ -97,6 +98,20 @@ const term_key = (extra) => { let p = false; const accepted = handler(ev({ preve
   check('Ctrl+C during composition is left alone', () => { assert.equal(term_key({ ctrlKey: true, code: 'KeyC', isComposing: true }).accepted, true); assert.equal(term_key({ ctrlKey: true, code: 'KeyC', keyCode: 229 }).accepted, true); assert.equal(t.sel, 'ime'); });
   t.sel = '';
 }
+{
+  // Plain HTTP on a LAN address has no navigator.clipboard: the copy must still happen (execCommand), and the
+  // selection is cleared only when it did.
+  const clipboard = navigator.clipboard; const execCommand = document.execCommand;
+  let copied = 0, ok = true;
+  navigator.clipboard = undefined; document.execCommand = (cmd) => { if (cmd === 'copy') { copied++; return ok; } return false; };
+  t.sel = 'lan';
+  term_key({ ctrlKey: true, code: 'KeyC', key: 'c', keyCode: 67 }); await tick();
+  check('Ctrl+C copies through the fallback without navigator.clipboard, then clears', () => { assert.equal(copied, 1); assert.equal(t.sel, ''); });
+  ok = false; t.sel = 'kept';
+  const failed = term_key({ ctrlKey: true, code: 'KeyC', key: 'c', keyCode: 67 }); await tick();
+  check('a copy that fails keeps the selection, so a second Ctrl+C is not an interrupt', () => { assert.equal(failed.accepted, false); assert.equal(t.sel, 'kept'); });
+  navigator.clipboard = clipboard; document.execCommand = execCommand; t.sel = '';
+}
 check('Shift+Enter sends the multiline newline, but not during composition', () => {
   const enter = { key: 'Enter', code: 'Enter', shiftKey: true };
   assert.equal(term_key({ ...enter, isComposing: true }).accepted, true); assert.equal(term_key({ ...enter, keyCode: 229 }).accepted, true);
@@ -190,5 +205,8 @@ check('labels are generated from the binding', () => {
     assert.equal(reloads, 1); assert.equal(unload().prevented, false);
     globalThis.location = real;
   });
+  // The reload that does not happen (the user cancelled, the navigation failed) must not leave the page unguarded.
+  await waitFor(() => unload().prevented === true, { timeout: 5000, interval: 25, label: 'the skip flag to clear after its 2 s window' });
+  check('the skip flag clears after 2 s when the reload never happened', () => assert.equal(unload().prevented, true));
 }
 console.log(`${checks}/${checks} passed`);

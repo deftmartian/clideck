@@ -356,3 +356,17 @@ test('Supertonic coarse chunks retain exact displayed source ranges', async () =
     assert.ok(chunks.every(chunk => !/^[\uDC00-\uDFFF]|[\uD800-\uDBFF]$/u.test(chunk.text)));
   }
 });
+
+test('12 AM and 12 PM keep their hour; lowercase may/march and a spaced "m" stay ordinary words', async () => {
+  const { normalizeText } = await import(MODULE);
+  assert.equal(normalizeText('at 12:30 PM', [], 'english'), 'at twelve thirty P M');
+  assert.equal(normalizeText('12:05 am', [], 'english'), 'twelve oh five A M');
+  assert.equal(normalizeText('1:00 PM', [], 'english'), "one o'clock P M");
+  assert.equal(normalizeText('may 20', [], 'english'), 'may twenty');
+  assert.equal(normalizeText('march 4', [], 'english'), 'march four');
+  assert.equal(normalizeText('May 20', [], 'english'), 'May twentieth');
+  assert.equal(normalizeText('may 20th', [], 'english'), 'May twentieth');
+  assert.equal(normalizeText('march 4, 2026', [], 'english'), 'March fourth, twenty twenty six');
+  assert.equal(normalizeText('walk 5 m north', [], 'english'), 'walk five m north');
+  assert.equal(normalizeText('wait 10s and 250 ms later', [], 'english'), 'wait ten seconds and two hundred fifty milliseconds later');
+});

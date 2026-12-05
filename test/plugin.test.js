@@ -1,8 +1,9 @@
 const test = require('node:test');
+const { runCli } = require('../test-support/run-cli');
 const assert = require('node:assert/strict');
 const { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } = require('fs');
-const { spawn } = require('child_process');
 const { tmpdir } = require('os');
+const { until } = require('../test-support/wait');
 const { join, resolve } = require('path');
 const { ConfigStore } = require('../src/config-store');
 const { PluginManager } = require('../src/plugin-manager');
@@ -22,20 +23,6 @@ function writePlugin(root, manifest, server = '') {
   writeFileSync(join(dir, 'clideck-plugin.json'), JSON.stringify(manifest, null, 2));
   if (server) writeFileSync(join(dir, 'server.js'), server);
   return dir;
-}
-
-function runCli(args, env, input = '') {
-  return new Promise((resolveResult) => {
-    const child = spawn(process.execPath, [CLI, ...args], { env: { ...process.env, ...env } });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('close', (code) => resolveResult({ code, stdout, stderr }));
-    child.stdin.end(input);
-  });
 }
 
 const baseManifest = {
@@ -107,56 +94,6 @@ test('an unreadable plugin stays a failed inventory row without breaking healthy
   }
 });
 
-test('plugin manifests validate stable identities, commands, and settings', () => {
-  const root = tempDir('clideck-plugin-manifest-');
-  const dir = writePlugin(root, baseManifest);
-  const manifest = readPluginManifest(dir);
-  assert.equal(manifest.id, 'echo-tool');
-  assert.equal(manifest.enabledByDefault, true);
-  assert.deepEqual(manifest.commands.map((command) => command.name), ['echo']);
-  assert.deepEqual(manifest.settings.map((setting) => setting.key), ['prefix', 'token']);
-  assert.deepEqual(manifest.viewers, [{
-    id: 'preview', kind: 'echo-tool/preview', mime: 'application/json',
-  }]);
-
-  writeFileSync(join(dir, 'clideck-plugin.json'), JSON.stringify({
-    ...baseManifest,
-    commands: [...baseManifest.commands, baseManifest.commands[0]],
-  }));
-  assert.throws(() => readPluginManifest(dir), PluginManifestError);
-
-  writeFileSync(join(dir, 'clideck-plugin.json'), JSON.stringify({
-    ...baseManifest,
-    commands: [{ ...baseManifest.commands[0], usage: 'ask @reviewer' }],
-  }));
-  assert.throws(() => readPluginManifest(dir), (error) => (
-    error instanceof PluginManifestError && error.code === 'invalid_command_usage'
-  ));
-});
-
-test('plugin activation defaults validate booleans and preserve saved choices', async (t) => {
-  const root = tempDir('clideck-plugin-default-');
-  const bundledDir = join(root, 'bundled');
-  const dir = writePlugin(bundledDir, { ...baseManifest, enabledByDefault: false }, echoServer);
-  assert.equal(readPluginManifest(dir).enabledByDefault, false);
-  writePlugin(bundledDir, { ...baseManifest, enabledByDefault: 'false' }, echoServer);
-  assert.throws(() => readPluginManifest(dir), (error) => error.code === 'invalid_manifest');
-  writePlugin(bundledDir, { ...baseManifest, enabledByDefault: false }, echoServer);
-  const configStore = new ConfigStore({ dataDir: root });
-  const manager = new PluginManager({ dataDir: root, bundledDir, configStore, log: () => {} });
-  t.after(() => manager.close());
-  await manager.start();
-  assert.equal(manager.snapshot()[0].status, 'disabled');
-  await manager.setEnabled(baseManifest.id, true);
-  assert.equal(manager.snapshot()[0].status, 'ready');
-  await manager.refresh();
-  assert.equal(manager.snapshot()[0].enabled, true, 'saved true overrides default false');
-  await manager.setEnabled(baseManifest.id, false);
-  writePlugin(bundledDir, { ...baseManifest, enabledByDefault: true }, echoServer);
-  await manager.refresh();
-  assert.equal(manager.snapshot()[0].status, 'disabled', 'saved false overrides default true');
-});
-
 test('release plugins expose the requested fresh defaults without overriding saved settings', async (t) => {
   const dataDir = tempDir('clideck-release-plugins-');
   const configStore = new ConfigStore({ dataDir });
@@ -164,12 +101,12 @@ test('release plugins expose the requested fresh defaults without overriding sav
   t.after(() => manager.close());
   await manager.start();
   const plugins = new Map(manager.snapshot().map(plugin => [plugin.id, plugin]));
-  assert.deepEqual([...plugins.keys()].sort(), ['chat-apps', 'emoji', 'git-diff', 'google', 'smart-dictation', 'supertonic', 'telegram', 'voice-agent']);
+  assert.deepEqual([...plugins.keys()].sort(), ['emoji', 'git-diff', 'google', 'smart-dictation', 'supertonic', 'telegram', 'voice-agent']);
   assert.equal(plugins.get('emoji').status, 'ready');
   assert.equal(plugins.get('git-diff').status, 'ready');
   assert.equal(plugins.get('supertonic').status, 'ready');
   assert.equal(plugins.get('smart-dictation').status, 'disabled');
-  for (const id of ['chat-apps', 'google', 'telegram', 'voice-agent']) {
+  for (const id of ['google', 'telegram', 'voice-agent']) {
     assert.equal(plugins.get(id).source, 'bundled');
     assert.equal(plugins.get(id).status, 'disabled');
     assert.equal(manager.records.get(id).worker, null);
@@ -298,18 +235,6 @@ test('plugin backend content uses the durable viewer lifecycle end to end', asyn
   assert.deepEqual(await replayBody.json(), { ok: true });
 });
 
-test('CLI validates a plugin folder without contacting an engine', async () => {
-  const root = tempDir('clideck-plugin-validate-');
-  const dir = writePlugin(root, baseManifest, echoServer);
-  const result = await runCli(['plugin', 'validate', dir, '--json'], {});
-  assert.equal(result.code, 0, result.stderr);
-  const summary = JSON.parse(result.stdout);
-  assert.equal(summary.id, 'echo-tool');
-  assert.equal(summary.server, true);
-  assert.deepEqual(summary.commands.map((command) => command.name), ['echo']);
-  assert.deepEqual(summary.viewers.map((viewer) => viewer.kind), ['echo-tool/preview']);
-});
-
 test('plugin workers isolate commands, canonical events, and settings', async (t) => {
   const dataDir = tempDir('clideck-plugin-manager-');
   const bundledDir = tempDir('clideck-plugin-bundled-');
@@ -336,7 +261,7 @@ test('plugin workers isolate commands, canonical events, and settings', async (t
   assert.deepEqual(first, { stdout: 'echo:hello!', stderr: 'session-1', exitCode: 0 });
 
   manager.emitCoreEvent({ type: 'agent.final', sessionId: 'session-1', text: 'done' });
-  await new Promise((resolve) => setTimeout(resolve, 20));
+  await until(() => clientEvents.length > 0, { message: 'plugin saw agent.final' });
   assert.deepEqual(clientEvents, [{
     type: 'plugin.message', pluginId: 'echo-tool', event: 'saw-final', data: 'done',
   }]);

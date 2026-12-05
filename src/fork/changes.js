@@ -24,7 +24,9 @@ const { promises: fsp, constants } = require('fs');
 const { spawn } = require('child_process');
 const { join, sep, isAbsolute, dirname, basename } = require('path');
 const git = require('../../plugins/git-diff/git');
+const { requireLocal } = require('./request-guard');
 
+const LISTING_REUSE_MS = 2000;   // how long a file request may reuse the listing a summary just made
 const SCOPES = ['uncommitted', 'staged', 'unstaged', 'branch'];
 const ZERO_OID = /^0+$/;
 const OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
@@ -46,15 +48,6 @@ class ChangesError extends Error {
 }
 
 const hash = (...parts) => crypto.createHash('sha1').update(parts.join('\0')).digest('hex').slice(0, 16);
-
-// ── request checks ─────────────────────────────────────────────────────────────────────────────────────
-// A plain GET carries no Origin, so a DNS-rebound page would pass the shared origin check; require a
-// loopback Host and a same-origin (or navigation-less) fetch.
-function allowed(server, req) {
-  const site = req.headers['sec-fetch-site'];
-  if (!server.allowLocalApi(req) || (site && site !== 'same-origin' && site !== 'none')) return false;
-  return server.allowLocalHost(req);
-}
 
 // ── parsers (pure; exported for the tests) ─────────────────────────────────────────────────────────────
 // `git status --porcelain=v2 -z`: "1 XY sub mH mI mW hH hI path", "2 XY sub mH mI mW hH hI Xscore path" + NUL +
@@ -176,6 +169,17 @@ async function parentInside(root, rel) {
     return parent === base || parent.startsWith(base + sep);
   } catch { return false; }
 }
+// Where an opened file really lives (Linux: the descriptor's link). Where that cannot be read, fall back to the
+// path's realpath, which is the best check available.
+async function handleInside(handle, root, rel) {
+  try {
+    const base = await fsp.realpath(root);
+    let where;
+    try { where = await fsp.readlink(`/proc/self/fd/${handle.fd}`); }
+    catch { if (rel == null) return false; where = await fsp.realpath(join(root, rel)); }
+    return where === base || where.startsWith(base + sep);
+  } catch { return false; }
+}
 async function statWorktree(root, rel) {
   if (!cleanRelative(rel) || !await parentInside(root, rel)) return null;
   try { return await fsp.lstat(join(root, rel)); } catch { return null; }
@@ -192,6 +196,9 @@ async function readWorktree(root, rel, maxBytes) {
   let handle;
   try {
     handle = await fsp.open(abs, OPEN_FLAGS);
+    // A parent directory swapped for a link between the check above and this open: O_NOFOLLOW covers only the last
+    // component, so confirm where the opened file really is.
+    if (!await handleInside(handle, root, rel)) return { missing: true };
     const real = await handle.stat();
     if (!real.isFile()) return { special: true };
     if (real.size > maxBytes) return { size: real.size, oversized: true };
@@ -207,7 +214,8 @@ async function readWorktree(root, rel, maxBytes) {
   } catch { return { missing: true }; }
   finally { if (handle) await handle.close().catch(() => {}); }
 }
-const statSig = (st) => `${Math.floor(st.mtimeMs)}-${st.size}-${st.ino}-${st.mode}`;
+// ctime too: an edit that keeps the size and restores the mtime (touch -r, cp -p) still moves it.
+const statSig = (st) => `${Math.floor(st.mtimeMs)}-${Math.floor(st.ctimeMs)}-${st.size}-${st.ino}-${st.mode}`;
 
 const looksBinary = (data) => data.subarray(0, SNIFF).includes(0);
 function eolOf(text) {
@@ -237,6 +245,8 @@ class Changes {
     this.contexts = new Map();   // cwd -> { at, value }: the worktree list and filter drivers change rarely
     this.inflight = new Map();
     this.listings = new Map();
+    this.recentListings = new Map();
+    this.numstats = new Map();
     this.running = 0;
     this.counts = new Map();     // untracked file signature -> line count (survives between polls)
   }
@@ -321,12 +331,25 @@ class Changes {
   // The complete file list for a scope: raw (what changed and how), numstat (how much), status (staged /
   // unstaged / untracked), plus one lstat per worktree-side file for a content signature.
   // Twelve sections asking for their file at once share one listing instead of each running three git commands.
+  // `maxAge` (ms): a listing this recent may be reused. A summary always reads fresh; the file requests that follow
+  // it (one per section, a few per refresh) reuse it, so a 4,000-file diff is listed once per refresh, not once per
+  // file. A file read from a listing a moment old still reads the worktree live, and its signature then disagrees
+  // with the next summary's, which the client already treats as "reload this file".
+  cachedListing(ctx, scope, baseName, maxAge) {
+    const recent = this.recentListings.get([ctx.root, scope, baseName || ''].join('\0'));
+    return recent && Date.now() - recent.at <= maxAge ? recent.promise : null;
+  }
+
   list(ctx, scope, baseName) {
     const key = [ctx.root, scope, baseName || ''].join('\0');
     let pending = this.listings.get(key);
     if (!pending) {
       pending = this.listNow(ctx, scope, baseName).finally(() => this.listings.delete(key));
       this.listings.set(key, pending);
+      const entry = { at: Date.now(), promise: pending };
+      this.recentListings.set(key, entry);
+      pending.catch(() => { if (this.recentListings.get(key) === entry) this.recentListings.delete(key); });
+      if (this.recentListings.size > 32) this.recentListings.delete(this.recentListings.keys().next().value);
     }
     return pending;
   }
@@ -335,11 +358,13 @@ class Changes {
     const info = await this.scopeInfo(ctx, scope, baseName);
     const spec = diffSpec(scope, info.baseSha, info.committed);
     const statusWith = (mode) => ctx.run(['status', '--porcelain=v2', '-z', `--untracked-files=${mode}`, git.SUBMODULE_ARG], ctx.root);
-    let [raw, numstat, status] = await Promise.all([
+    let [raw, status] = await Promise.all([
       ctx.run(['diff', ...DIFF_FLAGS, '-z', '--raw', '--no-abbrev', ...spec], ctx.root),
-      ctx.run(['diff', ...DIFF_FLAGS, '-z', '--numstat', ...spec], ctx.root),
       statusWith('all'),
     ]);
+    // numstat reads every changed file in full, which is what a 3 s poll pays for on a huge file. Run it only when
+    // the file list or one of the changed files' stat signatures moved since the last listing of this scope.
+    const numstat = await this.numstatFor(ctx, spec, raw, status);
     // Tens of thousands of untracked files (an un-ignored node_modules) overflow git's output buffer. Fall back to
     // one row per untracked directory, then to none, so the tracked changes still open.
     let untrackedMode = 'all';
@@ -400,6 +425,24 @@ class Changes {
     await this.signatures(ctx, files);
     const untrackedDirs = scope !== 'staged' ? marks.dirs.length : 0;
     return { ...info, scope, files, truncated, untracked: { more: untrackedMore, directories: untrackedDirs, unknown: untrackedMode === 'none' && scope !== 'staged' } };
+  }
+
+  async numstatFor(ctx, spec, raw, status) {
+    const run = () => ctx.run(['diff', ...DIFF_FLAGS, '-z', '--numstat', ...spec], ctx.root);
+    if (!raw.ok || !status.ok) return run();
+    const stats = [];
+    for (const record of parseRaw(raw.stdout)) {
+      if (record.letter === 'D') continue;
+      const st = await statWorktree(ctx.root, record.path);
+      stats.push(record.path + ':' + (st ? statSig(st) : 'gone'));
+    }
+    const key = [ctx.root, ...spec].join('\0');
+    const fingerprint = hash(raw.stdout, status.stdout, ...stats);
+    const hit = this.numstats.get(key);
+    if (hit && hit.fingerprint === fingerprint) return hit.result;
+    const result = await run();
+    if (result.ok) { this.numstats.set(key, { fingerprint, result }); if (this.numstats.size > 32) this.numstats.delete(this.numstats.keys().next().value); }
+    return result;
   }
 
   async signatures(ctx, files) {
@@ -492,11 +535,21 @@ class Changes {
     const path = query.get('path') || '';
     return this.run(['file', entry.id, query.get('wt'), scope, base, path, query.get('format')].join('|'), async () => {
       const ctx = await this.context(entry, query.get('wt') || '');
-      const listing = await this.list(ctx, scope, base);
-      const file = listing.files.find((item) => item.path === path);   // the only way a path is accepted
+      const cached = this.cachedListing(ctx, scope, base, LISTING_REUSE_MS);
+      let listing = await (cached || this.list(ctx, scope, base));
+      let file = listing.files.find((item) => item.path === path);   // the only way a path is accepted
+      // A listing reused from a moment ago must still describe this file: if the file is not in it, or its stat
+      // moved since, list again before answering.
+      if (cached && (!file || await this.moved(ctx, file))) { listing = await this.list(ctx, scope, base); file = listing.files.find((item) => item.path === path); }
       if (!file) throw new ChangesError('not_changed', 'That file is not in the changed list.', 404);
       return { ok: true, ...await this.content(ctx, listing, file, query.get('format') === 'patch') };
     });
+  }
+
+  async moved(ctx, file) {
+    if (!file.worktreeSide) return false;
+    const st = await statWorktree(ctx.root, file.path);
+    return file.sig !== hash(`${file.oldOid}>${file.newOid}:${file.oldMode}>${file.newMode}` + ':' + (st ? statSig(st) : 'gone'));
   }
 
   async content(ctx, listing, file, forcePatch = false) {
@@ -565,7 +618,7 @@ const ROUTE = /^\/api\/changes\/(info|summary|file)$/;
 async function handle(server, req, res, pathname, { sendJson }) {
   const match = ROUTE.exec(pathname);
   if (!match || req.method !== 'GET') return false;
-  if (!allowed(server, req)) { sendJson(res, 403, { ok: false, error: 'local_only' }); return true; }
+  if (!requireLocal(server, req, res)) return true;
   res.setHeader('Cache-Control', 'no-store');
   try {
     const query = new URL(req.url, 'http://localhost').searchParams;
@@ -577,4 +630,4 @@ async function handle(server, req, res, pathname, { sendJson }) {
   return true;
 }
 
-module.exports = { handle, Changes, ChangesError, parseStatus, parseRaw, parseCatFile, diffSpec, readWorktree, cleanRelative, LIMITS, SCOPES };
+module.exports = { handleInside, handle, Changes, ChangesError, parseStatus, parseRaw, parseCatFile, diffSpec, readWorktree, statWorktree, cleanRelative, LIMITS, SCOPES };

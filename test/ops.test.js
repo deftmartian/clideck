@@ -37,6 +37,7 @@ test('server lock acquires, updates, and cleans up only its owned lock', () => {
     pid: 111,
     now: () => 'started-now',
     isPidAlive: () => false,
+    identity: () => null,
   });
   try {
     assert.deepEqual(lock.acquire({

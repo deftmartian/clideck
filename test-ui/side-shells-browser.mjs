@@ -1,22 +1,19 @@
 // Browser lane — side shells on real transport slots. The agent terminal and two side shells sit in three groups on
 // one socket (main + two side slots); typing into each lands in that pane only. Then the layout and the shells
 // survive a dropped socket and an engine restart.
+import { browserType, launchBrowser, HeadlessServer, ONBOARDED, assertBundleServed, waitUntil } from './browser-harness.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createRequire } from 'node:module';
-import { chromium, firefox } from 'playwright-core';
-const browserType = process.env.BROWSER === 'firefox' ? firefox : chromium;
-const require = createRequire(import.meta.url);
-const { HeadlessServer } = require(process.env.CLIDECK_PACKAGE_ROOT ? join(process.env.CLIDECK_PACKAGE_ROOT, 'src/server') : '../src/server');
 const dir = mkdtempSync(join(tmpdir(), 'clideck-side-shells-'));
-const settle = (ms = 500) => new Promise((resolve) => setTimeout(resolve, ms));
+const settle = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 let server = new HeadlessServer({ port: 0, dataDir: dir, cwd: dir, requireProtocol: true });
 let browser;
 try {
-  server.configStore.update({ onboarding: { completed: true, seenTips: ['about-me', 'guided-tour'] } });
+  server.configStore.update(ONBOARDED);
   const { httpUrl } = await server.listen();
+  await assertBundleServed(httpUrl);
   const port = server.port;
   // The agent echoes what it receives, marked, so its pane is recognisable.
   const fixture = "process.stdin.setRawMode(true);process.stdin.resume();process.stdout.write('AGENT READY\\r\\n');process.stdin.on('data',d=>process.stdout.write('AGENT<'+d+'>'))";
@@ -26,20 +23,22 @@ try {
   const write = agent.terminal.write.bind(agent.terminal);
   agent.terminal.write = (data) => { agentInput.push(data); write(data); };
 
-  browser = await browserType.launch({ headless: true, ...(browserType === chromium ? { args: ['--no-sandbox'] } : {}) });
+  browser = await launchBrowser();
   const page = await browser.newPage({ viewport: { width: 1500, height: 900 } });
+  // The tab groups' width cap counts the Files dock; these lanes are about groups, so the dock starts collapsed.
+  await page.addInitScript(() => { try { localStorage.setItem('clideck.filesDock.open', '0'); } catch { /* a sandboxed preview frame has no storage */ } });
   const errors = []; page.on('pageerror', (error) => errors.push(error.message));
   let sockets = 0; page.on('websocket', () => { sockets++; });
   await page.goto(httpUrl);
   await page.locator('#conn-text').filter({ hasText: 'live' }).waitFor();
   await page.locator(`.row[data-id="${agent.id}"]`).click();
   await page.waitForFunction(() => document.querySelector('#term-panel .xterm-screen'));
-  await settle();
 
   const layout = () => page.evaluate(() => [...document.querySelectorAll('#pane-body > .cd-group-strip')].map((s) => [...s.querySelectorAll('.cd-tab')].map((t) => t.textContent.trim()).join(',')).join(' | '));
   const tab = (name) => page.locator('.cd-tab', { hasText: name });
   const menu = async (name, row) => { await tab(name).first().click({ button: 'right' }); await page.getByRole('menuitem', { name: row, exact: true }).click(); };
   const paneText = (label) => page.evaluate((l) => document.querySelector(`.side-term[aria-label="${l}"] .xterm-rows`)?.textContent || '', label);
+  const focusedPane = (label) => page.evaluate((l) => document.activeElement?.closest('.side-term')?.getAttribute('aria-label') === l, label);
   const typeInto = async (label, text) => {
     const box = await page.locator(`.side-term[aria-label="${label}"] .xterm-screen`).boundingBox();
     await page.mouse.click(box.x + 30, box.y + 10);
@@ -47,6 +46,10 @@ try {
     await page.keyboard.press('Enter');
   };
   const waitText = (label, text) => page.waitForFunction(([l, t]) => (document.querySelector(`.side-term[aria-label="${l}"] .xterm-rows`)?.textContent || '').includes(t), [label, text], { timeout: 10000 });
+  const hasText = async (label, text) => (await paneText(label)).includes(text);
+  // Right after a reconnect the page re-attaches and re-focuses its terminals for a moment, and keys typed in that
+  // window are lost. The command is idempotent, so send it again until its output is observed.
+  const typeUntilSeen = (label, text, expected) => waitUntil(async () => { await typeInto(label, text); return hasText(label, expected) || (await page.waitForFunction(([l, t]) => (document.querySelector(`.side-term[aria-label="${l}"] .xterm-rows`)?.textContent || '').includes(t), [label, expected], { timeout: 1500 }).then(() => true, () => false)); }, { timeout: 15000, interval: 50, label: `${expected} in ${label}` });
 
   // A session with nothing open beside its terminal has no tab strip, so the header button is the visible way in.
   assert.equal(await page.locator('#pane-tabs').isHidden(), true, 'a bare session shows no tab strip');
@@ -73,9 +76,11 @@ try {
   assert.equal(await layout(), 'Terminal | Shell 1 | Shell 2');
   const rowIds = await page.evaluate(() => [...document.querySelectorAll('#list .row')].map((r) => r.dataset.id));
   assert.deepEqual(rowIds, [agent.id], 'side shells are not sidebar sessions');
-  await settle(800);
   const socket = [...server.forkTransport.clients][0];
-  const slots = server.forkTransport.stream._slotsOf(socket).map((state) => [state.slot, state.sessionId]).filter(([, id]) => id);
+  const slotsNow2 = (ws) => server.forkTransport.stream._slotsOf(ws).map((state) => [state.slot, state.sessionId]).filter(([, id]) => id);
+  const slotsNow = () => slotsNow2(socket);
+  await waitUntil(() => slotsNow().length === 3, { label: 'three subscribed slots on the one socket' });
+  const slots = slotsNow();
   const shells = server.persistence.list().filter((entry) => entry.sideOf === agent.id);
   assert.equal(shells.length, 2);
   assert.deepEqual(new Set(slots.map(([, id]) => id)), new Set([agent.id, ...shells.map((entry) => entry.id)]), 'main plus two side slots on one socket');
@@ -91,8 +96,7 @@ try {
   await page.mouse.click(termBox.x + 30, termBox.y + 10);
   const before = agentInput.length;
   await page.keyboard.type('agent-only');
-  const deadline = Date.now() + 3000;
-  while (!agentInput.slice(before).join('').includes('agent-only') && Date.now() < deadline) await settle(25);
+  await waitUntil(() => agentInput.slice(before).join('').includes('agent-only'), { timeout: 3000, label: 'the agent terminal to receive its keys' });
   assert.ok(agentInput.slice(before).join('').includes('agent-only'), 'the agent terminal gets its own keys');
   assert.ok(!agentInput.join('').includes('one-$') && !agentInput.join('').includes('two-$'), 'keys typed in side shells never reach the agent');
   assert.ok(!(await paneText('Shell 1')).includes('AGENT<') && !(await paneText('Shell 2')).includes('AGENT<'), 'agent output never lands in a side shell');
@@ -116,8 +120,7 @@ try {
   for (const name of ['Shell 4', 'Shell 3']) { await tab(name).first().locator('.cd-tab-x').click(); await tab(name).waitFor({ state: 'detached' }); }
   page.off('dialog', accept);
   await page.waitForFunction(() => document.getElementById('th-side-shell')?.getAttribute('aria-disabled') === 'false', {}, { timeout: 5000 });
-  const closeDeadline = Date.now() + 5000;
-  while (server.persistence.list().filter((entry) => entry.sideOf === agent.id).length !== 2 && Date.now() < closeDeadline) await settle(50);
+  await waitUntil(() => server.persistence.list().filter((entry) => entry.sideOf === agent.id).length === 2, { label: 'the engine to close both shells' });
   assert.equal(server.persistence.list().filter((entry) => entry.sideOf === agent.id).length, 2, 'the engine closed both');
   assert.equal(await layout(), 'Terminal | Shell 1 | Shell 2');
 
@@ -130,7 +133,7 @@ try {
     for (const type of ['dragenter', 'dragover', 'drop']) body.dispatchEvent(new DragEvent(type, at));
   });
   await page.locator('.toast', { hasText: 'Not attached' }).waitFor({ timeout: 3000 });
-  await settle(400);
+  await settle(400);   // a negative check: give a request the page should NOT send time to appear
   page.off('request', onRequest);
   assert.deepEqual(posts, [], 'nothing was uploaded or staged for the agent');
   assert.equal(await page.locator('#drop-zone.show, .drop-zone.show').count(), 0, 'the drop veil is gone');
@@ -138,14 +141,14 @@ try {
   // A dropped socket: every slot resumes, and the shells keep working.
   const socketsBefore = sockets;
   for (const client of server.clients) client.close();
-  const reconnectDeadline = Date.now() + 15000;
-  while (sockets === socketsBefore && Date.now() < reconnectDeadline) await settle(50);
+  await waitUntil(() => sockets > socketsBefore, { timeout: 15000, label: 'the client to open a new socket after the drop' });
   assert.ok(sockets > socketsBefore, 'client opened a new socket after drop');
   await page.locator('#conn-text').filter({ hasText: 'live' }).waitFor({ timeout: 15000 });
-  await settle(800);
+  await waitUntil(() => { const fresh = [...server.forkTransport.clients].at(-1); return fresh && fresh !== socket && server.forkTransport.stream._slotsOf(fresh).filter((state) => state.sessionId && state.phase === 'streaming').length === 3; }, { label: 'all three slots to be streaming again on the new socket' });
+  await waitUntil(async () => (await layout()) === 'Terminal | Shell 1 | Shell 2', { label: 'the layout to survive the reconnect' });
   assert.equal(await layout(), 'Terminal | Shell 1 | Shell 2', 'a reconnect keeps the layout');
-  await typeInto('Shell 1', 'echo again-$((6*7))');
-  await waitText('Shell 1', 'again-42');
+  await waitText('Shell 1', 'one-42');   // the replayed history proves the pane is attached again before anything is typed
+  await typeUntilSeen('Shell 1', 'echo again-$((6*7))', 'again-42');
 
   // An engine restart on the same port: side shells resume with their owner and land back in their tabs.
   const socketsBeforeRestart = sockets;
@@ -153,15 +156,13 @@ try {
   server = new HeadlessServer({ port, dataDir: dir, cwd: dir, requireProtocol: true });
   await server.listen();
   const resumed = server.resumeShellsOnStart();
-  assert.ok(shells.every((entry) => resumed.includes(entry.id)), 'both side shells resume');
-  const restartDeadline = Date.now() + 15000;
-  while (sockets === socketsBeforeRestart && Date.now() < restartDeadline) await settle(100);
+  assert.ok(shells.length === 2 && shells.every((entry) => resumed.includes(entry.id)), 'both side shells resume');
+  await waitUntil(() => sockets > socketsBeforeRestart, { timeout: 15000, label: 'the client to reconnect after the engine restart' });
   assert.ok(sockets > socketsBeforeRestart, 'client reconnected after engine restart');
   await page.locator('#conn-text').filter({ hasText: 'live' }).waitFor({ timeout: 20000 });
   await page.waitForFunction(() => !document.querySelector('.side-term-paused') && document.querySelectorAll('#pane-body > .cd-group-strip').length === 3, {}, { timeout: 15000 });
   assert.equal(await layout(), 'Terminal | Shell 1 | Shell 2', 'the layout survives an engine restart');
-  await typeInto('Shell 2', 'echo back-$((9*9))');
-  await waitText('Shell 2', 'back-81');
+  await typeUntilSeen('Shell 2', 'echo back-$((9*9))', 'back-81');
 
   // The agent comes back dormant after an engine restart: no way in offers a side shell for it.
   assert.equal(await page.locator('#th-side-shell').isHidden(), true, 'a dormant session has no header button');

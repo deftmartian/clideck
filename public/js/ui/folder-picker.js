@@ -6,6 +6,7 @@
 import { store } from "../store.js";
 import { listDir, makeDir } from "../ws.js";
 import { h } from "../util.js";
+import { dialogA11y } from "../fork-a11y.js";   // fork
 
 const FOLDER = '<svg class="fp-ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
 const UP = '<svg class="fp-ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V6M5 12l7-7 7 7"/></svg>';
@@ -31,9 +32,11 @@ function parentOf(p) {
 let overlay = null, els = null;
 let onSelectCb = null, onCloseCb = null, offList = null, offMkdir = null;
 let currentPath = null, lastRequested = null, newRow = null, mkErrT = null;
+let releaseDialog = null;
 let showHidden = false;             // session-local (v1: module-level, not persisted)
 let lastBrowsed = null;             // remembered across opens this session
 
+export function isFolderPickerOpen() { return !!overlay; }   // fork: Settings leaves Escape to a picker opened over it
 export function openFolderPicker(startPath, onSelect, onClose) {
   if (overlay) close();
   onSelectCb = onSelect || null; onCloseCb = onClose || null;
@@ -69,6 +72,7 @@ function build() {
   overlay.addEventListener("mousedown", (e) => { e.stopPropagation(); if (e.target === overlay) close(); });
   overlay.addEventListener("click", (e) => e.stopPropagation());
   document.body.appendChild(overlay);
+  releaseDialog = dialogA11y(overlay, modal, "Choose a folder");
   els = { path, listing, hidden, select };
 }
 
@@ -155,6 +159,8 @@ function onMkdir(res) {
 }
 
 function onKey(e) {
+  // The new-folder field owns its own Escape, Enter and arrows; this capture listener runs first.
+  if (e.target && e.target.closest && e.target.closest(".fp-newrow")) return;
   if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); return; }
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     const rows = [...els.listing.querySelectorAll(".fp-row")];
@@ -180,6 +186,7 @@ function close() {
   const node = overlay;
   overlay = null; els = null; newRow = null;
   currentPath = null; lastRequested = null;
+  if (releaseDialog) { releaseDialog(); releaseDialog = null; }
   node.classList.remove("show");                                  // animate out to match the other modals
   setTimeout(() => { node.remove(); if (!overlay) document.body.classList.remove("cd-modal-open"); }, 180);
   const cb = onCloseCb; onSelectCb = onCloseCb = null;

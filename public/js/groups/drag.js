@@ -4,7 +4,8 @@
 // it) or a body's outer quarter (a new group on that side). Nothing moves while dragging, so previews do not
 // reload and the PTY resizes once, on drop. Off on phones, narrow panes, merged displays and touch.
 import { h } from "../util.js";
-import { TERMINAL_TAB, MAX_GROUPS, tabCount, attached } from "./model.js";
+import { trackPointer } from "./pointer.js";
+import { TERMINAL_TAB, MAX_GROUPS, tabCount, attached, shownGroup } from "./model.js";
 
 const EDGE_MAX_PX = 160;
 const TERM_DRAG_PX = 4;
@@ -124,10 +125,14 @@ export function createCrossDragController(ctx) {
     if (t.kind === "strip" && t.noop) return;
     const entry = drag.entry;
     const from = drag.id === TERMINAL_TAB ? entry.termGroup : (entry.items.find((it) => it.id === drag.id) || {}).group;
-    if (t.kind === "body" && t.group === from) return;            // its own body: nothing would change
-    if (t.kind === "edge") ctx.moveTab(drag.entry, drag.id, { newAt: t.newAt, splitOf: t.group });
-    else if (t.kind === "body") ctx.moveTab(drag.entry, drag.id, t.group, drag.id === TERMINAL_TAB ? {} : { before: null });
-    else ctx.moveTab(drag.entry, drag.id, t.group, drag.id === TERMINAL_TAB ? {} : { before: t.before });
+    // `t.group` is a DISPLAY column; on a narrow window the last column merges several model groups, and the
+    // drop lands in the one that column is showing.
+    const column = ctx.view()[t.group];
+    const group = column ? shownGroup(entry, column.groups) : t.group;
+    if (t.kind === "body" && group === from) return;              // its own body: nothing would change
+    if (t.kind === "edge") ctx.moveTab(drag.entry, drag.id, { newAt: t.newAt, splitOf: group });
+    else if (t.kind === "body") ctx.moveTab(drag.entry, drag.id, group, drag.id === TERMINAL_TAB ? {} : { before: null });
+    else ctx.moveTab(drag.entry, drag.id, group, drag.id === TERMINAL_TAB ? {} : { before: t.before });
   }
 
   function beginCrossDrag({ id, tab, pointerId, x, y, pointerType }) {
@@ -141,10 +146,8 @@ export function createCrossDragController(ctx) {
     document.body?.classList?.add("cd-tab-dragging");
     tab.classList.add("cd-tab-moving");
     xd = { entry, id: key, tab, pointerId, overlay, target: null, marked: [] };
-    let lastMove = null;
     const move = (e) => {
-      if (e === lastMove || e.pointerId !== pointerId) return;
-      lastMove = e;
+      if (e.pointerId !== pointerId) return;
       if (!attached(tab)) endCrossDrag(false);
       else updateCrossDrag(e.clientX, e.clientY);
     };
@@ -152,16 +155,7 @@ export function createCrossDragController(ctx) {
     const cancel = (e) => { if (e.pointerId === pointerId) endCrossDrag(false); };
     const key2 = (e) => { if (e.key === "Escape") { e.preventDefault?.(); e.stopPropagation?.(); endCrossDrag(false); } };
     const lost = () => endCrossDrag(false);
-    tab.addEventListener("pointermove", move); tab.addEventListener("pointerup", up); tab.addEventListener("pointercancel", cancel);
-    tab.addEventListener("lostpointercapture", lost);
-    window.addEventListener("pointermove", move, true); window.addEventListener("pointerup", up, true); window.addEventListener("pointercancel", cancel, true);
-    window.addEventListener("blur", lost); window.addEventListener("keydown", key2, true);
-    xd.detach = () => {
-      tab.removeEventListener("pointermove", move); tab.removeEventListener("pointerup", up); tab.removeEventListener("pointercancel", cancel);
-      tab.removeEventListener("lostpointercapture", lost);
-      window.removeEventListener("pointermove", move, true); window.removeEventListener("pointerup", up, true); window.removeEventListener("pointercancel", cancel, true);
-      window.removeEventListener("blur", lost); window.removeEventListener("keydown", key2, true);
-    };
+    xd.detach = trackPointer(tab, { move, up, cancel, lost, key: key2 });
     try { tab.setPointerCapture?.(pointerId); } catch {}
     updateCrossDrag(x, y);
     return true;

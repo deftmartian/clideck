@@ -1,6 +1,8 @@
 const { randomUUID } = require('crypto');
 const { readText } = require('./files');
 const networkGuard = require('./network-guard');
+const { pipeline } = require('stream');
+const { FRAME_ANCESTORS } = require('./fork/request-guard');
 const {
   createReadStream,
   existsSync,
@@ -22,6 +24,12 @@ const {
   resolve,
   sep,
 } = require('path');
+
+// Media types a browser shows without running anything; every other /content response is sandboxed (serveContent).
+const INERT_MIMES = new Set([
+  'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video/mp4', 'video/webm',
+  'application/pdf', 'text/plain', 'application/json', 'text/csv',
+]);
 
 const CONTENT_TYPES = new Map([
   ['.png', { kind: 'image', mime: 'image/png' }],
@@ -166,6 +174,9 @@ async function sniffText(path) {
   }
 }
 
+// Confinement is a convenience, not a security boundary: it keeps `clideck show` inside the session's working folder
+// by resolved path, so a hard link (or anything else the same user can create) to a file outside still reads. The agent
+// already runs as the same user and can read both files directly.
 async function resolveContentPath(cwd, filePath, kind) {
   validateFilePath(filePath);
   let root;
@@ -218,10 +229,6 @@ class ContentStore {
     this.names = new Map();
     this.sessions = new Map();
     if (this.assetsDir) mkdirSync(this.assetsDir, { recursive: true, mode: 0o700 });
-  }
-
-  async add(sessionId, cwd, filePath, kind) {
-    return this.addFile(sessionId, cwd, filePath, kind);
   }
 
   async addFile(sessionId, cwd, filePath, kind) {
@@ -599,16 +606,19 @@ async function serveContent(req, res, content) {
   }
 
   const offline = networkGuard.offline();
+  const inert = INERT_MIMES.has(String(served.mime || '').split(';')[0].trim().toLowerCase());
   const headers = {
     'Accept-Ranges': 'bytes',
     'Content-Type': served.mime,
     'X-Content-Type-Options': 'nosniff',
-    // Keep HTML isolated even when its asset URL is opened directly.
+    // Keep anything that can run script or markup isolated even when its asset URL is opened directly: only
+    // formats a browser renders inertly are served same-origin as they are. A plugin payload may carry any
+    // media type (SVG, XHTML, XML, JavaScript), and those get an opaque origin with scripts but nothing else.
     // Fork: under CLIDECK_OFFLINE, previewed content (agent-written HTML, SVG) may only reach the engine.
-    ...((served.mime === 'text/html' || offline) && { 'Content-Security-Policy': [
-      ...(served.mime === 'text/html' ? ['sandbox allow-scripts'] : []),
-      ...(offline ? [networkGuard.OFFLINE_CSP] : []),
-    ].join('; ') }),
+    'Content-Security-Policy': [
+      ...(inert ? [] : ['sandbox allow-scripts']),
+      ...(offline ? [served.mime === 'application/pdf' ? networkGuard.OFFLINE_PDF_CSP : networkGuard.OFFLINE_CSP] : [FRAME_ANCESTORS]),
+    ].join('; '),
   };
   let range = null;
   if (req.headers.range !== undefined) {
@@ -635,9 +645,8 @@ async function serveContent(req, res, content) {
     res.end(data.subarray(start, end + 1));
     return true;
   }
-  const stream = createReadStream(served.path, { start, end });
-  stream.on('error', () => res.destroy());
-  stream.pipe(res);
+  // pipeline closes the file when the client goes away; a bare pipe() would leave the descriptor open.
+  pipeline(createReadStream(served.path, { start, end }), res, () => {});
   return true;
 }
 

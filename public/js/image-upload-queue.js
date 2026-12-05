@@ -25,8 +25,5 @@ export function createImageUploadQueue(limits, start) {
       return { ok: true };
     },
     remove(job) { const index = waiting.indexOf(job); if (index >= 0) waiting.splice(index,1); },
-    stats() {
-      return { active, waiting: waiting.length };
-    },
   };
 }

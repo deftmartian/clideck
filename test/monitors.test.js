@@ -200,3 +200,21 @@ test('real short command runs in saved cwd; output overflow and timeout kill own
   for (let i = 0; i < 30 && alive; i++) { try { process.kill(pid, 0); await new Promise(r => setTimeout(r, 20)); } catch { alive = false; } }
   assert.equal(alive, false);
 });
+
+test('a saved monitor without failures or deliveryAt still backs off after a failed check, and a bad time stalls nobody', async t => {
+  const f = fixture(t, { run: async () => ({ code: 1, stdout: '', stderr: 'offline' }) });
+  f.manager.add(d); f.manager.add({ ...d, name: 'Other' });
+  const path = join(f.dir, 'monitors.json');
+  const saved = JSON.parse(fs.readFileSync(path, 'utf8'));
+  for (const row of saved.monitors) { delete row.failures; delete row.deliveryAt; }
+  fs.writeFileSync(path, JSON.stringify(saved));
+  await f.manager.close();
+  const restored = new Monitors(f.options); restored.start(); t.after(() => restored.close());
+  assert.deepEqual(restored.rows.map(m => [m.failures, m.deliveryAt]), [[0, 0], [0, 0]]);
+  f.advance(30_000); await restored.tick();
+  assert.equal(restored.rows.some(m => !Number.isFinite(m.nextCheckAt)), false);
+  restored.rows[0].nextCheckAt = NaN;
+  assert.equal(restored.due(restored.rows[0]), Infinity);
+  f.timers.delay = undefined; restored.schedule();
+  assert.equal(Number.isFinite(f.timers.delay), true);
+});

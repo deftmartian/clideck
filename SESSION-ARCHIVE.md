@@ -3,7 +3,8 @@
 Settings → General → Session archive lets you choose a folder and enable recording.
 It is **off by default**. The folder is on the machine running the CliDeck engine,
 not necessarily the computer displaying the browser. This machine-local setting
-is deliberately excluded from workspace backup/restore.
+is deliberately excluded from workspace backup/restore. In this fork, side shells
+(plain shells opened beside an agent) are scratch terminals and are not archived.
 
 Recording starts when enabled. Existing History is not imported. You can enable
 it with agents running; this does not restart, send input to, or change an agent.

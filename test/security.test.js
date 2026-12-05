@@ -173,7 +173,7 @@ test('ask rejects hostile browser origins and allows originless CLI requests', a
     body: JSON.stringify({ target: 'missing', text: 'hello' }),
   });
   assert.equal(hostile.status, 403);
-  assert.equal((await hostile.json()).error, 'origin_forbidden');
+  assert.equal((await hostile.json()).error, 'local_only');
 
   const cli = await fetch(`${address.httpUrl}/ask`, {
     method: 'POST',

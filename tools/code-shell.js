@@ -85,8 +85,11 @@ export const shellMode = {
     if (stream.match(/^\$(?:\{[^}]*\}|[A-Za-z_]\w*|[0-9?@*#!$-])/)) { if (!state.assign) state.expect = false; return "var"; }
     if (stream.match(/^\\$/)) { state.cont = true; return "punct"; }
     if (stream.match(/^\\./)) { if (!state.assign) state.expect = false; return null; }
-    const heredoc = !math && stream.match(/^<<(-?)\s*(?:'([^']*)'|"([^"]*)"|([A-Za-z_]\w*))/);
-    if (heredoc) { state.pending = { tag: heredoc[2] || heredoc[3] || heredoc[4], strip: heredoc[1] === "-" }; return "operator"; }
+    const heredoc = !math && stream.match(/^<<(-?)\s*(?:'([^']*)'|"([^"]*)"|\\?([\w.:@%+,/-]+))/);
+    // The tag may hold `-` or `.` (END-OF), or be backslash-quoted (<<\EOF).
+    if (heredoc) { state.pending = { tag: heredoc[2] ?? heredoc[3] ?? heredoc[4], strip: heredoc[1] === "-" }; return "operator"; }
+    // <(cmd) and >(cmd): process substitution runs a command list, like $( ).
+    if (!math && stream.match(/^[<>]\(/)) { open("cmd"); state.expect = true; return "punct"; }
     if (stream.match(/^&>>?/)) { state.assign = false; return "operator"; }   // &> file: a redirect, not a separator
     if (stream.match(/^(?:\|\||&&|\|&|;;&?|;&|[|&;])/)) {
       state.assign = false; state.wait = null;
@@ -119,7 +122,7 @@ export const shellMode = {
       if (stream.match(/^--?[A-Za-z0-9][\w-]*/)) return "flag";
     }
     if (stream.match(/^\d+(?![\w./-])/)) { if (!state.assign) state.expect = false; return "numeric"; }
-    if (stream.match(/^[A-Za-z_]\w*(?=\+?=)/)) { state.assign = true; return "var"; }   // assignment; leaves `expect` as it was (VAR=x cmd)
+    if (stream.match(/^[A-Za-z_]\w*(?:\[[^\]\s]{0,100}\])?(?=\+?=)/)) { state.assign = true; return "var"; }   // assignment; leaves `expect` as it was (VAR=x cmd)
     const word = stream.match(/^[^\s|&;()<>$"'`\\=#{}[\]]+/);
     if (!word) { stream.next(); return null; }
     const text = word[0];

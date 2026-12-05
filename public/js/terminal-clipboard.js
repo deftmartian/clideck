@@ -45,6 +45,10 @@ export function writeClipboardText(text, {
       return Promise.reject(error);
     }
   }
+  // Known limit: when the Clipboard API exists but refuses (permission, a document that is not focused), the
+  // fallback runs after the rejection, a microtask outside the key/click handler. Browsers that tie execCommand
+  // to the live gesture can then refuse it too, and the caller reports "Copy failed". Plain HTTP, the usual
+  // reason for needing the fallback at all, has no Clipboard API and takes the synchronous branch above.
   return clipboard.writeText(value).catch(() => writeClipboardFallback(value, documentRef));
 }
 

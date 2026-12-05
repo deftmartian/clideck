@@ -13,6 +13,7 @@ export const FIXED_CHORDS = Object.freeze({
   nextGroup: "Ctrl+Alt+Period",
   sideShell: "Ctrl+Alt+Backquote",
   search: "Ctrl+KeyF",
+  files: "Ctrl+Alt+KeyE",
 });
 
 // Defaults for the remappable core bindings. They sit on the Ctrl+Alt layer, off bare function keys, which
@@ -65,6 +66,14 @@ export function onTrimCopyShortcut(fn) { listeners.add(fn); return () => listene
 // program as ^C. Ctrl+Shift+C always copies and is always cancelled (the browser's default is the DevTools
 // element picker); it keeps the selection, like other Linux terminals. Never during IME composition.
 // Returns true when the key was handled and xterm must not process it.
+// Runs `write(text)` (sync or async; a throw, a rejection or a `false` result is a failed copy) and calls `done`
+// after a successful one.
+function copy(write, text, done) {
+  let result;
+  try { result = write(text); } catch { return; }
+  if (result && typeof result.then === "function") result.then((ok) => { if (ok !== false && done) done(); }, () => {});
+  else if (result !== false && done) done();
+}
 export function handleCopyKey(e, term, write) {
   if (!e || e.type !== "keydown" || e.isComposing || e.keyCode === 229) return false;
   if (e.code !== "KeyC" || !e.ctrlKey || e.metaKey || e.altKey) return false;
@@ -72,14 +81,16 @@ export function handleCopyKey(e, term, write) {
   if (e.shiftKey) {
     e.preventDefault();
     const text = selected && term.getSelection ? term.getSelection() : "";
-    if (text) write(text);
+    if (text) copy(write, text);
     return true;
   }
   if (!selected) return false;
   e.preventDefault();
   const text = term.getSelection ? term.getSelection() : "";
-  if (text) write(text);
-  if (term.clearSelection) term.clearSelection();
+  // The selection is cleared only once the copy worked: a failed copy must not lose it, or the next Ctrl+C
+  // would reach the program as ^C with nothing on the clipboard.
+  if (text) copy(write, text, () => { if (term.clearSelection) term.clearSelection(); });
+  else if (term.clearSelection) term.clearSelection();
   return true;
 }
 

@@ -264,3 +264,57 @@ test('packaged plugin loads in an isolated engine and secrets stay out of snapsh
   assert.equal(JSON.parse(disabled.stdout).ready, false);
   assert.match(JSON.parse(disabled.stdout).errors[0], /Talk to sessions/);
 });
+
+test('voice-agent uses the root ws dependency, not a vendored copy', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = path.join(__dirname, '../plugin-packages/voice-agent');
+  assert.equal(fs.existsSync(path.join(dir, 'vendor')), false);
+  assert.match(fs.readFileSync(path.join(dir, 'openai.js'), 'utf8'), /require\('ws'\)/);
+  assert.equal(require.resolve('ws', { paths: [dir] }), require.resolve('ws'));
+});
+
+test('an uncertain call with no provider ID is cleared by an explicit acknowledgement', async t => {
+  const f = fixture(t, { create: async () => { throw Error('Request timed out'); } });
+  const service = await activate(f.api, f.options);
+  t.after(() => service.close());
+  assert.equal((await f.run('start', [], task)).exitCode, 1);
+  const [call] = JSON.parse((await f.run('status')).stdout).calls;
+  assert.equal(call.state, 'uncertain');
+  assert.equal(JSON.parse((await f.run('stop', [call.id])).stdout).call.state, 'uncertain', 'a plain stop cannot clear it');
+  assert.equal((await f.run('stop', [call.id, '--other'])).exitCode, 1);
+  const cleared = JSON.parse((await f.run('stop', [call.id, '--acknowledge'])).stdout);
+  assert.equal(cleared.call.state, 'failed');
+  assert.equal(f.metrics.hangups.length, 0, 'nothing was hung up: there is no provider call');
+});
+
+test('a full call history drops the oldest finished calls and never an unresolved one', async t => {
+  const f = fixture(t);
+  const finished = (n) => ({ id: `old-${n}`, sessionId: 'two', state: n % 2 ? 'ended' : 'failed', transcript: [], delegations: [], providerId: `p${n}` });
+  f.calls.rows = Array.from({ length: 99 }, (_, n) => finished(n));
+  f.calls.rows.splice(0, 0, { ...finished(500), id: 'unresolved', state: 'uncertain', providerId: '' });
+  assert.equal(f.calls.rows.length, 100);
+  const started = await f.calls.start('one', task);
+  assert.equal(started.state, 'connecting');
+  assert.ok(f.calls.rows.length <= 100);
+  assert.ok(f.calls.rows.some(r => r.id === 'unresolved'), 'the uncertain call is kept');
+  assert.equal(f.calls.rows.some(r => r.id === 'old-0'), false, 'the oldest finished call was dropped');
+  const block = fixture(t);
+  block.calls.rows = Array.from({ length: 100 }, (_, n) => ({ ...finished(n), id: `open-${n}`, sessionId: `s${n}`, state: 'uncertain', providerId: '' }));
+  await assert.rejects(block.calls.start('one', task), /Four calls are already active/);
+});
+
+test('more than 100 calls in one run never fill the history, and acknowledge only clears an uncertain call', async t => {
+  const f = fixture(t);
+  for (let i = 0; i < 105; i++) {
+    const call = await f.calls.start('one', { ...task, requestId: `run-${i}` });
+    await f.calls.stop(f.calls.get(call.id));
+    assert.equal(f.calls.get(call.id).state, 'ended', `call ${i} ended`);
+  }
+  assert.ok(f.calls.rows.length <= 100);
+  assert.equal(f.calls.live.size, 0, 'finished calls keep no live state');
+  const creating = { id: 'creating-1', sessionId: 'two', state: 'creating', transcript: [], delegations: [], providerId: '' };
+  f.calls.rows.push(creating);
+  await f.calls.stop(creating, 'x', { acknowledge: true });
+  assert.equal(creating.state, 'uncertain', 'a call still being created cannot be acknowledged away');
+});

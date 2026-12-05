@@ -3,8 +3,6 @@ import { installFakeDom, installFakeWs } from "./fakedom.mjs";
 const dom = installFakeDom();
 const ws = installFakeWs();
 Object.defineProperty(globalThis, "navigator", { configurable: true, value: { platform: "MacIntel", clipboard: {} } });
-Object.defineProperty(localStorage, "length", { get: () => Object.keys(localStorage._s).length });
-localStorage.key = (i) => Object.keys(localStorage._s)[i] ?? null;
 const { store } = await import("../public/js/store.js");
 const { connectWs } = await import("../public/js/ws.js");
 const { openSettings, isSettingsOpen, openPluginSettings, openSettingsAt } = await import("../public/js/ui/settings.js");
@@ -81,7 +79,7 @@ try {
   ok("the matching saved plugin reply releases Backup", requests.length === beforePluginBackup + 1);
   const opener = q('.backup-actions').querySelectorAll('button')[1]; opener.focus();
   await openRestore(file, async () => {}, opener);
-  ok("everything starts checked", [...document.querySelectorAll('.restore-choice input')].every(n => n.checked));
+  ok("everything starts checked", document.querySelectorAll('.restore-choice input').length > 0 && [...document.querySelectorAll('.restore-choice input')].every(n => n.checked));
   ok("existing items stay selectable and say they are kept", q('.restore-kept').textContent === "Already here — kept" && !q('input[aria-label="Programmer"]').disabled);
   ok("warnings from preview are visible", q('.restore-warning').textContent.includes("/game"));
   change("Settings", false); change("Projects", false);

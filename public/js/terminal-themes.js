@@ -24,7 +24,7 @@ const V2_LIGHT = {
   cyan: "#2f7d8a", brightCyan: "#3a91a0", white: "#4a4d55", brightWhite: "#26282e",
 };
 
-// 15 built-ins ported verbatim from v1 themes.js (colors are READ-ONLY parity).
+// 17 built-ins: the two v2 themes, then 15 ported verbatim from v1 themes.js (colors are READ-ONLY parity).
 const BUILT_IN = [
   { id: "v2-dark", name: "v2 Dark", accent: "#e18063", mode: "dark", theme: V2_DARK },
   { id: "v2-light", name: "v2 Light", accent: "#b3452a", mode: "light", theme: V2_LIGHT },
@@ -60,8 +60,18 @@ function inferMode(bg) {
   const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 < 0.5 ? "dark" : "light";
 }
+// A custom theme's colours are written into style="" attributes by the picker and Settings, so only plain colour
+// values get through: hex, rgb()/rgba()/hsl()/hsla() with numeric arguments, or a bare colour name. Anything
+// else (quotes, semicolons, url(), markup) is dropped here, which covers every consumer at once.
+const SAFE_COLOUR = /^(?:#[\da-f]{3,8}|(?:rgb|hsl)a?\([\d.\s,%/-]+\)|[a-z]{3,24})$/i;
+export const safeColour = (v) => (typeof v === "string" && SAFE_COLOUR.test(v.trim()) ? v.trim() : undefined);
 function normalizeCustom(t) {
-  return { id: t.id, name: t.name || t.id, accent: t.accent || t.theme.cursor || t.theme.foreground || "#888", mode: t.mode === "light" || t.mode === "dark" ? t.mode : inferMode(t.theme.background), theme: t.theme };
+  const theme = {};
+  for (const [key, value] of Object.entries(t.theme)) { const c = safeColour(value); if (c) theme[key] = c; }
+  if (!theme.background) theme.background = V2_DARK.background;
+  if (!theme.foreground) theme.foreground = V2_DARK.foreground;
+  const accent = safeColour(t.accent) || theme.cursor || theme.foreground;
+  return { id: t.id, name: String(t.name || t.id), accent, mode: t.mode === "light" || t.mode === "dark" ? t.mode : inferMode(theme.background), theme };
 }
 
 // Built-ins + valid custom themes (a custom id overrides the matching built-in in place; custom-only appended).

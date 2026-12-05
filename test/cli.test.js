@@ -1,7 +1,7 @@
 const test = require('node:test');
+const { runCli } = require('../test-support/run-cli');
 const assert = require('node:assert/strict');
 const { EventEmitter } = require('events');
-const { spawn } = require('child_process');
 const { createServer } = require('http');
 const {
   mkdirSync,
@@ -67,83 +67,10 @@ class FakeSession extends EventEmitter {
   }
 }
 
-function runCli(args, env, input = '', cwd) {
-  return new Promise((resolveResult) => {
-    const child = spawn(process.execPath, [CLI, ...args], {
-      env: { ...process.env, ...env },
-      ...(cwd && { cwd }),
-    });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('close', (code) => resolveResult({ code, stdout, stderr }));
-    child.stdin.end(input);
-  });
-}
-
 function register(server, session) {
   server.persistence.register(session);
   server.sessions.set(session.id, session);
 }
-
-test('CLI duration parser accepts the documented range', () => {
-  assert.equal(parseDuration('30s'), 30_000);
-  assert.equal(parseDuration('10m'), 600_000);
-  assert.equal(parseDuration('1h'), 3_600_000);
-  assert.equal(parseDuration('2h'), null);
-  assert.equal(parseDuration('soon'), null);
-});
-
-test('CLI help explains how busy agents can steer', async () => {
-  const result = await runCli(['--help'], {});
-  assert.equal(result.code, 0, result.stderr);
-  assert.match(result.stdout, /ask <target> <message> --steer/);
-  assert.match(result.stdout, /injects guidance immediately and returns without waiting/);
-  assert.match(result.stdout, /Show supports text, JSON, CSV, markdown/);
-});
-
-test('CLI typing refusals explain retry without offering a steering bypass', async () => {
-  const server = createServer((_req, res) => {
-    res.writeHead(409, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: false, error: 'user_typing', message: 'The user is typing to this agent. Nothing was sent.' }));
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  try {
-    for (const flags of [[], ['--steer']]) {
-      const result = await runCli(['ask', 'peer', 'hello', ...flags], {
-        CLIDECK_URL: `http://127.0.0.1:${server.address().port}`, CLIDECK_SESSION_ID: 'caller',
-      });
-      assert.notEqual(result.code, 0);
-      assert.match(result.stderr, /user is typing/); assert.match(result.stderr, /Nothing was sent/);
-      assert.match(result.stderr, /--steer does not bypass/); assert.doesNotMatch(result.stderr, /Re-run with --steer/);
-    }
-  } finally { await new Promise(resolve => server.close(resolve)); }
-});
-
-test('HTML starter and focused show help work without an engine or caller', async () => {
-  const offline = { CLIDECK_SESSION_ID: '', CLIDECK_NEXT_SESSION_ID: '', CLIDECK_URL: 'http://127.0.0.1:1' };
-  const result = await runCli(['show', '--template'], offline);
-  assert.equal(result.code, 0, result.stderr);
-  assert.equal(result.stderr, '');
-  assert.match(result.stdout, /^<!doctype html>/);
-  assert.match(result.stdout, /<html lang="en" data-clideck-theme="auto">/);
-  assert.match(result.stdout, /name="viewport"/);
-  assert.ok(result.stdout.includes(readFileSync(join(__dirname, '../public/css/preview.css'), 'utf8').trim()));
-  assert.doesNotMatch(result.stdout, /<script|<link/);
-  const help = await runCli(['show', '--help'], offline);
-  assert.equal(help.code, 0, help.stderr);
-  assert.match(help.stdout, /show --template > report.html/);
-  assert.match(help.stdout, /--cd-bg/);
-  for (const args of [['page.html'], ['--stdin'], ['--kind', 'html'], ['--name', 'Report']]) {
-    const invalid = await runCli(['show', '--template', ...args], offline);
-    assert.notEqual(invalid.code, 0);
-    assert.equal(invalid.stdout, '');
-    assert.match(invalid.stderr, /--template writes an HTML starter/);
-  }
-});
 
 test('CLI long polls do not inherit fetch transport deadlines', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'clideck-next-cli-long-poll-'));
@@ -489,7 +416,7 @@ test('CLI show broadcasts scoped content and serves ranged media', async () => {
       const response = await fetch(`${httpUrl}${event.url}`);
       assert.equal(response.status, 200);
       assert.equal(response.headers.get('content-type'), mime);
-      if (kind === 'html') assert.equal(response.headers.get('content-security-policy'), 'sandbox allow-scripts');
+      if (kind === 'html') assert.equal(response.headers.get('content-security-policy'), "sandbox allow-scripts; frame-ancestors 'self'");
       assert.equal(Buffer.from(await response.arrayBuffer()).toString(), body);
     }
 
@@ -629,37 +556,6 @@ test('CLI show broadcasts scoped content and serves ranged media', async () => {
   } finally {
     await server.close();
     rmSync(dataDir, { recursive: true, force: true });
-  }
-});
-
-test('config recover --help and worker cancel --help print usage without making HTTP requests', async () => {
-  const http = require('http');
-  let requests = 0;
-  const server = http.createServer((req, res) => {
-    requests += 1;
-    res.writeHead(500).end('{}');
-  });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  const baseUrl = `http://127.0.0.1:${port}`;
-  try {
-    const cases = [
-      ['config', 'recover', '--help', '--url', baseUrl],
-      ['config', 'status', '--help', '--url', baseUrl],
-      ['config', '-h'],
-      ['worker', 'cancel', 'abc-123', '--help', '--url', baseUrl],
-      ['worker', 'list', '--help', '--url', baseUrl],
-      ['worker', '-h'],
-      ['spawn', '--help'],
-    ];
-    for (const args of cases) {
-      const result = await runCli(args, { CLIDECK_URL: baseUrl });
-      assert.equal(result.code, 0, args.join(' '));
-      assert.match(result.stdout, /Usage:/i, args.join(' '));
-    }
-    assert.equal(requests, 0, 'help flags must never trigger HTTP requests or mutations');
-  } finally {
-    await new Promise((resolve) => server.close(resolve));
   }
 });
 

@@ -13,9 +13,9 @@ function transcriptStatus(transcriptPath) {
   if (!path) return null;
   try {
     const stat = statSync(path);
-    return { path, exists: stat.isFile(), modifiedAt: stat.mtime.toISOString(), provesContinuity: false };
+    return { path, exists: stat.isFile(), modifiedAt: stat.mtime.toISOString() };
   } catch {
-    return { path, exists: false, provesContinuity: false };
+    return { path, exists: false };
   }
 }
 

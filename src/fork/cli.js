@@ -25,12 +25,16 @@ function create({ DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseO
         request[key] = args[++i];
       }
     }
+    if (request.noProject && request.project) throw new Error('Use either --project or --no-project, not both.');
+    if (request.preset && request.commandId) throw new Error('Use either --preset or --command-id, not both.');
     request.callerSessionId = requireCaller(env);
     if (!request.prompt) request.prompt = await readStdin(io.stdin);
     const body = await requestJson(url, '/api/session/spawn', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(request), timeoutMs: (request.timeoutMs || DEFAULT_TIMEOUT_MS) + 10_000,
     });
+    // With --wait only the answer goes to stdout, so say where an isolated worker left its changes.
+    if (request.wait && body.worktree) io.stderr.write(`Worktree: ${body.worktree} (branch ${body.branch})\n`);
     io.stdout.write(request.wait ? `${String(body.answer || '').trimEnd()}\n` : `${JSON.stringify(body)}\n`);
   }
 
@@ -49,6 +53,15 @@ function create({ DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseO
     const lines = (body.workers || []).map((worker) => `${oneLine(worker.name || worker.sessionId)} | parent=${worker.parentSessionId} | age=${formatAge(worker.ageMs)} | state=${worker.state} | collection=${worker.collection} | id=${worker.sessionId}`);
     if (!lines.length) lines.push('No workers spawned by this session.');
     lines.push('Hint: collection pending means this engine can still collect the original answer. After a restart, collection is unavailable; open the saved conversation. This list does not stop workers or reuse user sessions.');
+    return lines.join('\n');
+  }
+
+  function formatWorktrees(body, pruned) {
+    const lines = (body.worktrees || []).map((item) => `${item.state} | branch=${item.branch} | ${item.path}\n  ${pruned || item.state !== 'removable' ? '' : 'would be removed by --prune: '}${item.reason}`);
+    if (!lines.length) lines.push('No worker worktrees.');
+    lines.push(pruned
+      ? `Removed ${body.pruned} worktree${body.pruned === 1 ? '' : 's'} and their branches; the others were refused for the reasons above.`
+      : 'Hint: this only lists. A kept worktree is a finished worker\'s checkout for you to review and merge. `clideck worker worktrees --prune` removes only your own removable ones.');
     return lines.join('\n');
   }
 
@@ -88,7 +101,7 @@ function create({ DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseO
   }
 
   async function runWorker(args, env, io) {
-    const workerUsage = 'Usage: clideck worker list [--json] [--url <url>] | clideck worker <status|wait|cancel> <session-id> [--timeout 10m] [--url <url>]';
+    const workerUsage = 'Usage: clideck worker list [--json] [--url <url>] | clideck worker <status|wait|cancel> <session-id> [--timeout 10m] [--url <url>] | clideck worker worktrees [--prune [--all]] [--json] [--url <url>]';
     if (args.includes('--help') || args.includes('-h')) {
       io.stdout.write(`${workerUsage}\n`);
       return;
@@ -106,6 +119,24 @@ function create({ DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseO
         body: JSON.stringify({ action: 'list', callerSessionId: requireCaller(env) }),
       });
       io.stdout.write(options.json ? `${JSON.stringify(body)}\n` : `${formatWorkers(body)}\n`);
+      return;
+    }
+    if (args[0] === 'worktrees') {
+      const prune = args.includes('--prune');
+      const all = args.includes('--all');
+      if (all && !prune) throw new Error('--all only applies to --prune.');
+      const options = parseOptions(args.slice(1).filter((arg) => arg !== '--prune' && arg !== '--all'), env);
+      if (options.help) {
+        io.stdout.write(`${workerUsage}\n`);
+        return;
+      }
+      if (options.positional.length) throw new Error('Unexpected worker arguments');
+      const body = await requestJson(options.url, '/api/session/worker', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'worktrees', prune, all, callerSessionId: requireCaller(env) }),
+      });
+      io.stdout.write(options.json ? `${JSON.stringify(body)}\n` : `${formatWorktrees(body, prune)}\n`);
       return;
     }
     const [action, sessionId, ...rest] = args;

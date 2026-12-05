@@ -9,6 +9,13 @@ const { SessionPersistence } = require('../src/persistence');
 const { ConfigStore } = require('../src/config-store');
 const { createBackup, parseBackup, previewBackup, restoreBackup, MAX_BACKUP_BYTES } = require('../src/backup');
 
+test('a backup session whose resume handle could be read as an option is refused', (t) => {
+  const original = sample(fixture(t));
+  const fx = (handle) => { const b = clone(original); b.sessions = [{ ...clone(original.sessions[0]), resumeHandle: handle }]; return b; };
+  for (const bad of ['--dangerously-skip-permissions', '-x', 'has\nnewline', 'a\u0000b', 7]) assert.throws(() => parseBackup(fx(bad)), /Invalid session in backup/, JSON.stringify(bad));
+  for (const good of ['native-chat', '', 'path with spaces/ok.jsonl']) assert.doesNotThrow(() => parseBackup(fx(good)), JSON.stringify(good));
+});
+
 const project = { id: 'game', name: 'FPS game', path: '/tmp', color: '#abc', collapsed: false };
 const command = { id: 'custom', label: 'Custom agent', icon: '', command: 'example --model small',
   enabled: true, isAgent: true, canResume: true, env: { EXAMPLE: 'value' }, resumeCommand: 'example --resume {{sessionId}}', sessionIdPattern: null };
@@ -223,8 +230,8 @@ test('HTTP backup/restore requires local JSON requests and broadcasts only dorma
   const event = events.find((v) => v.type === 'session.created');
   assert.equal(event.live, false); assert.equal(event.pid, null);
   assert.equal(server.sessions.size, 0);
-  const legacy = await fetch(base + '/api/session/backup');
-  assert.equal((await legacy.json()).format, 'clideck-session-backup');
+  // The old GET download (every session record, resume handles included) is gone; nothing answers it.
+  assert.equal((await fetch(base + '/api/session/backup')).status, 404);
 });
 
 test('config.get acknowledges writes in order with the caller requestId', async (t) => {
