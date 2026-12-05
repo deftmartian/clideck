@@ -605,3 +605,22 @@ test('on a real WebSocket a large control message does not make the next small o
   assert.deepEqual(received, ['transcript.cache', 'status']);
   assert.equal(closeCode, null);
 });
+
+test('typing never applies the size of a subscriber that could not measure its pane', async t => {
+  const f = fixture();
+  t.after(() => f.stream.stop());
+  f.add('a');
+  const owner = new FakeSocket();
+  const unmeasured = new FakeSocket();
+  f.stream.register(owner); f.stream.register(unmeasured);
+  await f.stream.subscribe(owner, { id: 'a', strategy: 'snapshot', claimResize: true, cols: 130, rows: 40 });
+  // The client's fallback 80x24, sent without a claim because the pane was not measured.
+  await f.stream.subscribe(unmeasured, { id: 'a', strategy: 'snapshot', claimResize: false, cols: 80, rows: 24 });
+  f.resizes.length = 0;
+  f.stream.claimResize(unmeasured, 'a', true);   // an input message from that browser
+  assert.deepEqual(f.resizes, [], 'no size to apply');
+  assert.equal(f.stream._resizeOwner('a'), unmeasured);
+  // Once it reports a real size, that size is remembered and applied on the next claim.
+  assert.equal(f.stream.resize(unmeasured, { id: 'a', cols: 90, rows: 30 }), true);
+  assert.deepEqual(f.resizes, [{ id: 'a', cols: 90, rows: 30 }]);
+});

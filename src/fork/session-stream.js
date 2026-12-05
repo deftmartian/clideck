@@ -239,7 +239,9 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     const state = stateFor(ws, slot);
     // A resubscribe of the same session (resync, reconnect of one slot) keeps the PTY size ownership.
     if (!(state.sessionId === id && state.resizeOwner && resizeOwners.get(id) === ws)) releaseResize(ws, state);
-    state.size = { cols, rows };
+    // Only a measured pane (it claims on subscribe) records a size; an unmeasured subscriber sends the client
+    // fallback 80x24, which typing must never apply. The same session keeps what its pane last reported.
+    state.size = claim ? { cols, rows } : (state.sessionId === id ? state.size : null) || null;
     state.sessionId = id;
     state.phase = 'planning';
     state.token = { ws, value: crypto.randomUUID() };
