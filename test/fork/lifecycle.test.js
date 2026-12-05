@@ -312,3 +312,40 @@ test('autosave rewrites only history that changed and drops closed or merely rea
   p.appendHistory('b', '!');
   assert.equal(p.historyTail('b'), 'bravo more!');
 });
+
+const { spawn } = require('node:child_process');
+const { ServerLock } = require('../../src/server-lock');
+const { lockOwnerReplaced, processStartMs } = require('../../src/fork/lock-owner');
+
+test('a stale lock whose pid was reused by another process is taken over', async (t) => {
+  const child = spawn('sleep', ['30'], { stdio: 'ignore' });
+  t.after(() => child.kill('SIGKILL'));
+  await new Promise((resolve) => child.once('spawn', resolve));
+  const started = processStartMs(child.pid);
+  if (started === null) return t.skip('this platform cannot report a process start time');
+  assert.ok(Math.abs(started - Date.now()) < 5000, 'the start time is the real one');
+
+  const dir = mkdtempSync(join(tmpdir(), 'clideck-lock-fork-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const stale = { pid: child.pid, url: 'http://127.0.0.1:1', startedAt: new Date(Date.now() - 3_600_000).toISOString() };
+  require('node:fs').writeFileSync(join(dir, 'server.lock'), JSON.stringify(stale));
+  const lock = new ServerLock({ dataDir: dir });
+  const acquired = lock.acquire({ host: '127.0.0.1', port: 0, url: 'http://127.0.0.1:0' });
+  assert.equal(acquired.ok, true, 'a process that started after the lock cannot own it');
+  lock.release();
+
+  // A genuine owner (it started before it wrote the lock) still blocks a second engine.
+  require('node:fs').writeFileSync(join(dir, 'server.lock'), JSON.stringify({ ...stale, startedAt: new Date().toISOString() }));
+  const second = new ServerLock({ dataDir: dir });
+  assert.equal(second.acquire({ host: '127.0.0.1', port: 0, url: 'http://127.0.0.1:0' }).ok, false);
+});
+
+test('lock ownership is only refuted by a known, later start time', () => {
+  const lock = { pid: 7, startedAt: '2026-01-01T00:00:00.000Z' };
+  const at = (iso) => () => Date.parse(iso);
+  assert.equal(lockOwnerReplaced(lock, at('2026-06-01T00:00:00.000Z')), true);
+  assert.equal(lockOwnerReplaced(lock, at('2025-12-31T23:59:59.000Z')), false);
+  assert.equal(lockOwnerReplaced(lock, at('2026-01-01T00:00:02.000Z')), false, 'within the tolerance');
+  assert.equal(lockOwnerReplaced(lock, () => null), false, 'unknown start time trusts the pid');
+  assert.equal(lockOwnerReplaced({ pid: 7 }, at('2026-06-01T00:00:00.000Z')), false, 'no startedAt, no verdict');
+});
