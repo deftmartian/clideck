@@ -35,10 +35,10 @@
 .toaster { z-index:850; }
 /* The engine banner and the PWA update banner both pin to the top edge, and the engine banner's height varies (it
    wraps on a phone). While the engine banner shows, the update banner and the connection notice move to the bottom
-   edge instead of guessing an offset. */
-body:has(.engine-banner:not([hidden])) #pwa-update-banner { top:auto; bottom:0; padding:10px 10px calc(10px + env(safe-area-inset-bottom)); }
-body:has(.engine-banner:not([hidden])) .connection-status { top:auto; bottom:0; border-top:1px solid var(--border); }
-body:has(.engine-banner:not([hidden])):has(#pwa-update-banner:not([hidden])) .connection-status { bottom:calc(60px + env(safe-area-inset-bottom)); }
+   edge instead of guessing an offset. (No :has(): see trackEngineBanner in fork-init.js.) */
+body.engine-banner-on #pwa-update-banner { top:auto; bottom:0; padding:10px 10px calc(10px + env(safe-area-inset-bottom)); }
+.engine-banner:not([hidden]) ~ .connection-status { top:auto; bottom:0; border-top:1px solid var(--border); }
+#pwa-update-banner:not([hidden]) ~ .engine-banner:not([hidden]) ~ .connection-status { bottom:calc(60px + env(safe-area-inset-bottom)); }
 
 /* ---- Folder picker: dot-folders ---- */
 /* folder-picker.js marks them .is-dot (the global .hidden utility removed rows classed "hidden"). */
