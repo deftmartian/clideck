@@ -1,0 +1,37 @@
+/* CliDeck fork stylesheet. Loaded LAST (public/index.html), so everything here overrides upstream.
+   public/css/app.css is byte-identical to upstream at the merge base: never edit it. Fork additions and fixes to
+   upstream CSS live here, written as overrides, so a rebase never conflicts in app.css.
+   Stacking order (root z-index map): files-recovery 800, toaster 850, tour 900, audio player 910; modals 600-680;
+   .menu 700 and the folder picker 710 (a picker opened from a menu or from Settings sits above both). */
+
+/* Author `display` beats the UA [hidden] rule; one guard keeps every `hidden` attribute honest. */
+[hidden] { display:none !important; }
+
+/* ---- Grok provider tint (upstream has no Grok provider) ---- */
+:root { --pv-grok-a:#483c26; --pv-grok-b:#2b2316; --pv-grok-ink:#ebc98a; }       /* grok amber-gold */
+:root[data-theme="light"] { --pv-grok-a:#f4e3bf; --pv-grok-b:#e8d09f; --pv-grok-ink:#875d16; }
+.avatar.pv-grok, .th-avatar.pv-grok, .pv-opt.pv-grok .mini { background:linear-gradient(150deg,var(--pv-grok-a),var(--pv-grok-b)); color:var(--pv-grok-ink); }
+
+/* ---- Trimmed terminal output: a quiet header pill, with the details in its tooltip ---- */
+.th-trimmed { padding:0 7px; color:var(--faint); cursor:help; }
+.th-trimmed:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+
+/* ---- Desktop rules that used to live in fork-mobile.css ---- */
+#pwa-update-banner{position:fixed;top:0;left:0;right:0;z-index:200;background:var(--surface-2);padding:calc(10px + env(safe-area-inset-top)) 10px 10px;gap:12px}
+#pwa-update-banner:not([hidden]){display:flex}
+#pwa-update-banner button{padding:6px 12px}
+.terminal-draft .pc-draft{display:block;width:100%;min-height:80px;resize:vertical;font:16px var(--sans);background:var(--surface-1);color:var(--text);border:1px solid var(--border);padding:8px}
+.terminal-draft .pc-controls{flex-wrap:wrap}
+.terminal-draft button{min-height:44px;min-width:60px}
+.connection-status{position:fixed;top:48px;left:0;right:0;z-index:190;padding:8px 12px;background:var(--surface-2);color:var(--text);border-top:1px solid var(--border)}
+.connection-status button{margin-left:12px;padding:6px 12px}
+.attachment-tray { display:flex; flex-wrap:wrap; gap:6px; max-height:160px; overflow:auto; padding:6px; }
+.attachment-item { display:flex; align-items:center; gap:8px; min-width:0; max-width:300px; border:1px solid var(--border); border-radius:8px; padding:4px 6px; }
+.attachment-item img { width:40px; height:40px; object-fit:contain; border-radius:4px; }
+.attachment-label { display:flex; flex-direction:column; min-width:0; }
+.attachment-label strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
+.attachment-label small { font-size:11px; opacity:.75; }
+.attachment-item button { flex:none; min-width:36px; min-height:36px; }
+.attachment-item[data-state="error"] { border-color:var(--danger); }
+/* Attach is the one text button in the header; the 30px icon-button width made "Attach" spill over Trim & Copy. */
+#terminal-attach { width:auto; padding:0 8px; font:12px var(--sans); }

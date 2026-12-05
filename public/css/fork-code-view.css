@@ -44,12 +44,10 @@
 .cv-meta .cv-note.dirty { color:var(--working); }
 .cv-meta .cv-note.bad { color:var(--danger); }
 .cv-tools { display:flex; align-items:center; gap:3px; }
-.cv-tools [hidden] { display:none; }
 .cv-edit.on, .cv-wrap.on { color:var(--accent); background:var(--accent-soft); border-color:var(--border); }
 .cv-edit:disabled, .cv-save:disabled { cursor:default; opacity:.4; }
 .cv-banner { flex:0 0 auto; display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 16px; border-bottom:1px solid var(--border);
   background:color-mix(in srgb, var(--working) 14%, var(--surface-1)); color:var(--text); font:500 12.5px var(--sans); }
-.cv-banner[hidden] { display:none; }
 .cv-banner span { margin-right:auto; }
 .cv-btn { padding:3px 10px; border:1px solid var(--border-strong); border-radius:6px; background:var(--surface-3); color:var(--text); font:550 12px var(--sans); cursor:pointer; }
 .cv-btn:hover { background:var(--fill-subtle); }

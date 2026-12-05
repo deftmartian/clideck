@@ -849,7 +849,7 @@ body > .drag-ghost { position:fixed; z-index:500; left:0; top:0; margin:0; point
 .th-last { padding:0 7px; color:var(--faint); }
 .th-last svg { color:var(--faint); flex:0 0 auto; }
 .th-last span { color:var(--dim); font-variant-numeric:tabular-nums; }
-.th-context[hidden], .th-last[hidden], .th-trimmed[hidden] { display:none; }
+.th-context[hidden], .th-last[hidden] { display:none; }
 /* cache likely expired: the clock turns red and explains itself on hover/focus (the card is information, not a control) */
 .th-last { position:relative; transition:color .16s, border-color .16s, background .16s; }
 .th-last-info { display:none; }
@@ -893,9 +893,6 @@ body > .drag-ghost { position:fixed; z-index:500; left:0; top:0; margin:0; point
 }
 
 .term-frame { flex:1; position:relative; min-height:0; background:var(--term-bg); container-type:inline-size; }
-/* Trimmed terminal output is routine for long sessions: a quiet header pill, with the details in its tooltip. */
-.th-trimmed { padding:0 7px; color:var(--faint); cursor:help; }
-.th-trimmed:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 #term { position:absolute; inset:0; padding:16px 18px; }
 #term .xterm { height:100%; }
 #term .xterm-viewport::-webkit-scrollbar { width:9px; }
@@ -1255,7 +1252,6 @@ body > .drag-ghost { position:fixed; z-index:500; left:0; top:0; margin:0; point
   --pv-antigravity-a:#39365c; --pv-antigravity-b:#20283f; --pv-antigravity-ink:#c1c9ff; /* antigravity orbital indigo */
   --pv-codex-a:#28453a;  --pv-codex-b:#182b23;  --pv-codex-ink:#8fd7ab;   /* codex green */
   --pv-gemini-a:#2c3a5e; --pv-gemini-b:#1c2339; --pv-gemini-ink:#a8bef2;  /* Gemini blue */
-  --pv-grok-a:#483c26;   --pv-grok-b:#2b2316;   --pv-grok-ink:#ebc98a;    /* grok amber-gold */
   --pv-opencode-a:#22474a; --pv-opencode-b:#152a2c; --pv-opencode-ink:#88d6d9;  /* opencode teal */
   --pv-pi-a:#412c46;     --pv-pi-b:#281d2c;     --pv-pi-ink:#d9a9de;      /* pi plum-mauve */
   --pv-shell-a:#363a3f;  --pv-shell-b:#212428;  --pv-shell-ink:#c2c8cc;   /* neutral graphite — terminal, hueless: the deliberate non-provider treatment */
@@ -1289,7 +1285,6 @@ body > .drag-ghost { position:fixed; z-index:500; left:0; top:0; margin:0; point
   --pv-antigravity-a:#dddafa; --pv-antigravity-b:#c9d8f4; --pv-antigravity-ink:#51469e; /* antigravity orbital indigo */
   --pv-codex-a:#cde9d4;  --pv-codex-b:#b6ddc0;  --pv-codex-ink:#2c6b3e;   /* codex green */
   --pv-gemini-a:#d5e2f9; --pv-gemini-b:#c1d0f2; --pv-gemini-ink:#2c50ab;  /* Gemini blue */
-  --pv-grok-a:#f4e3bf;   --pv-grok-b:#e8d09f;   --pv-grok-ink:#875d16;    /* grok amber-gold */
   --pv-opencode-a:#c9e8ea; --pv-opencode-b:#b1dddf; --pv-opencode-ink:#1b5e64;  /* opencode teal */
   --pv-pi-a:#eed6f1;     --pv-pi-b:#e1c1e4;     --pv-pi-ink:#7b3d83;      /* pi plum-mauve */
   --pv-shell-a:#e6e8eb;  --pv-shell-b:#d7dade;  --pv-shell-ink:#464b52;   /* neutral graphite — the deliberate non-provider treatment */
@@ -1301,7 +1296,6 @@ body > .drag-ghost { position:fixed; z-index:500; left:0; top:0; margin:0; point
 .avatar.pv-antigravity, .th-avatar.pv-antigravity { background:linear-gradient(150deg,var(--pv-antigravity-a),var(--pv-antigravity-b)); color:var(--pv-antigravity-ink); }
 .avatar.pv-codex, .th-avatar.pv-codex { background:linear-gradient(150deg,var(--pv-codex-a),var(--pv-codex-b)); color:var(--pv-codex-ink); }
 .avatar.pv-gemini, .th-avatar.pv-gemini { background:linear-gradient(150deg,var(--pv-gemini-a),var(--pv-gemini-b)); color:var(--pv-gemini-ink); }
-.avatar.pv-grok, .th-avatar.pv-grok { background:linear-gradient(150deg,var(--pv-grok-a),var(--pv-grok-b)); color:var(--pv-grok-ink); }
 .avatar.pv-opencode, .th-avatar.pv-opencode { background:linear-gradient(150deg,var(--pv-opencode-a),var(--pv-opencode-b)); color:var(--pv-opencode-ink); }
 .avatar.pv-pi, .th-avatar.pv-pi { background:linear-gradient(150deg,var(--pv-pi-a),var(--pv-pi-b)); color:var(--pv-pi-ink); }
 .avatar.pv-shell, .th-avatar.pv-shell { background:linear-gradient(150deg,var(--pv-shell-a),var(--pv-shell-b)); color:var(--pv-shell-ink); }
@@ -1343,7 +1337,6 @@ body > .drag-ghost { position:fixed; z-index:500; left:0; top:0; margin:0; point
 .pv-opt.pv-antigravity .mini { background:linear-gradient(150deg,var(--pv-antigravity-a),var(--pv-antigravity-b)); color:var(--pv-antigravity-ink); }
 .pv-opt.pv-codex .mini { background:linear-gradient(150deg,var(--pv-codex-a),var(--pv-codex-b)); color:var(--pv-codex-ink); }
 .pv-opt.pv-gemini .mini { background:linear-gradient(150deg,var(--pv-gemini-a),var(--pv-gemini-b)); color:var(--pv-gemini-ink); }
-.pv-opt.pv-grok .mini { background:linear-gradient(150deg,var(--pv-grok-a),var(--pv-grok-b)); color:var(--pv-grok-ink); }
 .pv-opt.pv-opencode .mini { background:linear-gradient(150deg,var(--pv-opencode-a),var(--pv-opencode-b)); color:var(--pv-opencode-ink); }
 .pv-opt.pv-pi .mini { background:linear-gradient(150deg,var(--pv-pi-a),var(--pv-pi-b)); color:var(--pv-pi-ink); }
 .pv-opt.pv-shell .mini { background:linear-gradient(150deg,var(--pv-shell-a),var(--pv-shell-b)); color:var(--pv-shell-ink); }
