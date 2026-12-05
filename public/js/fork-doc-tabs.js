@@ -36,7 +36,8 @@ export function openFile(sid, path, { pin = false } = {}) {
   }
   const key = keyOf(sid, name), pending = intents.get(key);
   if (pending && pending.path === path && Date.now() - pending.at < INTENT_MS) { if (pin) pending.preview = false; return true; }
-  intents.set(key, { path, preview: !pin, at: Date.now() });
+  // `retire`: a click replaces the preview tab even if a double-click pins the new document before it arrives.
+  intents.set(key, { path, preview: !pin, retire: !pin, at: Date.now() });
   send({ type: "content.open", sessionId: sid, path, split: true });   // beside Files, so Files stays on screen
   return true;
 }
@@ -53,13 +54,13 @@ export function initDocTabs() {
   onPresent((item, ev) => {
     const key = keyOf(ev.sessionId, ev.name), intent = intents.get(key);
     let mine = null;
-    if (intent && ev.replay !== true && Date.now() - intent.at < INTENT_MS && (!ev.sourcePath || ev.sourcePath.endsWith("/" + ev.name) || ev.sourcePath === intent.path)) {
+    if (intent && ev.replay !== true && ev.reportErrors !== true && Date.now() - intent.at < INTENT_MS) {   // an agent's show is never mine
       mine = intent; intents.delete(key);
     }
     // Set for every document, so a tab swapped in place by an agent's show does not stay a preview.
     item.preview = !!mine && mine.preview;
     item.edit = !!mine && ev.kind === "text";
-    if (!item.preview) return;   // a pinned open leaves the preview tab alone
+    if (!mine || !mine.retire) return;   // a pinned open (Enter, Open) leaves the preview tab alone
     // The new document is placed and drawn by the caller; retire the tab it supersedes just after.
     queueMicrotask(() => {
       for (const other of dockItems(ev.sessionId)) if (other !== item && other.preview && !other.dirty) closeDocument(ev.sessionId, other.id);

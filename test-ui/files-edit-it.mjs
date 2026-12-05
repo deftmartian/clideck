@@ -17,7 +17,7 @@ globalThis.prompt = () => { dialogs.push("prompt"); return null; };
 globalThis.confirm = () => { dialogs.push("confirm"); return false; };
 
 // ── a pretend disk behind /content, the edit routes and /api/files ──
-const files = { "/proj/a.py": "a = 1\n", "/proj/b.py": "b = 1\n", "/proj/c.py": "c = 1\n", "/proj/notes.md": "# Notes\n\nfirst\n", "/proj/hard.py": "h = 1\n", "/proj/mixed.py": "m = 1\r\nm = 2\n" };
+const files = { "/proj/a.py": "a = 1\n", "/proj/b.py": "b = 1\n", "/proj/c.py": "c = 1\n", "/proj/notes.md": "# Notes\n\nfirst\n", "/proj/hard.py": "h = 1\n", "/proj/d.py": "d = 1\n", "/proj/e.py": "e = 1\n", "/proj/mixed.py": "m = 1\r\nm = 2\n" };
 const linkCount = { "/proj/hard.py": 2 };
 const revisions = {};
 const contentPath = {};            // contentId -> path
@@ -139,6 +139,18 @@ const cEditor = editors.at(-1);
 cEditor.type("c = 2\n"); await tick();
 ok("an edit pins the preview tab, which is marked unsaved", itemOf("c.py").preview === false && !!tabOf("c.py").querySelector(".cd-tab-dirty"));
 
+// A double-click is two clicks and a dblclick before the engine answers: it must pin the document, and the
+// click must still have replaced the old preview.
+{
+  row("d.py")._fire("click"); await tick();
+  await serve("/proj/d.py", "text");
+  ok("(setup) d.py is the preview tab", itemOf("d.py").preview === true);
+  row("e.py")._fire("click"); row("e.py")._fire("click"); row("e.py").ondblclick();
+  ok("a double-click on a new file sends one open", opens().filter((m) => m.path === "/proj/e.py").length === 1);
+  await serve("/proj/e.py", "text");
+  ok("the document arrives pinned", itemOf("e.py").preview === false);
+  ok("and the click still replaced the old preview, leaving pinned tabs", !itemOf("d.py") && !!itemOf("c.py") && !!itemOf("b.py"));
+}
 row("notes.md")._fire("click"); await tick();
 await serve("/proj/notes.md", "markdown");
 ok("Markdown opens in Preview (not the editor) in the preview tab", itemOf("notes.md").preview === true && !!document.querySelector(".md-view") && !itemOf("notes.md").edit);
@@ -149,8 +161,9 @@ const aEditor = editors.at(-1);
 ok("Enter opens and pins, and focuses the editor", itemOf("a.py").preview === false && aEditor.focused >= 1);
 ok("opening a pinned tab leaves the Markdown preview tab alone", !!itemOf("notes.md"));
 
+const opensBefore = opens().length;
 row("sub")._fire("click"); await tick();
-ok("a folder click selects only; double-click navigates", opens().length === 5 && !!label("Rename") && requests.filter((r) => r.body?.action === "list").length === 1);
+ok("a folder click selects only; double-click navigates", opens().length === opensBefore && !!label("Rename") && requests.filter((r) => r.body?.action === "list").length === 1);
 row("sub").ondblclick(); await tick();
 ok("double-clicking a folder lists it", requests.filter((r) => r.body?.action === "list").at(-1).body.path === "/proj/sub");
 root.querySelectorAll(".files-row"); // the empty folder
