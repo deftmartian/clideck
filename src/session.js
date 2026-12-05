@@ -9,6 +9,7 @@ const { migrateLegacyHooks } = require('./legacy-hooks');
 const { hasNonemptyFile, waitForNonemptyFile } = require('./transcript-file');
 const { augmentedPath } = require('./custom-command');
 const { nativeProfile } = require('./session-archive');
+const lifecycle = require('./fork/lifecycle');
 
 const BRACKETED_PASTE_START = '\x1b[200~';
 const BRACKETED_PASTE_END = '\x1b[201~';
@@ -103,6 +104,9 @@ class AgentSession extends EventEmitter {
     this.bracketedPasteMode = false;
     this.outputBatchMs = Number(options.outputBatchMs ?? OUTPUT_BATCH_MS);
     this.closeKillTimer = null;
+    this.forceKill = null;
+    this.killGraceMs = Number(options.killGraceMs ?? lifecycle.KILL_GRACE_MS);
+    this.killReapMs = Number(options.killReapMs ?? lifecycle.REAP_WAIT_MS);
     this.launchOptions = options.providerOptions || {};
     this.launchCleanup = () => {};
     this.terminal = null;
@@ -850,6 +854,7 @@ class AgentSession extends EventEmitter {
     }
     try {
       this.terminal.kill();
+      lifecycle.armForceKill(this, this.killGraceMs, this.killReapMs);
     } catch {
       this.handleExit(null, null);
     }
@@ -917,6 +922,7 @@ class AgentSession extends EventEmitter {
     this.activityTimer = null;
     clearTimeout(this.closeKillTimer);
     this.closeKillTimer = null;
+    lifecycle.clearForceKill(this);
     this.stopContextMonitor();
     this.stopContextMonitor = () => {};
     if (!this.restarting) this.finalizeTurn({ reportUnsuccessful: false });

@@ -72,6 +72,7 @@ const { PluginManager } = require('./plugin-manager');
 const { createAgentSessionGuide } = require('./agent-session-guide');
 const { PluginHttp } = require('./plugin-http');
 const { MAX_BACKUP_BYTES, createBackup, previewBackup, restoreBackup } = require('./backup');
+const { SHUTDOWN_WAIT_MS, guardListener, installCrashHandlers, settleWithin } = require('./fork/lifecycle');
 
 const HOOK_ROUTE_RE = /^\/hooks\/([^/]+)\/(start|stop|idle|stop-failure|stop-cancelled|session-start|session-end|menu|context)$/;
 const MAX_SHOW_REQUEST_BYTES = MAX_CONTENT_BYTES * 6 + 16 * 1024;
@@ -155,6 +156,7 @@ class HeadlessServer {
     this.autoSaveMs = Math.max(0, Number(options.autoSaveMs ?? 30_000));
     this.now = options.now || (() => new Date().toISOString());
     this.autoSaveTimer = null;
+    this.shutdownWaitMs = Number(options.shutdownWaitMs ?? SHUTDOWN_WAIT_MS);
     this.serverLock = options.serverLock || null;
     this.sessions = new Map();
     // Persistence and the CLI lock create the directory; capture first use before either does.
@@ -779,7 +781,7 @@ class HeadlessServer {
       }
       this.broadcast(outbound);
     };
-    session.on('event', onEvent);
+    session.on('event', guardListener(onEvent, 'session event'));
     session.on('reply', event => {
       try {
         this.pluginRequests.reply(event);
@@ -793,6 +795,8 @@ class HeadlessServer {
     try {
       session.start(createdFields);
     } catch (error) {
+      // Fork: a throw after the PTY spawned (a session.created listener) must not leave the agent running.
+      if (session.terminal) { session.removeAllListeners('event'); session.killTerminal(); }
       this.forkTransport.detach(session);
       this.sessions.delete(session.id);
       if (register) this.removeSessionState(session.id);
@@ -2218,7 +2222,9 @@ class HeadlessServer {
         const sessions = [...this.sessions.values()];
         const closed = sessions.map((session) => session.waitForClose?.() || Promise.resolve());
         for (const session of sessions) session.close();
-        await Promise.all([...closed, requestsClosed]);
+        // Fork: save before waiting, and never wait on a session for ever (a process can ignore SIGHUP).
+        try { this.persistence.flush(); } catch {}
+        await settleWithin(Promise.all([...closed, requestsClosed]), this.shutdownWaitMs);
         this.forkTransport.stop();
         await this.archive.close();
         await this.pluginManager.close();
@@ -2275,6 +2281,8 @@ function installShutdownHandlers(server, runtime = process) {
   const shutdown = createShutdown(server, (code) => runtime.exit(code));
   runtime.once('SIGINT', shutdown);
   runtime.once('SIGTERM', shutdown);
+  runtime.once('SIGHUP', shutdown);   // fork: a closed terminal must save and stop the sessions, not kill them
+  installCrashHandlers(server, runtime);
   return shutdown;
 }
 
