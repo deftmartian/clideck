@@ -65,7 +65,7 @@ function sessionDefinition(v) {
   requireValid(object(v) && id(v.id) && id(v.provider) && text(v.cwd) && v.cwd.length > 0,
     'Invalid session in backup.');
   const out = { id: v.id, provider: v.provider, cwd: v.cwd };
-  for (const key of ['name', 'resumeHandle', 'transcriptPath', 'commandLabel', 'createdAt', 'lastActive', 'workerWorktree']) {
+  for (const key of ['name', 'resumeHandle', 'transcriptPath', 'commandLabel', 'createdAt', 'lastActive']) {
     if (v[key] !== undefined) {
       requireValid(text(v[key]));
       out[key] = v[key];

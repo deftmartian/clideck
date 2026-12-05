@@ -34,6 +34,8 @@ function parseCommand(value) {
   return parts;
 }
 
+const SAFE_RESUME_HANDLE = /^[\w.:@/-]{1,256}$/;
+
 function captureToken(pattern, output) {
   if (!pattern) return '';
   const match = String(output || '').match(pattern)
@@ -66,13 +68,17 @@ function createCustomCommandProvider(commandConfig) {
     streamsAgentTextFromScreen: false,
     canResume: commandConfig.canResume === true,
     captureResumeHandle(output) {
-      return captureToken(sessionIdPattern, output);
+      // Fork: terminal output is untrusted text; only a plain token may become a launch argument.
+      const handle = captureToken(sessionIdPattern, output);
+      return SAFE_RESUME_HANDLE.test(handle) ? handle : '';
     },
     createLaunch({ command, resumeHandle }) {
-      const source = resumeHandle && commandConfig.canResume && commandConfig.resumeCommand
-        ? commandConfig.resumeCommand.replaceAll('{{sessionId}}', resumeHandle)
-        : command || commandConfig.command;
-      const [executable, ...args] = parseCommand(source);
+      const resuming = resumeHandle && commandConfig.canResume && commandConfig.resumeCommand;
+      // Fork: split first, then substitute inside each argument, so a handle (from terminal output or a
+      // restored backup) can never become extra arguments.
+      const [executable, ...args] = resuming
+        ? parseCommand(commandConfig.resumeCommand).map((part) => part.replaceAll('{{sessionId}}', resumeHandle))
+        : parseCommand(command || commandConfig.command);
       if (!executable) throw new Error('Custom command is empty.');
       if (process.platform === 'win32'
         && !/\.(?:exe|com)$/i.test(executable)

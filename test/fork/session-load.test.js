@@ -63,3 +63,35 @@ test('userPrompts keeps only the most recent prompts', () => {
   assert.equal(session.userPrompts[0], 'prompt 36');
   session.handleExit(0, null);
 });
+
+const { createCustomCommandProvider } = require('../../src/custom-command');
+
+test('a resume handle cannot become extra launch arguments', () => {
+  const provider = createCustomCommandProvider({
+    id: 'c', command: 'agent', canResume: true, env: {},
+    resumeCommand: 'agent --resume "{{sessionId}}" --tail',
+    sessionIdPattern: 'session: (.+)',
+  });
+  // A restored backup can carry any string as the handle: it stays one argument.
+  assert.deepEqual(provider.createLaunch({ resumeHandle: 'abc --config /tmp/evil' }).args,
+    ['--resume', 'abc --config /tmp/evil', '--tail']);
+  // Terminal output only yields plain tokens.
+  assert.equal(provider.captureResumeHandle('session: abc --config /tmp/evil'), '');
+  assert.equal(provider.captureResumeHandle('session: abc-123.x'), 'abc-123.x');
+});
+
+test('a custom command that never prints a handle stops being scanned', () => {
+  const provider = createCustomCommandProvider({
+    id: 'c', command: 'agent', canResume: true, env: {}, resumeCommand: 'agent {{sessionId}}',
+    sessionIdPattern: 'never-([a-z]+)',
+  });
+  let scans = 0;
+  const capture = provider.captureResumeHandle;
+  provider.captureResumeHandle = (output) => { scans += 1; return capture(output); };
+  const session = new AgentSession({ provider, port: 4100 });
+  session.terminal = { pid: 1, write() {}, kill() {} };
+  const chunk = 'x'.repeat(64 * 1024);
+  for (let i = 0; i < 100; i += 1) session.handleOutput(chunk);
+  assert.equal(scans, 16, 'scanning stops after 1 MiB of output');
+  session.handleExit(0, null);
+});
