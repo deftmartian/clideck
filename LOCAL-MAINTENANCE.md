@@ -365,11 +365,30 @@ needs `--interrupt-existing`. Files: `src/fork-workers.js`, `src/fork/cli.js`.
 **Files workspace.** A per-session tab starting at the session cwd, with
 absolute-path navigation (engine user's permissions). Lists cap at 5,000
 entries. Upload, rename, Move, delete (exact name; recursive needs a second
-confirmation; no trash), new file, preview, Insert path, and download
-(`GET /api/files/download`, regular files, no Range). Text editing takes UTF-8
-files up to 1 MiB, keeps CRLF, mode and ownership, rejects stale saves by
-content revision and writes by temp-file replacement. Dirty edits survive
-reconnect. Files: `src/files.js`, `public/js/ui/files.js`.
+confirmation; no trash), new file, Insert path, and download
+(`GET /api/files/download`, regular files, no Range). Files edits nothing
+itself: opening a file is editing it, in a document tab. **Click model** (like
+VS Code's preview tab, `public/js/fork-doc-tabs.js`): a single click selects
+the file and, for a regular non-symlink file up to 5 MiB, opens it in the
+session's one reusable italic preview tab; the next single click replaces it.
+Double-click, Enter, Open, a double-click on the tab, or any edit pins it
+(Enter, Open and double-click also open binaries, large files and symlinks
+through the existing viewers; a symlink is keyed by its target's name, which the
+listing reports as `target`). A folder click selects; double-click or Enter
+navigates. Documents open beside Files (`content.open` carries `split:true`,
+live only, placement only). Text and code files open already editable in the
+code view without taking the keyboard from Files; Markdown opens in Preview
+with Edit one click away (see "Code view and editing"). The preview choice is
+a client-side intent matched when the file's `content.show` arrives (the engine
+keys a document by file name); after a reload every tab is pinned. A single
+click the engine refuses (a small binary) reports in Files' status line, not a
+toast. Delete asks for the exact name in the inline form and a non-empty folder
+asks a second inline question; the recovery window confirms inside itself (no
+`prompt()` or `confirm()` in Files). Rename, move and delete refuse while a tab
+holds unsaved text for the file or folder and close clean tabs afterwards. Saves
+keep CRLF, mode and ownership, reject stale revisions and write by temp-file
+replacement (see "Code view and editing"). Files: `src/files.js`,
+`public/js/ui/files.js`, `public/js/fork-doc-tabs.js`.
 
 **Attachments and clipboard.** Attach, terminal drops and file-only pastes share
 a per-session draft tray (any file type). Two uploads run and eight wait; 32
@@ -527,7 +546,9 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
 `/vendor/code/core.js` by URL, with a test seam (`__setCodeBundleLoader`).
 - *Which files.* `fork-code-view.js` re-registers the core `text` viewer
   (`registerCoreViewer` replaces a kind). A name ending `.txt` or `.log`, and
-  every other kind (JSON, CSV, markdown, diff), keeps its existing viewer. Any
+  every other kind (JSON, CSV, diff), keeps its existing viewer; markdown keeps
+  its rendered viewer but gains an Edit control (below), and a file opened from
+  Files for editing (`item.edit`) uses the code view even for `.txt`/`.log`. Any
   other name loads the bundle and uses the code view when
   `LanguageDescription.matchFilename` knows it, so `--stdin --kind text --name
   foo.py` highlights too.
@@ -554,7 +575,21 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
   field (modifier chords and function keys only, never the editing chords) and
   the terminal search only acts inside the terminal; `Ctrl+F` opens the
   editor's own search.
-- *Editing.* Read-only by default; the Edit toggle in the tab toolbar reads the
+- *Plain text.* `openView({ plain: true })` opens a file with no recognised
+  language as an unhighlighted editor; it is used only for `item.edit` (files
+  opened from Files), so agent-shown unknown files still use the plain view.
+- *Markdown Edit and Preview.* `public/js/fork-markdown-edit.js` replaces the
+  `markdown` viewer: the rendered shell plus an Edit button in the tab toolbar
+  that builds the code view (`buildCode`, edit on, once, kept hidden) in the same
+  tab. Preview re-renders from the editor's unsaved text; the dirty mark, undo
+  history, banner, Ctrl+S and recovery stay. Ctrl+S in Preview saves a dirty
+  buffer and never reaches the browser. File-backed only: `show --stdin` stays
+  read-only (Edit disabled), and the server accepts `text` and `markdown`.
+- *Guards.* The source read returns `links`; a hard-linked file is refused for
+  editing up front and again before every save (the engine also refuses the
+  write), and mixed line endings are refused the same way.
+- *Editing.* Read-only unless opened from Files (it then starts editing, via
+  `item.edit`) or turned on; the Edit toggle in the tab toolbar reads the
   file through `GET /api/content/<id>/source?sessionId=` and turns on
   editing (history, Tab indents, `Ctrl+S` saves, `Ctrl+F` find, `Ctrl+H`
   find and replace with Replace All). Replace is only offered while editing.
@@ -793,11 +828,11 @@ conflict but must follow upstream API changes.
 
 | File | Fork content |
 | --- | --- |
-| `src/server.js` | side shells: `session.create` with `sideOf`, close cascade (live and dormant parent), `sideOf`/`resumable` on the dormant snapshot, name checks/`/ask` skip them, project moves sync them, `/show` from a side shell goes to its parent; `split` on the live `content.show` from `/show` (`publishContent`'s `live` argument); guard install first; transport and protocol gate; one `http-routes.handle()` call; resume refusal; shell-resume delegation (`src/fork/shells.js`); `allowLocalHost`; hook launch-token + loopback checks |
+| `src/server.js` | side shells: `session.create` with `sideOf`, close cascade (live and dormant parent), `sideOf`/`resumable` on the dormant snapshot, name checks/`/ask` skip them, project moves sync them, `/show` from a side shell goes to its parent; `split` on the live `content.show` from `/show` and from a path `content.open` (`publishContent`'s `live` argument); guard install first; transport and protocol gate; one `http-routes.handle()` call; resume refusal; shell-resume delegation (`src/fork/shells.js`); `allowLocalHost`; hook launch-token + loopback checks |
 | `src/session.js` | `session-methods` mixin (`clearPendingInput`); worker metadata (incl. `sideOf` on both `session.created` paths); desktop env; faint view; `fromUser`/`replay`; separate Enter and queued input; `activityTimer` & post-close output guards |
 | `src/persistence.js`, `config-store.js` | worker fields; `historyTruncated`; read-failure buffering; `lastActive`; invalid-config hold and `recover()` |
 | `src/screen.js`, `claude-screen.js` | string sequences, faint tracking, line cache |
-| `src/control.js` | transport messages; 500×300 bounds; attachment `frames`/`paths` |
+| `src/control.js` | transport messages; 500×300 bounds; attachment `frames`/`paths`; `content.open` accepts boolean `split` on a path open |
 | `src/cli.js`, `ask.js` | usage; `--interrupt-existing`; `show --split`; one-line dispatch to `src/fork/cli.js`; cancelled/failed turns end the ask |
 | `src/claude-{provider,settings,hook}.js` | `--session-id`, hook token, extra hooks, status line |
 | `src/pty.js`, `static.js`, `updates.js`, `update-install.js`, `content-store.js` | env stripping; `dist/public` and br/gzip; local update policy; offline state and CSP; `content-store.js` unknown-extension text fallback (`sniffText`); `static.js` immutable `vendor/code/chunk-*` |
@@ -805,16 +840,18 @@ conflict but must follow upstream API changes.
 | `public/js/ws.js` | `fork-v6`, connection status, attachment input, offline queue; the inventory event goes to `resumeTerminal` (slot features); `setEventInterceptor` hook (side shells) |
 | `public/js/ui/{terminal,drop}.js` | renderer, stream, reply filter, fit before subscribe (reports an unmeasurable pane and forgets its last size); drops to the tray, never from a side shell |
 | `src/backup.js` | side shells left out of backups and restores |
-| `public/js/ui/content-dock.js` | code view: `documentIndex` reads `node._readText`, `codeReadAlong`; `node._viewerTools` in the toolbar, `node._beforeClose` in `closeItem`/`reloadPreview`, the tab's unsaved dot, `repaintDock()`; reset keeps Files (per-group `pruneEntry`); tab groups: `import * as groups from "../fork-groups.js"`, `renderDock` loops groups, `newEntry()` with `activeId` accessor, `placeTab` in `presentInDock`, `visibleItem` for read-along and viewer text, per-strip toolbars and reveal, group menu rows and group-scoped close, neighbour per group in `dropLocally`, drop over several strips (`armDropStrips`/`hitDropStrip`), `#pane-tabs` reorder routed through `groups.reorder` with `escape: escapeTabDrag`; `openWorkspaceTab` honours `background` (placed on arrival) and `beforeClose`, `dropWorkspaceTab`, the side-shell icon, `afterRender` |
+| `public/js/ui/content-dock.js` | Files click-to-edit: `onPresent` hook (called in `presentInDock`), `dockItems`/`closeDocument` exports, the `preview` tab class and tab double-click pin, colophon wording for file-backed Markdown (`// fork`), `export { markdownShell }`; code view: `documentIndex` reads `node._readText`, `codeReadAlong`; `node._viewerTools` in the toolbar, `node._beforeClose` in `closeItem`/`reloadPreview`, the tab's unsaved dot, `repaintDock()`; reset keeps Files (per-group `pruneEntry`); tab groups: `import * as groups from "../fork-groups.js"`, `renderDock` loops groups, `newEntry()` with `activeId` accessor, `placeTab` in `presentInDock`, `visibleItem` for read-along and viewer text, per-strip toolbars and reveal, group menu rows and group-scoped close, neighbour per group in `dropLocally`, drop over several strips (`armDropStrips`/`hitDropStrip`), `#pane-tabs` reorder routed through `groups.reorder` with `escape: escapeTabDrag`; `openWorkspaceTab` honours `background` (placed on arrival) and `beforeClose`, `dropWorkspaceTab`, the side-shell icon, `afterRender` |
 | `src/session-agents.js` | side shells left out of `clideck agents` |
 | `public/js/ui/tab-drag.js` | ~90 changed lines vs upstream: `escape` callback (24 px side/up, 8 px down on downward pulls, 24 px during horizontal reorders), vertical start for mouse/pen only (never touch), lone-tab start for mouse/pen, window-level pointer/blur + `lostpointercapture` cleanup and detached-tab `edgeScroll` guard |
 | `public/js/ui/plugin-composition.js` | `registerShowTerminal` |
 | `public/js/app.js` | `initFork()` only |
 | `src/files.js`, `src/fork/http-routes.js`, `src/content-store.js` | code view: `saveText`/`Files.save`/`serialise` split out of `Files.mutate`; the `content-edit` route call; `ContentStore.servable()` |
-| `public/js/ui/files.js` | `recoverEditor` is exported |
-| `tools/build-client.js`, `public/index.html`, `public/js/fork-init.js` | code view: the second (code-split) esbuild bundle into `vendor/code/`; the `fork-code-view.css` link; `initCodeView()` |
+| `public/js/ui/files.js` | the textarea editor and every `prompt()`/`confirm()` removed; inline name and confirm forms; single click previews (5 MiB, regular files); `recoverEditor` exported with an inline close question; open-document guards through `fork-doc-tabs.js` |
+| `public/js/ui/content-viewer.js` | `onOpenFailed` skips a quiet single-click open (`isQuietOpen`) |
+| `tools/build-client.js`, `public/index.html`, `public/js/fork-init.js` | code view: the second (code-split) esbuild bundle into `vendor/code/`; the `fork-code-view.css` link; `initCodeView()`, `initMarkdownEdit()`, `initDocTabs()` |
 | `public/js/ui/action-registry.js`, `public/js/fork-mobile.js`, `public/js/ui/content-renderers.js` | Changes view: `setActionFilter` hides the plugin's header action; the phone Git button finds `fork-changes/open`; `renderDiff` parses through `fork-diff-ui.js` |
 | `plugins/git-diff/git.js`, `src/fork/http-routes.js`, `tools/build-client.js` | Changes view: allowlisted git environment, `--ignore-submodules=dirty`, extra exports; the `changes` route call; `merge` as a second entry of the code-split build |
+| `tools/code-editor-entry.js` | `openView` `plain` option (no language) |
 | `public/js/notify.js`, `ui/session-menu.js` | `canAlertSession()` suppresses idle sound/browser alerts (and hides Mute) for plain shells and non-agent custom commands |
 | `public/js/ui/settings.js` | the "Agent previews" row (`placementSettingRow` from `fork-groups.js`); the Trim & Copy shortcut row; the recorder refuses Super off a Mac |
 | `public/js/ui/hotkeys.js` | marked fork lines: Meta folds into Ctrl on a Mac only; `dispatch` guards (repeat, composition, AltGr); `inTerminal` and `firesFromTextField` (in `fork-keys.js`) in the global listener; copy via `handleCopyKey`; Shift+Enter composition guard; clear by `e.code` |

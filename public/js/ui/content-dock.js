@@ -869,7 +869,7 @@ function markdownShell(text, item) {
   // our chrome, not the author's text, so it must never appear in Source. Deliberately NOT uppercased: the
   // eyebrow shouts because it is a label, a colophon should not, and upper-casing would mangle the file name.
   const colophon = h("div", "md-colophon");
-  colophon.textContent = (item && item.sourcePath ? "clideck · Preview" : "clideck · Read-only view")
+  colophon.textContent = (item && item.sourcePath ? "clideck · Preview" : "clideck · Read-only view")   // fork: file-backed Markdown can be edited
     + (item && item.name ? " · figures regenerated from " + item.name : "");
   rendered.appendChild(colophon);
   const source = h("pre", "md-src"); source.textContent = text;

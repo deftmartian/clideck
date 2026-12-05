@@ -5,11 +5,13 @@
 // module loads in the plain-Node fake-DOM tests.
 //
 // The view falls back to the core renderText (the exact behaviour before this module) when the bundle cannot
-// load, no language matches, any line is over ~10k characters or the file is over ~5 MB. `.txt` and `.log`
-// never leave renderText. Read-along and "read this tab" take the document text from `node._readText`, because
-// CodeMirror renders only the lines on screen.
+// load, no language matches (unless the file was opened from Files to edit: `item.edit`, then it is an
+// unhighlighted editor), any line is over ~10k characters or the file is over ~5 MB. `.txt` and `.log` leave
+// renderText only for such an `item.edit`; markdown keeps its rendered viewer (fork-markdown-edit.js adds an
+// Edit control that builds this view in the same tab). Read-along and "read this tab" take the document text
+// from `node._readText`, because CodeMirror renders only the lines on screen.
 //
-// Editing (read-only by default, an Edit toggle in the tab toolbar) saves through POST /api/content/<id>/save,
+// Editing (read-only by default, started by an Edit toggle in the tab toolbar or at once for a file opened from Files) saves through POST /api/content/<id>/save,
 // a route that takes the file from the engine's content entry, never from this page (src/fork/content-edit.js).
 // Only file-backed previews up to 1 MiB with one kind of line ending can be edited.
 import { h } from "./util.js";
