@@ -2,7 +2,7 @@
 
 The maintenance record for the fork: what it changes and why, what to check when
 rebasing onto the next upstream release, how to verify, and the deployment
-boundary. The fork is `2.7.0-fork.14` on upstream `6bf390a` (CliDeck 2.7.0, tag
+boundary. The fork is `2.7.0-fork.15` on upstream `6bf390a` (CliDeck 2.7.0, tag
 `v2.7.0`). The v2 engine and plugin SDK replace v1; Autopilot is retired.
 
 ## Rebasing onto a new upstream release
@@ -24,7 +24,68 @@ Always commit `public/`: a package cannot restore client sources or tests.
 
 ## Releases
 
-### Unreleased
+### 2.7.0-fork.15
+
+The Changes view, click-to-edit in Files, the keyboard rework, and the first
+cleanup wave from a full review of the fork. Upgrade when convenient. Expect
+these behaviour changes: Trim & Copy, dictation and read-aloud default to
+Ctrl+Alt chords (see below), Ctrl+W asks before closing the tab while
+sessions are live, and a single click in Files opens the file.
+
+Files (`feat/files-edit`).
+
+- **Click to edit.** A single click on a file opens it in one reusable preview
+  tab (italic title) that the next click replaces; a double-click, Enter or
+  any edit pins it. Text and code open in the editable code view; Markdown
+  opens rendered, with Edit / Preview in the same tab (unsaved text, undo and
+  the dirty mark survive the toggle, and Ctrl+S saves from either). A single
+  click previews only a regular, non-symlink file up to 5 MiB; anything else
+  just selects. Documents open beside Files (`content.open` `split`).
+- **The textarea editor is gone** (review decision D-19). The recovery window
+  stays. Delete asks inline for the exact name; `prompt()` and `confirm()` are
+  no longer used in Files. Rename, move and delete refuse while a tab holds
+  unsaved text for that file. Hard-linked files and mixed line endings are
+  refused before editing starts, and again before each save.
+
+Engine lifecycle and transport (`cleanup/server-lifecycle`).
+
+- Stuck sessions escalate to SIGKILL of the whole process group, and shutdown
+  is bounded. Crash handlers log unhandled rejections and keep the engine up:
+  it hosts live sessions.
+- **Security: resume handles.** A handle that starts with `-` or holds control
+  characters is refused at capture, launch, resume and backup restore, so a
+  captured handle can no longer become a CLI option.
+- A `server.lock` whose pid was reused is treated as stale (engine and desktop
+  launcher). Autosave writes only changed history. Transcript reads are
+  bounded. Resume-handle scans cover the whole output (chunk plus overlap).
+- Large control messages have their own backlog limit and no longer close the
+  socket; a client that could not measure its pane no longer sets the PTY
+  size. The unused
+  `session.subscribed` message is no longer sent.
+- Prompt text from a paste is stripped of terminal escapes, so a pasted
+  `ESC[201~` cannot end bracketed paste early.
+- `test/fork/pack.test.js` packs the package and starts the engine from the
+  tarball, so a server require of a file the package does not ship fails the
+  suite.
+
+Code view (`cleanup/codeview-and-tokenizers`).
+
+- Shell and Dockerfile highlighting fixes (assignments, `+=` arrays,
+  indented and continued instructions), with nesting and lookahead bounded so a
+  hostile file cannot exhaust memory or stall on a long line.
+- Lifecycle fixes: dirty baseline after save, late awaits after close, wrap,
+  focus and reload; the find counter no longer rescans on scroll.
+- `@codemirror/lang-sql` is declared; unused `lang-go`, `lang-javascript` and
+  `@lezer/common` are dropped.
+
+CSS (`cleanup/css-fork-overrides`).
+
+- `public/css/app.css` is byte-identical to upstream again. Every fork style
+  fix lives in `public/css/fork.css`, loaded last.
+- Fixes: menu, picker and toast stacking; `--faint` text readable (4.5:1);
+  solid danger fills; keyboard reveal for hover-only controls; reduced motion;
+  engine and update banners no longer overlap (a body class set from the
+  engine banner, not `:has()`, which stalled Firefox on large DOM changes).
 
 Changes view (`feat/changes-view`).
 
