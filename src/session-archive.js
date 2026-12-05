@@ -64,8 +64,12 @@ class SessionArchive {
     this.notify();
   }
 
+  accepting() {
+    return this.requested.enabled && this.state !== 'error';
+  }
+
   enqueue(work, bytes = 0, always = false) {
-    if (!always && (!this.requested.enabled || this.state === 'error')) return;
+    if (!always && !this.accepting()) return;
     if (this.queueBytes + bytes > MAX_QUEUE_BYTES) {
       this.fail(new Error('The archive writer could not keep up; some records were not saved.'));
       return;
@@ -86,6 +90,7 @@ class SessionArchive {
     this.enqueue(async () => {
       clearInterval(this.timer);
       this.timer = null;
+      this.pollPending = false;   // fork: a poll dropped while archiving was off must not block polling for good
       for (const run of this.runs.values()) {
         if (this.state !== 'error') await this.end(run, 'archive-setting-changed');
       }
@@ -185,6 +190,7 @@ class SessionArchive {
     // Terminal repaint bytes are not messages; input may contain passwords and
     // draft edits. Neither is a substitute for a native conversation record.
     if (event.type === 'output') return;
+    if (!this.accepting()) return;   // fork: do not serialize (agent.update carries the streaming text) for nothing
     const raw = JSON.stringify(event);
     const at = this.now();
     this.enqueue(async () => {
@@ -198,7 +204,9 @@ class SessionArchive {
     }, Buffer.byteLength(raw));
   }
 
-  hook(session, route, payload, metadata = {}) {
+  hook(session, route, payload, metadata) {
+    if (!this.accepting()) return;
+    metadata = metadata || {};   // fork: a provider's resumeMetadata returns null for a payload with no handle
     const raw = JSON.stringify(payload);
     const at = this.now();
     this.enqueue(async () => {
@@ -250,7 +258,7 @@ class SessionArchive {
   }
 
   poll() {
-    if (this.pollPending || this.state !== 'recording') return;
+    if (this.pollPending || this.state !== 'recording' || !this.accepting()) return;
     this.pollPending = true;
     this.enqueue(async () => {
       try { for (const run of this.runs.values()) await run.source?.read(); }

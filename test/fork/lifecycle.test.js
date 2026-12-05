@@ -119,3 +119,47 @@ test('a throwing event listener is contained', () => {
   assert.doesNotThrow(() => guarded({ type: 'output' }));
   assert.match(logs[0], /session event failed: disk full/);
 });
+
+const fsp = require('node:fs/promises');
+const { SessionArchive } = require('../../src/session-archive');
+
+async function archiveFixture(t) {
+  const root = await fsp.mkdtemp(join(tmpdir(), 'clideck-archive-fork-'));
+  const archive = new SessionArchive({ dataDir: root, pollMs: 60_000, onStatus() {} });
+  t.after(async () => { await archive.close(); await fsp.rm(root, { recursive: true, force: true }); });
+  return { root, archive, directory: join(root, 'archive'), session: {} };
+}
+
+test('an Antigravity hook with no handle does not pause archiving', async (t) => {
+  const f = await archiveFixture(t);
+  f.archive.configure({ enabled: true, directory: f.directory });
+  await f.archive.flush();
+  f.archive.start(f.session, { sessionId: 's', name: 'S', projectId: 'p', projectName: 'P', provider: 'antigravity',
+    profileRoot: '', nativeId: '', transcriptPath: '' });
+  await f.archive.flush();
+  f.archive.hook(f.session, 'session-start', { conversationId: 'bad' }, null);
+  await f.archive.flush();
+  assert.equal(f.archive.state, 'recording');
+});
+
+test('the archive serializes nothing while it is off or paused', () => {
+  const archive = new SessionArchive({ dataDir: tmpdir(), onStatus() {} });
+  let stringified = 0;
+  const payload = { toJSON() { stringified += 1; return {}; } };
+  archive.event({}, { type: 'agent.update', text: payload });
+  archive.hook({}, 'start', payload, {});
+  assert.equal(stringified, 0);
+});
+
+test('a poll requested while archiving is off cannot block polling after it is re-enabled', async (t) => {
+  const f = await archiveFixture(t);
+  f.archive.configure({ enabled: true, directory: f.directory });
+  await f.archive.flush();
+  // Turn it off and ask for a poll before the configure job has run: the work is dropped.
+  f.archive.configure({ enabled: false, directory: f.directory });
+  f.archive.poll();
+  await f.archive.flush();
+  f.archive.configure({ enabled: true, directory: f.directory });
+  await f.archive.flush();
+  assert.equal(f.archive.pollPending, false);
+});
