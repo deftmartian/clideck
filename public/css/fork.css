@@ -16,6 +16,63 @@
 .th-trimmed { padding:0 7px; color:var(--faint); cursor:help; }
 .th-trimmed:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
 
+/* ---- Contrast (WCAG AA, 4.5:1) ---- */
+/* --faint is readable text at 10-12px: 4.5:1 or better on every surface (bg-side, bg, term-bg, surface-1..3). */
+:root { --faint:#9b9ea8; --danger-solid:#cc4545; }
+:root[data-theme="light"] { --faint:#5f6269; --danger-solid:var(--danger); }
+/* White text on the dark theme's coral-red --danger was 3.3:1; a solid danger fill uses --danger-solid (4.7:1). */
+.engine-banner, .set-del-yes, .tasks-stop-confirm { background:var(--danger-solid); }
+.engine-banner { box-shadow:0 8px 24px color-mix(in srgb, var(--danger-solid) 40%, transparent); }
+/* The tick in a completed markdown task box: --avatar-ink on --accent was 1.5-1.7:1. */
+.md-task.done .md-check::after { border-color:var(--accent-ink); }
+
+/* ---- Stacking ---- */
+/* Menus open from inside Settings (the icon picker, "+ Add agent"); they must sit above every modal. */
+.menu { z-index:700; }
+/* A folder picker spawned from a menu or from Settings sits on top of that menu. */
+.fp-overlay { z-index:710; }
+/* Toasts report errors raised inside dialogs; keep them above every modal and below the tour and audio player. */
+.toaster { z-index:850; }
+/* The engine banner and the PWA update banner both pin to the top edge; stack the second below the first. */
+body:has(.engine-banner:not([hidden])) #pwa-update-banner { top:42px; }
+
+/* ---- Folder picker: dot-folders ---- */
+/* folder-picker.js marks them .is-dot (the global .hidden utility removed rows classed "hidden"). */
+.fp-row.is-dot, .fp-row.is-dot .fp-rowic { color:var(--faint); }
+/* The reused folder picker must shrink its grid track around long guest paths. */
+.mobile-ui .fp-overlay { grid-template-columns:minmax(0,1fr); padding:12px; }
+.mobile-ui .fp-modal { min-width:0; justify-self:center; }
+
+/* ---- .plugin-audio mixed in the undefined token --line, so the whole border was dropped ---- */
+.plugin-audio { border:1px solid color-mix(in srgb,var(--accent) 24%,var(--border)); }
+
+/* ---- Keyboard focus ---- */
+/* Controls revealed only on hover also appear for keyboard focus and on touch screens. */
+.term-head:focus-within .th-rename { opacity:.6; }
+.th-rename:focus-visible { opacity:1; }
+.group-head:focus-within .g-actions, .pl-row:focus-within .pl-row-actions { opacity:1; }
+.cd-tab:focus-within .cd-tab-x { opacity:.75; }
+@media (hover:none) {
+  .th-rename, .g-actions, .pl-row-actions, .cd-tab-x { opacity:.75; }
+}
+/* Inputs that suppressed the outline and showed focus only as a faint border change get an accent ring. */
+.name-input:focus-visible, .pc-path:focus-visible, .pc-name:focus-visible, .set-input:focus-visible, .set-select:focus-visible,
+.set-card-name:focus-visible, .pv-project-select:focus-visible, .pv-path-input:focus-visible, .pv-name-input:focus-visible,
+.an-note-in:focus-visible, .fp-newinput:focus-visible, .pl-ed-name:focus-visible, .pl-ed-text:focus-visible {
+  outline:none; border-color:var(--accent); box-shadow:0 0 0 1px var(--accent);
+}
+.pk-item:focus-visible { box-shadow:inset 0 0 0 1px var(--accent); }
+
+/* ---- Motion ---- */
+/* Reduced motion: no endless or entrance animation and no transitions. Spinners and the engine progress bar are the
+   only progress signal for a wait, so they keep moving. */
+@media (prefers-reduced-motion:reduce) {
+  *:not(.plg-spinner, .fp-spin, .si-spin, .dk-engine-bar i), *:not(.plg-spinner, .fp-spin, .si-spin, .dk-engine-bar i)::before, *:not(.plg-spinner, .fp-spin, .si-spin, .dk-engine-bar i)::after {
+    animation-duration:.01ms !important; animation-iteration-count:1 !important; animation-delay:0s !important;
+    transition-duration:.01ms !important; transition-delay:0s !important; scroll-behavior:auto !important;
+  }
+}
+
 /* ---- Desktop rules that used to live in fork-mobile.css ---- */
 #pwa-update-banner{position:fixed;top:0;left:0;right:0;z-index:200;background:var(--surface-2);padding:calc(10px + env(safe-area-inset-top)) 10px 10px;gap:12px}
 #pwa-update-banner:not([hidden]){display:flex}

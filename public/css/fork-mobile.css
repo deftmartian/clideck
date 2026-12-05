@@ -59,8 +59,8 @@ body:not(.mobile-ui) #interface-mode{display:block;position:fixed;right:8px;bott
 
 .mobile-session-status{display:none}
 .mobile-ui .mobile-session-status{display:block;width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:var(--faint)}
-.mobile-ui .mobile-session-status[data-state="idle"]{background:#73ba91}
-.mobile-ui .mobile-session-status[data-state="working"]{background:#dfad54}
+.mobile-ui .mobile-session-status[data-state="idle"]{background:var(--idle)}
+.mobile-ui .mobile-session-status[data-state="working"]{background:var(--working)}
 
 .mobile-ui #terminal-attach { display:none; }
 .mobile-ui .attachment-tray { flex-wrap:nowrap; max-height:90px; flex:none; }

@@ -38,7 +38,7 @@
     "test:backend": "node --test test/*.test.js test/fork/*.test.js",
     "build:client": "node tools/build-client.js",
     "prepack": "npm run build:client",
-    "test:browser:fork": "node test-ui/xterm-replies-browser.mjs && node test-ui/xterm-scroll-browser.mjs && node test-ui/fork-integration-browser.mjs && node test-ui/code-view-browser.mjs && node test-ui/changes-view-browser.mjs && node test-ui/draft-integration-browser.mjs && node test-ui/terminal-cursor-browser.mjs && node test-ui/groups-browser.mjs && node test-ui/side-shells-browser.mjs && node test-ui/markdown-xss-browser.mjs && node test-ui/key-bindings-browser.mjs",
+    "test:browser:fork": "node test-ui/xterm-replies-browser.mjs && node test-ui/xterm-scroll-browser.mjs && node test-ui/fork-integration-browser.mjs && node test-ui/code-view-browser.mjs && node test-ui/changes-view-browser.mjs && node test-ui/draft-integration-browser.mjs && node test-ui/terminal-cursor-browser.mjs && node test-ui/groups-browser.mjs && node test-ui/side-shells-browser.mjs && node test-ui/markdown-xss-browser.mjs && node test-ui/key-bindings-browser.mjs && node test-ui/css-overrides-browser.mjs",
     "check:client": "node tools/check-client.js",
     "test:browser:mobile": "node test-ui/mobile-restoration-browser.mjs",
     "test:ui": "node tools/run-ui-tests.js"
