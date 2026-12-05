@@ -13,7 +13,7 @@ import { registerRestorer } from "./fork-groups.js";
 import { registerAction, setActionFilter } from "./ui/action-registry.js";
 import { registerCoreViewer, viewerFor } from "./ui/viewer-registry.js";
 import { renderDiff } from "./ui/content-renderers.js";
-import { t, parsePatch, buildPatchBody, paintPatchTokens, fileCard, noteCard, counts, bytesLabel, badge } from "./fork-diff-ui.js";
+import { t, parsePatch, buildPatchBody, paintPatchTokens, fileCard, noteCard, counts, countOptions, bytesLabel, badge } from "./fork-diff-ui.js";
 
 const POLL_MS = 3000;
 const SCOPES = [["uncommitted", "Uncommitted"], ["staged", "Staged"], ["unstaged", "Unstaged"], ["branch", "Branch vs base"]];
@@ -234,9 +234,10 @@ function buildChanges(session, { focus = false } = {}) {
       destroyBody(section); cardBody(section, cardFor(data));
     }
     section.state = "ready"; section.loadedSig = data.sig;
-    if (changed) { section.card.updated.hidden = false; setTimeout(() => { section.card.updated.hidden = true; }, 10000); }
-    // the summary moved on while this file was loading: load it again rather than leave the older content
-    if (section.meta.sig && data.sig && section.meta.sig !== data.sig && section.card.isOpen() && !disposed) { load(section, true); return; }
+    if (changed) { section.card.updated.hidden = false; clearTimeout(section.pillTimer); section.pillTimer = setTimeout(() => { section.card.updated.hidden = true; }, 10000); }
+    // The file is newer than the summary: ask for a fresh summary and let reconcile decide what to reload. (Reloading the
+    // file here would loop whenever the summary lags or fails: every reload returns the same newer signature.)
+    if (section.meta.sig && data.sig && section.meta.sig !== data.sig && !disposed) refresh();
     lastAnchor = lastAnchor || anchorNow();
     markActive();
   }
@@ -263,6 +264,7 @@ function buildChanges(session, { focus = false } = {}) {
       return noteCard(lines.length ? "No content change" : "Unchanged content", lines);
     }
     if (data.reason === "large") return noteCard("Too large to display", [...sizeLine, "The file list and counts above come from git; the contents are withheld."]);
+    if (data.reason === "empty") return noteCard("Empty file", [data.note || "This file is empty."]);
     if (data.reason === "conflict") return noteCard("Merge conflict", [data.note || "This file has an unresolved merge conflict."]);
     if (data.reason === "special") return noteCard("Not a regular file", [data.note || ""].filter(Boolean));
     return noteCard("Can’t show this file", [data.note || "It could not be read."]);
@@ -278,7 +280,7 @@ function buildChanges(session, { focus = false } = {}) {
       if (q && !(meta.path.toLowerCase().includes(q) || (meta.oldPath || "").toLowerCase().includes(q))) continue;
       const row = t("button", "chg-row" + (meta.path === activePath ? " on" : "")); row.type = "button"; row.setAttribute("role", "listitem"); row.dataset.path = meta.path;
       row.title = meta.path;
-      row.append(statusBadge(meta.status), nameOnly(meta), marksShort(meta), counts(meta.additions, meta.deletions, { unknown: !!meta.countsUnknown }));
+      row.append(statusBadge(meta.status), nameOnly(meta), marksShort(meta), counts(meta.additions, meta.deletions, countOptions(meta)));
       row.addEventListener("click", () => { goToFile(meta.path); list.classList.remove("open"); scrim.classList.remove("open"); });
       rows.append(row);
     }

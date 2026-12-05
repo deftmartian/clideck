@@ -5,8 +5,8 @@
 //
 // Read-only on purpose: every editor is `EditorState.readOnly`, the merge controls (accept / reject / revert) are
 // off, and the module offers no way to edit a document.
-import { EditorState, Compartment, ChangeSet } from "@codemirror/state";
-import { EditorView, lineNumbers, drawSelection, highlightSpecialChars } from "@codemirror/view";
+import { EditorState, Compartment, ChangeSet, RangeSetBuilder } from "@codemirror/state";
+import { EditorView, ViewPlugin, Decoration, lineNumbers, drawSelection, highlightSpecialChars } from "@codemirror/view";
 import { LanguageDescription, syntaxHighlighting } from "@codemirror/language";
 import { MergeView, unifiedMergeView, getChunks, getOriginalDoc, originalDocChangeEffect } from "@codemirror/merge";
 import { highlightTree } from "@lezer/highlight";
@@ -41,6 +41,35 @@ export function minimalChange(a, b) {
   return { from: start, to: endA, insert: b.slice(start, endB) };
 }
 
+// Lines that are only added (a chunk with no old side) or only removed (no new side) get `chg-pure`: every character of
+// them changed, so the changed-word underline says nothing there and CSS drops it (words are marked inside modified lines).
+const pureLine = Decoration.line({ class: "chg-pure" });
+const pureLines = ViewPlugin.fromClass(class {
+  constructor(view) { this.decorations = this.build(view); }
+  update(update) { this.decorations = this.build(update.view); }
+  build(view) {
+    const info = getChunks(view.state);
+    const builder = new RangeSetBuilder();
+    if (!info) return builder.finish();
+    const doc = view.state.doc, removedSide = info.side === "a";
+    const marks = [];
+    for (const chunk of info.chunks) {
+      const [from, to, pure] = removedSide ? [chunk.fromA, chunk.toA, chunk.fromB === chunk.toB] : [chunk.fromB, chunk.toB, chunk.fromA === chunk.toA];
+      if (!pure || to <= from || from > doc.length) continue;
+      for (let line = doc.lineAt(from); ; line = doc.line(line.number + 1)) {
+        marks.push(line.from);
+        if (line.to >= Math.min(to - 1, doc.length) || line.number >= doc.lines) break;
+      }
+    }
+    for (const at of [...new Set(marks)].sort((x, y) => x - y)) builder.add(at, at, pureLine);
+    return builder.finish();
+  }
+}, { decorations: (plugin) => plugin.decorations });
+
+// A file that ends with a newline has an empty last line in the editor: it is not a line of the file, so it gets no number.
+const lastEmptyLine = (n, state) => (n > 1 && n === state.doc.lines && state.doc.line(n).length === 0 ? "" : String(n));
+const EMPTY_SIDE = EditorView.editorAttributes.of({ class: "chg-empty-doc" });
+
 // Opens a diff of two texts into `parent` and resolves with a controller. A name with no language pack (or a pack that
 // fails to load) still gets the diff, just uncoloured.
 //   mode      "unified" | "split"
@@ -50,11 +79,12 @@ export async function openDiff({ parent, name, oldText, newText, mode = "unified
   const wrapping = new Compartment();
   let wrapOn = !!wrap, current = { old: oldText, new: newText }, view = null, unified = null, split = null, kind = null;
   const common = () => [
-    lineNumbers(), highlightSpecialChars(), drawSelection(), EditorState.readOnly.of(true), EditorView.editable.of(false),
+    lineNumbers({ formatNumber: lastEmptyLine }), highlightSpecialChars(), drawSelection(), EditorState.readOnly.of(true), EditorView.editable.of(false),
     syntaxHighlighting(codeHighlight), codeTheme, PHRASES,
     ...(loaded ? [loaded.support, ...(loaded.description.name === "YAML" ? [yamlConstants] : [])] : []),
     wrapping.of(wrapOn ? EditorView.lineWrapping : []),
     EditorView.contentAttributes.of({ "aria-label": String(name || "Changes"), "aria-readonly": "true" }),
+    pureLines,
     EditorView.updateListener.of((update) => {
       if (split && !realigning && (update.heightChanged || update.viewportChanged || update.geometryChanged)) realign();
       if (onHeight && update.heightChanged) onHeight();
@@ -80,7 +110,7 @@ export async function openDiff({ parent, name, oldText, newText, mode = "unified
     kind = next;
     if (next === "split") {
       split = new MergeView({
-        a: { doc: current.old, extensions: common() }, b: { doc: current.new, extensions: common() }, parent,
+        a: { doc: current.old, extensions: [common(), current.old === "" ? EMPTY_SIDE : []] }, b: { doc: current.new, extensions: [common(), current.new === "" ? EMPTY_SIDE : []] }, parent,
         gutter: true, highlightChanges: true, collapseUnchanged: COLLAPSE, diffConfig: DIFF_CONFIG,
       });
       view = split.b;

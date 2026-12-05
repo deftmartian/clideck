@@ -402,3 +402,17 @@ test('concurrent file requests share one listing, and the busy answer says to re
   await jam.file(q({ path: 'n0.txt' })).then(() => assert.fail('expected busy'), (error) => { assert.equal(error.code, 'busy'); assert.equal(error.status, 503); });
   void sent; void busy;
 });
+
+test('an empty file is a card, whether it is new, untracked or deleted', async (t) => {
+  const root = repo(t);
+  writeFileSync(join(root, 'e.txt'), ''); sh(root, 'add', 'e.txt'); sh(root, 'commit', '-qm', 'empty');
+  writeFileSync(join(root, 'new-empty.txt'), '');
+  const svc = service(root);
+  const fresh = await svc.file(q({ path: 'new-empty.txt' }));
+  assert.equal(fresh.kind, 'card'); assert.equal(fresh.reason, 'empty');
+  rmSync(join(root, 'e.txt'));
+  const gone = await svc.file(q({ path: 'e.txt' }));
+  assert.equal(gone.kind, 'card'); assert.equal(gone.reason, 'empty'); assert.match(gone.note, /deleted/);
+  writeFileSync(join(root, 'a.txt'), '');                              // emptied, not new: still a diff of the lines that went
+  assert.equal((await svc.file(q({ path: 'a.txt' }))).kind, 'text');
+});

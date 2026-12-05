@@ -283,6 +283,38 @@ root._dispose();
   const merge = readFileSync(new URL("../tools/code-merge-entry.js", import.meta.url), "utf8");
   ok("both diff editors are read-only and not editable (no phone keyboard)", /EditorState\.readOnly\.of\(true\), EditorView\.editable\.of\(false\)/.test(merge));
 }
+
+// ── round 3: a file newer than the summary must not loop, and counts say what a file is ──
+{
+  let fileRequests = 0, summaryRequests = 0, summaryFails = false;
+  const stale = meta("lag.js", { sig: "old" });
+  globalThis.fetch = async (url) => {
+    const u = new URL(url, "http://x"); const route = u.pathname.split("/").pop();
+    if (route === "info") return { ok: true, status: 200, json: async () => baseInfo() };
+    if (route === "summary") { summaryRequests++; return summaryFails ? { ok: false, status: 500, json: async () => ({ ok: false, error: "git_failed", message: "no" }) } : { ok: true, status: 200, json: async () => summaryOf([stale]) }; }
+    fileRequests++;
+    return { ok: true, status: 200, json: async () => text("lag.js", "a\n", "b\n", { sig: "newer" }) };   // the file is always newer than the summary
+  };
+  const lag = view.buildChanges({ id: "S" }); document.body.appendChild(lag);
+  await tick(30);
+  summaryFails = true;                                           // and from here on the summary cannot catch up
+  await lag._changes.refresh(); await new Promise((resolve) => setTimeout(resolve, 600)); await tick(20);
+  ok("a file newer than a lagging or failing summary is loaded once, not in a loop (" + fileRequests + " file requests)", fileRequests <= 2);
+  ok("it asks for a fresh summary instead of reloading the file", summaryRequests >= 2);
+  lag._dispose();
+}
+{
+  state.info = baseInfo();
+  state.summary = summaryOf([meta("img.png", { binary: true, additions: 0, deletions: 0 }), meta("run.sh", { mode: ["100644", "100755"], additions: 0, deletions: 0 }), meta("empty.txt", { status: "?", additions: 0, deletions: 0 })]);
+  state.files = { "img.png": { ok: true, ...meta("img.png"), kind: "binary" }, "run.sh": { ok: true, ...meta("run.sh"), kind: "identical", mode: ["100644", "100755"] }, "empty.txt": { ok: true, ...meta("empty.txt"), kind: "card", reason: "empty", note: "This file is empty." } };
+  globalThis.fetch = async (url) => { const u = new URL(url, "http://x"); const r = u.pathname.split("/").pop(); const body = r === "info" ? state.info : r === "summary" ? state.summary : state.files[u.searchParams.get("path")]; return { ok: true, status: 200, json: async () => body }; };
+  const kinds = view.buildChanges({ id: "S" }); document.body.appendChild(kinds); await tick(30);
+  const rowText = (p) => [...kinds.querySelectorAll(".chg-row")].find((r) => r.dataset.path === p).textContent;
+  ok("a binary file says binary, not +0 −0", /binary/.test(rowText("img.png")) && !/\+0/.test(rowText("img.png")));
+  ok("a mode-only change says mode, not +0 −0", /mode/.test(rowText("run.sh")) && !/\+0/.test(rowText("run.sh")));
+  ok("an empty file is a card, not an empty editor", /Empty file/.test(kinds.querySelector('.chg-file[data-path="empty.txt"]').textContent));
+  kinds._dispose();
+}
 const failed = checks.filter(([, pass]) => !pass);
 console.log(failed.length ? `✗ ${failed.length} failed` : `✓ ${checks.length} passed, 0 failed`);
 process.exit(failed.length ? 1 : 0);

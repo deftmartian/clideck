@@ -4,13 +4,13 @@
   --chg-add:var(--code-inserted); --chg-del:var(--code-deleted); --chg-mod:var(--code-changed);
   --chg-add-bg:color-mix(in srgb, var(--chg-add) 8%, transparent);
   --chg-del-bg:color-mix(in srgb, var(--chg-del) 8%, transparent);
-  --chg-add-word:color-mix(in srgb, var(--chg-add) 11%, transparent);
-  --chg-del-word:color-mix(in srgb, var(--chg-del) 11%, transparent);
+  --chg-add-word:transparent;
+  --chg-del-word:transparent;
   --chg-line:1.62;
 }
 :root[data-theme="light"] .chg-root, :root[data-theme="light"] .chg-diffkind {
   --chg-add-bg:color-mix(in srgb, var(--chg-add) 8%, transparent); --chg-del-bg:color-mix(in srgb, var(--chg-del) 7%, transparent);
-  --chg-add-word:color-mix(in srgb, var(--chg-add) 11%, transparent); --chg-del-word:color-mix(in srgb, var(--chg-del) 10%, transparent);
+  --chg-add-word:transparent; --chg-del-word:transparent;
 }
 
 .chg-root { display:flex; flex-direction:column; height:100%; min-height:0; background:var(--code-bg); color:var(--text); outline:none; font:13px/1.4 var(--sans); position:relative; }
@@ -113,6 +113,7 @@
 .chg-cm .cm-editor .cm-deletedChunk .cm-deletedLine { padding:0 16px 0 10px; }
 /* the line tint marks an added line; only the words that changed carry the stronger tint (unified mode wraps whole added lines in .cm-insertedLine, which must stay plain) */
 .chg-cm .cm-editor .cm-insertedLine { background:transparent; }
+.chg-cm .cm-editor .chg-pure .cm-changedText, .chg-cm .cm-editor .chg-pure .cm-deletedText { background:none; box-shadow:none; }
 .chg-cm .cm-editor .cm-changedText { background:var(--chg-add-word); box-shadow:inset 0 -2px color-mix(in srgb, var(--chg-add) 60%, transparent); border-radius:2px; }
 .chg-cm .cm-merge-a .cm-changedText, .chg-cm .cm-editor .cm-deletedChunk .cm-deletedText, .chg-cm .cm-merge-b .cm-deletedText { background:var(--chg-del-word); box-shadow:inset 0 -2px color-mix(in srgb, var(--chg-del) 60%, transparent); border-radius:2px; }
 .chg-cm .cm-editor .cm-changeGutter { width:3px; padding-left:0; }
@@ -133,8 +134,13 @@
 .chg-c { padding:0 16px 0 10px; white-space:pre; color:var(--code-fg); }
 .chg-p-add { background:var(--chg-add-bg); } .chg-p-add .chg-g:nth-child(2) { box-shadow:inset 3px 0 var(--chg-add); }
 .chg-p-del { background:var(--chg-del-bg); } .chg-p-del .chg-g:nth-child(1) { box-shadow:inset 3px 0 var(--chg-del); }
-.chg-p-add .chg-word { background:var(--chg-add-word); border-radius:2px; }
-.chg-p-del .chg-word { background:var(--chg-del-word); border-radius:2px; }
+.chg-p-add .chg-word { background:var(--chg-add-word); box-shadow:inset 0 -2px color-mix(in srgb, var(--chg-add) 60%, transparent); border-radius:2px; }
+.chg-p-del .chg-word { background:var(--chg-del-word); box-shadow:inset 0 -2px color-mix(in srgb, var(--chg-del) 60%, transparent); border-radius:2px; }
+/* line numbers: the code view's gutter colour is under 4.5:1 on a tinted row; use the dim text colour here */
+.chg-root, .chg-diffkind { --code-gutter:var(--dim); }
+/* the faintest syntax colours sit on a tinted line: lift them to 4.5:1 there (the plain code view keeps its own) */
+.chg-cm .cm-changedLine, .chg-cm .cm-deletedChunk, .chg-p-add, .chg-p-del { --code-comment:#9599a4; }
+:root[data-theme="light"] .chg-cm .cm-changedLine, :root[data-theme="light"] .chg-cm .cm-deletedChunk, :root[data-theme="light"] .chg-p-add, :root[data-theme="light"] .chg-p-del { --code-comment:#62646d; --code-constant:#7a6200; }
 .chg-hunk > span { background:color-mix(in srgb, var(--code-function) 9%, transparent); color:var(--code-function); font-size:11.5px; padding-block:3px; }
 .chg-p-meta { color:var(--faint); font-style:italic; padding-left:100px; font-size:11.5px; }
 .chg-diff-summary { padding:12px 16px 0; }
@@ -167,3 +173,6 @@
 .chg-root.narrow .chg-fright .chg-mark { font-size:0; width:8px; height:8px; padding:0; border:0; border-radius:50%; background:currentColor; }
 .chg-root.narrow .chg-spacer { display:none; }
 @media (prefers-reduced-motion: reduce) { .chg-list, .chg-toggle { transition:none; } }
+
+/* the side of a split view that has no text (a new or deleted file) shows no gutter */
+.chg-cm .cm-editor.chg-empty-doc .cm-gutters { visibility:hidden; }

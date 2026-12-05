@@ -18,6 +18,35 @@ const dir = mkdtempSync(join(tmpdir(), 'clideck-changes-browser-'));
 const repo = join(dir, 'repo'); mkdirSync(repo); makeChangesRepo(repo);
 const server = new HeadlessServer({ port: 0, dataDir: join(dir, 'data'), cwd: repo, requireProtocol: true });
 let browser;
+const measureContrastSource = String.raw`() => {
+  const parse = (c) => { const m = c.match(/[\d.]+/g).map(Number); if (c.startsWith('color(')) { m[0] *= 255; m[1] *= 255; m[2] *= 255; } return { r: m[0], g: m[1], b: m[2], a: m.length > 3 ? m[3] : 1 }; };
+  const over = (top, bot) => ({ r: top.r * top.a + bot.r * (1 - top.a), g: top.g * top.a + bot.g * (1 - top.a), b: top.b * top.a + bot.b * (1 - top.a), a: 1 });
+  const lin = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
+  const L = (c) => 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+  const cr = (a, b) => { const x = L(a), y = L(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+  const bgOf = (el) => { const chain = []; for (let e = el; e; e = e.parentElement) { const c = parse(getComputedStyle(e).backgroundColor); if (c.a > 0) chain.push(c); if (c.a === 1) break; } let acc = chain.length && chain[chain.length-1].a === 1 ? chain.pop() : { r: 255, g: 255, b: 255, a: 1 }; while (chain.length) acc = over(chain.pop(), acc); return acc; };
+  const out = {};
+  const note = (ctx, fg, c, text) => { const o = out[ctx] || (out[ctx] = { n: 0, worst: 99, sample: '', byColor: {} }); o.n++; const k = fg; if (!(k in o.byColor) || c < o.byColor[k]) o.byColor[k] = Math.round(c * 100) / 100; if (c < o.worst) { o.worst = Math.round(c * 100) / 100; o.sample = text.trim().slice(0, 20); } };
+  const roots = document.querySelectorAll('.chg-cm .cm-gutterElement, .chg-cm .cm-line, .chg-cm .cm-deletedLine, .chg-patch .chg-p-row, .chg-patch [class*="chg-p-"]');
+  const seen = new Set();
+  for (const line of roots) {
+    if (seen.has(line)) continue; seen.add(line);
+    const walker = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    for (let n; (n = walker.nextNode());) {
+      if (!n.textContent.trim()) continue;
+      const el = n.parentElement; if (el.closest('.cm-collapsedLines')) continue;
+      const bg = bgOf(el); const fg = parse(getComputedStyle(el).color);
+      const inWord = !!el.closest('.cm-changedText, .cm-deletedText, .chg-word');
+      const del = !!(el.closest('.cm-merge-a .cm-changedLine') || el.closest('.cm-deletedChunk') || el.closest('.chg-p-del'));
+      const add = !!(el.closest('.cm-changedLine') && !del) || !!el.closest('.chg-p-add');
+      const patch = !!el.closest('.chg-patch') ? 'patch ' : '';
+      const ctx = patch + (inWord ? (del ? 'deleted word' : 'added word') : del ? 'deleted line' : add ? 'added line' : 'plain');
+      const c = cr(over(fg, bg), bg);
+      note(ctx, [fg.r | 0, fg.g | 0, fg.b | 0].join(','), c, n.textContent);
+    }
+  }
+  return out;
+}`;
 const settle = (ms = 300) => new Promise((resolve) => setTimeout(resolve, ms));
 try {
   server.configStore.update({ onboarding: { completed: true, seenTips: ['about-me', 'guided-tour'] } });
@@ -224,6 +253,34 @@ try {
     assert.ok(peak() <= 3, 'a window has at most three file requests out at once (saw ' + peak() + ')');
     await extra.close();
   }
+
+  // ── contrast: every token on every tint (added, deleted, changed words, patch rows, gutters) reaches 4.5:1 in both themes ──
+  await page.locator('.chg-seg-btn[data-mode="unified"]').click();
+  for (const mode of ['unified', 'split']) {
+    await page.locator(`.chg-seg-btn[data-mode="${mode}"]`).click(); await settle(800);
+    for (const theme of ['dark', 'light']) {
+      await page.evaluate((value) => document.documentElement.setAttribute('data-theme', value), theme); await settle(300);
+      const res = await page.evaluate(`(${measureContrastSource})()`);
+      for (const [kind, info] of Object.entries(res)) assert.ok(info.worst >= 4.5, `text on ${kind} reaches 4.5:1 in ${theme} ${mode} (worst ${info.worst}: "${info.sample}")`);
+      assert.ok(res['added line'] && res['deleted line'] && res['added word'], 'the contrast check saw added, deleted and changed-word text');
+    }
+  }
+  await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+  await page.locator('.chg-seg-btn[data-mode="unified"]').click(); await settle(500);
+  // pure additions are not underlined end to end: a new file has no changed-word marks, a modified line keeps them
+  await page.locator('.chg-row', { hasText: 'Toolbar.tsx' }).click(); await settle(800);
+  assert.equal(await page.locator('.chg-file[data-path="web/Toolbar.tsx"] .cm-line.chg-pure').count() >= 1, true, 'the lines of a new file are marked as pure additions');
+  assert.equal(await page.locator('.chg-file[data-path="web/Toolbar.tsx"] .cm-changedText').evaluateAll((els) => els.every((el) => getComputedStyle(el).boxShadow === 'none')), true, 'no underline on an all-new line');
+  await page.locator('.chg-row', { hasText: 'service.py' }).click();
+  await page.locator('.chg-file[data-path="src/service.py"] .cm-changedText').first().waitFor({ timeout: 15000 });
+  assert.equal(await page.locator('.chg-file[data-path="src/service.py"] .cm-line:not(.chg-pure) .cm-changedText').evaluateAll((els) => els.length > 0 && els.some((el) => getComputedStyle(el).boxShadow !== 'none')), true, 'changed words inside modified lines are still underlined');
+  // binary and mode-only files say so instead of +0 −0; an empty side shows no gutter
+  assert.match(await page.locator('.chg-row', { hasText: 'assets-logo.png' }).innerText(), /binary/);
+  assert.match(await page.locator('.chg-row', { hasText: 'run.sh' }).innerText(), /mode/);
+  await page.locator('.chg-seg-btn[data-mode="split"]').click(); await settle(1000);
+  await page.locator('.chg-row', { hasText: 'Toolbar.tsx' }).click(); await settle(800);
+  assert.equal(await page.locator('.chg-file[data-path="web/Toolbar.tsx"] .cm-mergeViewEditor').first().locator('.cm-gutters').evaluate((el) => getComputedStyle(el).visibility), 'hidden', 'the empty old side of a new file shows no numbered line');
+  await page.locator('.chg-seg-btn[data-mode="unified"]').click(); await settle(500);
 
   assert.deepEqual(page.errors, [], 'no page errors'); assert.deepEqual(page.csp, [], 'no CSP problems'); assert.deepEqual(page.writes, [], 'no write request');
   await context.close();

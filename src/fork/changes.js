@@ -535,6 +535,7 @@ class Changes {
     const norm = (text) => (text == null ? null : text.replace(/\r\n/g, '\n'));
     const oldText = norm(oldRaw), newText = norm(newRaw);
     result.eol = eol; result.lossy = lossy || undefined;
+    if ((oldText == null || newText == null) && !oldText && !newText) return { ...result, kind: 'card', reason: 'empty', note: file.status === 'D' ? 'An empty file was deleted.' : file.status === 'R' ? 'An empty file was renamed.' : 'This file is empty.' };
     if (oldText != null && oldText === newText) return { ...result, kind: 'identical' };   // a mode or line-ending change only
     const heavy = forcePatch || Math.max(sizes.old || 0, sizes.new || 0) > MAX_EDITOR_BYTES || Math.max(maxLine(oldText || ''), maxLine(newText || '')) > LIMITS.line;
     if (heavy) return { ...result, ...await this.patch(ctx, listing, file, newText) };

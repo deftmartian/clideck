@@ -136,8 +136,13 @@ export function nameFor(file) {
   wrap.append(nameNode(file.oldPath), t("span", "chg-arrow", "→"), nameNode(file.path));
   return wrap;
 }
-export function counts(additions, deletions, { unknown = false } = {}) {
+// `binary` and `modeOnly` have no line counts to show: say what the file is instead of "+0 −0".
+// what a file's counts cell shows: a binary file or a mode-only change has no lines to count
+export const countOptions = (meta) => ({ unknown: !!meta.countsUnknown, binary: !!meta.binary, modeOnly: !meta.binary && !meta.additions && !meta.deletions && !!meta.mode && meta.status === "M" });
+export function counts(additions, deletions, { unknown = false, binary = false, modeOnly = false } = {}) {
   const wrap = t("span", "chg-counts");
+  if (binary) { wrap.append(t("span", "chg-dim", "binary")); return wrap; }
+  if (modeOnly) { wrap.append(t("span", "chg-dim", "mode")); return wrap; }
   if (unknown) { wrap.append(t("span", "chg-dim", "–")); return wrap; }
   wrap.append(t("span", "chg-add", "+" + additions), t("span", "chg-del", "−" + deletions));
   return wrap;
@@ -171,7 +176,7 @@ export function fileCard(meta, { open = true, onToggle } = {}) {
     title.replaceChildren(badge(next.status), nameFor(next));
     right.replaceChildren(updated);
     if (next.mode) right.append(t("span", "chg-mode", next.mode[0] + " \u2192 " + next.mode[1]));
-    right.append(marks(next.flags), counts(next.additions || 0, next.deletions || 0, { unknown: !!next.countsUnknown }));
+    right.append(marks(next.flags), counts(next.additions || 0, next.deletions || 0, countOptions(next)));
     toggle.setAttribute("aria-label", "Toggle " + next.path);
   };
   repaint(meta);
