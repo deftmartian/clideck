@@ -1,8 +1,7 @@
 'use strict';
 
-// Fork: required by repository path, not through the static root, so the engine does not depend on what the
-// client build ships under dist/public. The file is an unbundled ES module (Node >= 22.12 requires it).
-const { installScrollbackPreservation } = require('../../public/js/terminal-scrollback.js');
+// The module ships only under dist/public (the package has no public/), so it is found through the static root.
+const { installScrollbackPreservation } = require(require('../static').publicFile('/js/terminal-scrollback.js'));
 const { Terminal } = require('@xterm/headless');
 const { SerializeAddon } = require('@xterm/addon-serialize');
 const { requireTerminalSize } = require('./terminal-size');
