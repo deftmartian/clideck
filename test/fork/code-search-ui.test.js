@@ -1,12 +1,14 @@
-// IT — the find panel's match counter (tools/code-search-ui.js): "3 of 7" is derived from one scan of the document,
+// Fork: the find panel's match counter (tools/code-search-ui.js): "3 of 7" is derived from one scan of the document,
 // and the scan runs again only when the text or the query changes or the panel opens. A scroll or a cursor move
 // must not walk the whole file. A fake view stands in for the editor; the CodeMirror state and search parser are real.
-import { EditorState } from "@codemirror/state";
-import { search, SearchQuery, setSearchQuery } from "@codemirror/search";
-const { SearchCounter, scanMatches, matchIndex, countMatches, counterText } = await import("../tools/code-search-ui.js");
+const test = require("node:test");
+const assert = require("node:assert/strict");
 
-const checks = [];
-const ok = (name, pass) => { checks.push([name, !!pass]); console.log((pass ? "  ok   " : "  FAIL ") + name); };
+test("find counter: one scan per text or query change, 'n of N' from the selection", async () => {
+const { EditorState } = await import("@codemirror/state");
+const { search, SearchQuery, setSearchQuery } = await import("@codemirror/search");
+const { SearchCounter, scanMatches, matchIndex, countMatches, counterText } = await import("../../tools/code-search-ui.js");
+const ok = (name, pass) => assert.ok(pass, name);
 
 // Count full-document walks: every scan asks the query for a cursor.
 let walks = 0;
@@ -48,5 +50,5 @@ panelOpen = false; update(view.state); panelOpen = true; update(view.state);
 ok("reopening the panel scans again", walks === 4);
 
 SearchQuery.prototype.getCursor = realGetCursor;
-if (checks.some(([, pass]) => !pass)) process.exitCode = 1;
-else console.log(`\n${checks.length}/${checks.length} code search checks passed`);
+delete globalThis.document;
+});
