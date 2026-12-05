@@ -284,3 +284,31 @@ test('paging back over one very large entry does not go quadratic', (t) => {
   assert.equal(page.turns.length, 2);
   assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`);
 });
+
+const { readFileSync } = require('node:fs');
+const { SessionPersistence } = require('../../src/persistence');
+
+test('autosave rewrites only history that changed and drops closed or merely read tails', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'clideck-history-fork-'));
+  const p = new SessionPersistence({ dataDir: dir, debounceMs: 60_000 });
+  t.after(() => { p.close(); rmSync(dir, { recursive: true, force: true }); });
+  const make = (id) => ({ id, provider: { id: 'shell' }, name: id, cwd: dir, cols: 80, rows: 24 });
+  p.register(make('a'));
+  p.register(make('b'));
+  p.appendHistory('a', 'alpha');
+  p.appendHistory('b', 'bravo');
+  p.flush();
+  const fileA = p.historyPath('a');
+  writeFileSync(fileA, 'SENTINEL');   // a clean tail must not be rewritten by the next autosave
+  p.appendHistory('b', ' more');
+  p.flush();
+  assert.equal(readFileSync(fileA, 'utf8'), 'SENTINEL');
+  assert.equal(readFileSync(p.historyPath('b'), 'utf8'), 'bravo more');
+
+  p.markClosed({ id: 'b', cols: 80, rows: 24 });
+  assert.equal(p.history.has('b'), false, 'a closed session keeps no tail in memory');
+  assert.equal(p.historyTail('b'), 'bravo more');
+  assert.equal(p.history.has('b'), false, 'reading a dormant history does not pin it');
+  p.appendHistory('b', '!');
+  assert.equal(p.historyTail('b'), 'bravo more!');
+});
