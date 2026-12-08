@@ -2,7 +2,6 @@
 const networkGuard = require('./network-guard');
 try { networkGuard.install(); }
 catch (error) { console.error(error.message); process.exit(1); }
-const { timingSafeEqual } = require('crypto');
 const http = require('http');
 const { resolve, isAbsolute } = require('path');
 const { ForkTransport, PROTOCOL: FORK_PROTOCOL } = require('./fork/transport');
@@ -72,18 +71,12 @@ const { PluginManager } = require('./plugin-manager');
 const { createAgentSessionGuide } = require('./agent-session-guide');
 const { PluginHttp } = require('./plugin-http');
 const { MAX_BACKUP_BYTES, createBackup, previewBackup, restoreBackup } = require('./backup');
-const { SHUTDOWN_WAIT_MS, guardListener, installCrashHandlers, settleWithin } = require('./fork/lifecycle');
-const { applyFramingHeaders, localPeerAndOrigin, requireLocal } = require('./fork/request-guard');
+const { SHUTDOWN_WAIT_MS, detachedFromTerminal, guardListener, installForkSignalHandlers, settleWithin } = require('./fork/lifecycle');
+const { guardHookPeer, guardHttpRequest, localPeerAndOrigin, requireLocal, verifyHookCaller } = require('./fork/request-guard');
+const { attachClipboardImages } = require('./fork/clipboard-image-http');
 
 const HOOK_ROUTE_RE = /^\/hooks\/([^/]+)\/(start|stop|idle|stop-failure|stop-cancelled|session-start|session-end|menu|context)$/;
 const MAX_SHOW_REQUEST_BYTES = MAX_CONTENT_BYTES * 6 + 16 * 1024;
-
-function tokensMatch(actual, expected) {
-  if (typeof actual !== 'string' || typeof expected !== 'string' || !expected) return false;
-  const left = Buffer.from(actual);
-  const right = Buffer.from(expected);
-  return left.length === right.length && timingSafeEqual(left, right);
-}
 
 function readJson(req, limit = 100 * 1024) {
   return new Promise((resolve, reject) => {
@@ -202,12 +195,7 @@ class HeadlessServer {
     this.updates = options.updates || null;
     this.uiVersion = options.uiVersion || createUiVersion();
     this.forkTransport = new ForkTransport(this);
-    this.clipboardImages = require('./fork/clipboard-image-http').createClipboardImageUploadHandler({
-      sessions: { getSessions: () => this.sessions },
-      guard: (req, res) => requireLocal(this, req, res),
-      sendJson,
-      store: require('./fork/clipboard-images').createClipboardImageStore({ directory: resolve(this.persistence.dataDir, 'uploads', 'images') }),
-    });
+    this.clipboardImages = attachClipboardImages(this, sendJson);
     this.requireProtocol = options.requireProtocol === true;
     this.pluginManager = options.pluginManager || new PluginManager({
       dataDir: this.persistence.dataDir,
@@ -1656,18 +1644,8 @@ class HeadlessServer {
   }
 
   async handleHttp(req, res) {
-    applyFramingHeaders(res);   // fork: every response, API and static alike
-    // One Host gate for every route. Without it, routes that forgot their own check (tasks, monitors,
-    // notifications) answered DNS-rebound pages. Allowed proxy origins still pass (isAllowedLocalHost).
-    if (!this.allowLocalHost(req)) {
-      req.resume?.();
-      sendJson(res, 403, { ok: false, error: 'host_forbidden' });
-      return;
-    }
     const pathname = String(req.url || '').split('?')[0];
-    // fork: no /api route answers a same-site or cross-site GET, including the upstream ones that check only Origin.
-    // A non-loopback bind is left to each route (a remote proxy is not a loopback peer).
-    if (pathname.startsWith('/api/') && isLoopbackHost(this.host) && !requireLocal(this, req, res)) return;
+    if (!guardHttpRequest(this, req, res, pathname, sendJson)) return;
     if (await handleMonitorHttp(this, req, res, readJson, sendJson)) return;
     if (await handleAgentErrorHttp(this, req, res, readJson, sendJson)) return;
     if (await handleNotificationHttp(this, req, res, readJson, sendJson)) return;
@@ -1775,34 +1753,14 @@ class HeadlessServer {
     }
 
     const match = req.method === 'POST' ? pathname.match(HOOK_ROUTE_RE) : null;
-    // Hooks are local scripts: a loopback peer (no fail-open when the address is missing) and never a browser,
-    // which always sends an Origin. Checked before the session lookup so a refusal reveals nothing about ids.
-    if (match && (!isLoopbackAddress(req.socket?.remoteAddress) || req.headers.origin !== undefined)) {
-      req.resume?.();
-      res.writeHead(403).end();
-      return;
-    }
+    if (match && !guardHookPeer(req, res)) return;
     const session = match ? this.sessions.get(match[1]) : null;
     if (!match || !session) {
       res.writeHead(404).end();
       return;
     }
 
-    // Fork: Grok and Antigravity hooks are global files, so one run inside another provider's session (or a shell)
-    // would otherwise post to it with that session's own token. The hook names its provider; a mismatch is dropped.
-    const tagged = req.headers['x-clideck-provider'];
-    if (typeof tagged === 'string' && tagged && tagged !== session.provider.id) {
-      res.writeHead(204).end();
-      return;
-    }
-
-    // A restarted terminal reuses its CliDeck ID; hooks from the old process do not. Gemini, OpenCode and Pi
-    // carry no launch token (decision D-04): a browser cannot reach this route (Origin and loopback checks).
-    if (['codex', 'claude-code', 'grok', 'antigravity'].includes(session.provider.id)
-      && !tokensMatch(req.headers['x-clideck-launch'], session.hookToken)) {
-      res.writeHead(204).end();
-      return;
-    }
+    if (!verifyHookCaller(req, res, session)) return;
 
     try {
       let payload = await readJson(req);
@@ -2263,21 +2221,11 @@ function createShutdown(server, exit = (code) => process.exit(code)) {
   };
 }
 
-// True when no standard stream is a terminal (nohup, a service, a redirected background job). Node resets an
-// inherited "ignore SIGHUP" to the default before any script runs, so nohup cannot be detected from the signal
-// mask; with no terminal, a hang-up is not a closed terminal and the engine keeps running, as it did under nohup.
-function detachedFromTerminal(runtime = process) {
-  return ![runtime.stdin, runtime.stdout, runtime.stderr].some((stream) => stream?.isTTY);
-}
-
 function installShutdownHandlers(server, runtime = process, detached = detachedFromTerminal) {
   const shutdown = createShutdown(server, (code) => runtime.exit(code));
   runtime.once('SIGINT', shutdown);
   runtime.once('SIGTERM', shutdown);
-  // fork: a closed terminal must save and stop the sessions, not kill them; without a terminal (nohup) ignore it.
-  if (detached(runtime)) runtime.on('SIGHUP', () => {});
-  else runtime.once('SIGHUP', shutdown);
-  installCrashHandlers(server, runtime);
+  installForkSignalHandlers(server, shutdown, runtime, detached);
   return shutdown;
 }
 

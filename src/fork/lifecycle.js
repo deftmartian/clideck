@@ -93,14 +93,30 @@ function installCrashHandlers(server, runtime = process, log = console.error) {
   });
 }
 
+// True when no standard stream is a terminal (nohup, a service, a redirected background job). Node resets an
+// inherited "ignore SIGHUP" to the default before any script runs, so nohup cannot be detected from the signal
+// mask; with no terminal, a hang-up is not a closed terminal and the engine keeps running, as it did under nohup.
+function detachedFromTerminal(runtime = process) {
+  return ![runtime.stdin, runtime.stdout, runtime.stderr].some((stream) => stream?.isTTY);
+}
+
+// A closed terminal saves and stops sessions; without a terminal (nohup / service) SIGHUP is ignored.
+function installForkSignalHandlers(server, shutdown, runtime = process, detached = detachedFromTerminal) {
+  if (detached(runtime)) runtime.on('SIGHUP', () => {});
+  else runtime.once('SIGHUP', shutdown);
+  installCrashHandlers(server, runtime);
+}
+
 module.exports = {
   KILL_GRACE_MS,
   REAP_WAIT_MS,
   SHUTDOWN_WAIT_MS,
   armForceKill,
   clearForceKill,
+  detachedFromTerminal,
   guardListener,
   installCrashHandlers,
+  installForkSignalHandlers,
   leadsProcessGroup,
   settleWithin,
 };

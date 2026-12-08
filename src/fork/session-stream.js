@@ -48,78 +48,128 @@ function shouldUseSnapshot(state, deltaBytes, snapshotBytes, captureMs) {
     : snapshotBytes <= deltaBytes * 0.75;
 }
 
+function newState(slot) {
+  return {
+    slot,
+    credit: slot === MAIN_SLOT ? APPLICATION_CREDIT_BYTES : SIDE_CREDIT_BYTES,
+    sessionId: null,
+    generation: null,
+    sentSeq: null,
+    ackedSeq: null,
+    phase: 'idle',
+    token: null,
+    streamId: 0,
+    resizeOwner: false,
+    inFlight: [],
+    inFlightBytes: 0,
+    lastAckAt: Date.now(),
+    consumptionBytesPerMs: null,
+    syncTargetSeq: null,
+    snapshot: null,
+    missedPongs: 0,
+  };
+}
+
+// Main lives where it always has (ws._clideckStream); side slots exist only while subscribed.
+function stateFor(ws, slot = MAIN_SLOT) {
+  if (!ws._clideckStream) ws._clideckStream = newState(MAIN_SLOT);
+  if (slot === MAIN_SLOT) return ws._clideckStream;
+  if (!ws._clideckSlots) ws._clideckSlots = new Map();
+  let state = ws._clideckSlots.get(slot);
+  if (!state) { state = newState(slot); ws._clideckSlots.set(slot, state); }
+  return state;
+}
+
+function existingSlot(ws, slot = MAIN_SLOT) {
+  return slot === MAIN_SLOT ? stateFor(ws) : ws._clideckSlots?.get(slot) || null;
+}
+
+function slotsOf(ws) {
+  return ws._clideckSlots?.size ? [stateFor(ws), ...ws._clideckSlots.values()] : [stateFor(ws)];
+}
+
+function slotTag(state) {
+  return state.slot === MAIN_SLOT ? {} : { slot: state.slot };
+}
+
+function slotName(value) {
+  return value === undefined || value === null ? MAIN_SLOT : String(value);
+}
+
+function ready(ws) {
+  return ws?.readyState === 1;
+}
+
+function projectedBacklog(ws, raw) {
+  return Number(ws.bufferedAmount || 0) + Buffer.byteLength(raw);
+}
+
+function terminateOverloaded(ws) {
+  for (const state of slotsOf(ws)) state.phase = 'awaiting-resubscribe';
+  try {
+    if (typeof ws.close === 'function') ws.close(1013, 'control backlog');
+    else ws.terminate?.();
+  } catch {
+    try { ws.terminate?.(); } catch {}
+  }
+}
+
+function resetDelivery(state) {
+  state.generation = null;
+  state.sentSeq = null;
+  state.ackedSeq = null;
+  state.inFlight = [];
+  state.inFlightBytes = 0;
+  state.syncTargetSeq = null;
+  state.snapshot = null;
+}
+
+function isCurrent(state, token, id) {
+  return state.token === token && state.sessionId === id && state.phase === 'planning' && ready(token.ws);
+}
+
+function noteInFlight(state, frame) {
+  state.inFlight.push(frame);
+  state.inFlightBytes += frame.bytes;
+}
+
+function availableCredit(state) {
+  return Math.max(0, state.credit - state.inFlightBytes);
+}
+
+function freeCredit(state, match) {
+  let bytes = 0;
+  let oldest = null;
+  const retained = [];
+  for (const frame of state.inFlight) {
+    if (match(frame)) {
+      bytes += frame.bytes;
+      oldest = oldest === null ? frame.sentAt : Math.min(oldest, frame.sentAt);
+    } else {
+      retained.push(frame);
+    }
+  }
+  state.inFlight = retained;
+  state.inFlightBytes = Math.max(0, state.inFlightBytes - bytes);
+  return { bytes, oldest };
+}
+
+function noteConsumption(state, bytes, oldest) {
+  state.lastAckAt = Date.now();
+  if (!bytes || oldest === null) return;
+  const elapsed = Math.max(1, state.lastAckAt - oldest);
+  const rate = bytes / elapsed;
+  state.consumptionBytesPerMs = state.consumptionBytesPerMs === null
+    ? rate
+    : state.consumptionBytesPerMs * 0.8 + rate * 0.2;
+}
+
 // Output is pumped directly from the replay ring in bounded frames capped at BATCH_MAX_BYTES.
 function createSessionStream({ clients, getSession, snapshot, applyResize }) {
   const resizeOwners = new Map();
   let recoveryTimer = null;
   let heartbeatTimer = null;
   let nextStreamId = 1;
-
-  function newState(slot) {
-    return {
-        slot,
-        credit: slot === MAIN_SLOT ? APPLICATION_CREDIT_BYTES : SIDE_CREDIT_BYTES,
-        sessionId: null,
-        generation: null,
-        sentSeq: null,
-        ackedSeq: null,
-        phase: 'idle',
-        token: null,
-        streamId: 0,
-        resizeOwner: false,
-        inFlight: [],
-        inFlightBytes: 0,
-        lastAckAt: Date.now(),
-        consumptionBytesPerMs: null,
-        syncTargetSeq: null,
-        snapshot: null,
-        missedPongs: 0,
-      };
-  }
-
-  // Main lives where it always has (ws._clideckStream); side slots exist only while subscribed.
-  function stateFor(ws, slot = MAIN_SLOT) {
-    if (!ws._clideckStream) ws._clideckStream = newState(MAIN_SLOT);
-    if (slot === MAIN_SLOT) return ws._clideckStream;
-    if (!ws._clideckSlots) ws._clideckSlots = new Map();
-    let state = ws._clideckSlots.get(slot);
-    if (!state) { state = newState(slot); ws._clideckSlots.set(slot, state); }
-    return state;
-  }
-
-  function existingSlot(ws, slot = MAIN_SLOT) {
-    return slot === MAIN_SLOT ? stateFor(ws) : ws._clideckSlots?.get(slot) || null;
-  }
-
-  function slotsOf(ws) {
-    return ws._clideckSlots?.size ? [stateFor(ws), ...ws._clideckSlots.values()] : [stateFor(ws)];
-  }
-
-  function slotTag(state) {
-    return state.slot === MAIN_SLOT ? {} : { slot: state.slot };
-  }
-
-  function slotName(value) {
-    return value === undefined || value === null ? MAIN_SLOT : String(value);
-  }
-
-  function ready(ws) {
-    return ws?.readyState === 1;
-  }
-
-  function projectedBacklog(ws, raw) {
-    return Number(ws.bufferedAmount || 0) + Buffer.byteLength(raw);
-  }
-
-  function terminateOverloaded(ws) {
-    for (const state of slotsOf(ws)) state.phase = 'awaiting-resubscribe';
-    try {
-      if (typeof ws.close === 'function') ws.close(1013, 'control backlog');
-      else ws.terminate?.();
-    } catch {
-      try { ws.terminate?.(); } catch {}
-    }
-  }
 
   function sendRaw(ws, raw, kind, state = stateFor(ws)) {
     if (!ready(ws)) return false;
@@ -169,16 +219,6 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     state.resizeOwner = false;
   }
 
-  function resetDelivery(state) {
-    state.generation = null;
-    state.sentSeq = null;
-    state.ackedSeq = null;
-    state.inFlight = [];
-    state.inFlightBytes = 0;
-    state.syncTargetSeq = null;
-    state.snapshot = null;
-  }
-
   function unsubscribe(ws, requestedId, slot) {
     const name = slotName(slot);
     const state = existingSlot(ws, name);
@@ -225,10 +265,6 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
     return true;
   }
 
-  function isCurrent(state, token, id) {
-    return state.token === token && state.sessionId === id && state.phase === 'planning' && ready(token.ws);
-  }
-
   function allocateStreamId() {
     const id = nextStreamId;
     nextStreamId = nextStreamId >= 0xffffffff ? 1 : nextStreamId + 1;
@@ -253,15 +289,6 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
       applyResize(id, cols, rows);
     }
     return { state, token: state.token };
-  }
-
-  function noteInFlight(state, frame) {
-    state.inFlight.push(frame);
-    state.inFlightBytes += frame.bytes;
-  }
-
-  function availableCredit(state) {
-    return Math.max(0, state.credit - state.inFlightBytes);
   }
 
   function requestResubscribe(ws, state, id, reason) {
@@ -514,33 +541,6 @@ function createSessionStream({ clients, getSession, snapshot, applyResize }) {
       );
     }
     return beginDelta(ws, state, result.session, id, cursor.seq, targetSeq, deltaBytes);
-  }
-
-  function freeCredit(state, match) {
-    let bytes = 0;
-    let oldest = null;
-    const retained = [];
-    for (const frame of state.inFlight) {
-      if (match(frame)) {
-        bytes += frame.bytes;
-        oldest = oldest === null ? frame.sentAt : Math.min(oldest, frame.sentAt);
-      } else {
-        retained.push(frame);
-      }
-    }
-    state.inFlight = retained;
-    state.inFlightBytes = Math.max(0, state.inFlightBytes - bytes);
-    return { bytes, oldest };
-  }
-
-  function noteConsumption(state, bytes, oldest) {
-    state.lastAckAt = Date.now();
-    if (!bytes || oldest === null) return;
-    const elapsed = Math.max(1, state.lastAckAt - oldest);
-    const rate = bytes / elapsed;
-    state.consumptionBytesPerMs = state.consumptionBytesPerMs === null
-      ? rate
-      : state.consumptionBytesPerMs * 0.8 + rate * 0.2;
   }
 
   function acknowledge(ws, message) {

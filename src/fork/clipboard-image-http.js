@@ -1,6 +1,9 @@
 'use strict';
 
+const { resolve } = require('path');
 const { PROTOCOL } = require('./transport');
+const { createClipboardImageStore } = require('./clipboard-images');
+const { requireLocal } = require('./request-guard');
 
 const ROUTE = /^\/api\/session\/([^/?#]+)\/clipboard-image(?:\?.*)?$/;
 
@@ -68,4 +71,13 @@ function createClipboardImageUploadHandler(options) {
   return { handle, activeUploads: () => active };
 }
 
-module.exports = { createClipboardImageUploadHandler };
+function attachClipboardImages(server, sendJson) {
+  return createClipboardImageUploadHandler({
+    sessions: { getSessions: () => server.sessions },
+    guard: (req, res) => requireLocal(server, req, res),
+    sendJson,
+    store: createClipboardImageStore({ directory: resolve(server.persistence.dataDir, 'uploads', 'images') }),
+  });
+}
+
+module.exports = { attachClipboardImages, createClipboardImageUploadHandler };

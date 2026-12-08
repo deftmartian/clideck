@@ -2,7 +2,7 @@
 
 The maintenance record for the fork: what it changes and why, what to check when
 rebasing onto the next upstream release, how to verify, and the deployment
-boundary. The fork is `2.7.0-fork.17` on upstream `6bf390a` (CliDeck 2.7.0, tag
+boundary. The fork is `2.7.0-fork.18` on upstream `6bf390a` (CliDeck 2.7.0, tag
 `v2.7.0`). The v2 engine and plugin SDK replace v1; Autopilot is retired.
 
 Order: rebase procedure, rebase hotspots, verification, deployment, the fork's
@@ -66,7 +66,7 @@ conflict but must follow upstream API changes.
 
 | File | Fork content |
 | --- | --- |
-| `src/server.js` | side shells: `session.create` with `sideOf`, close cascade (live and dormant parent), `sideOf`/`resumable` on the dormant snapshot, name checks/`/ask` skip them, project moves sync them, `/show` from a side shell goes to its parent; `split` on the live `content.show` from `/show` and from a path `content.open` (`publishContent`'s `live` argument); guard install first; transport and protocol gate; one `http-routes.handle()` call; resume refusal; shell-resume delegation (`src/fork/shells.js`); `allowLocalHost`; hook launch-token + loopback checks |
+| `src/server.js` | side shells: `session.create` with `sideOf`, close cascade (live and dormant parent), `sideOf`/`resumable` on the dormant snapshot, name checks/`/ask` skip them, project moves sync them, `/show` from a side shell goes to its parent; `split` on the live `content.show` from `/show` and from a path `content.open` (`publishContent`'s `live` argument); guard install first; transport and protocol gate; one `http-routes.handle()` call; `guardHttpRequest`, `guardHookPeer` and `verifyHookCaller` (`src/fork/request-guard.js`); `attachClipboardImages` (`src/fork/clipboard-image-http.js`); `installForkSignalHandlers` (`src/fork/lifecycle.js`); resume refusal; shell-resume delegation (`src/fork/shells.js`); `allowLocalHost` |
 | `src/session.js` | `session-methods` mixin (`clearPendingInput`); worker metadata (incl. `sideOf` on both `session.created` paths); desktop env; faint view; `fromUser`/`replay`; separate Enter and queued input; `activityTimer` & post-close output guards |
 | `src/persistence.js`, `config-store.js` | worker fields; `historyTruncated`; read-failure buffering; `lastActive`; invalid-config hold and `recover()` |
 | `src/screen.js`, `claude-screen.js` | string sequences, faint tracking, line cache |
@@ -844,6 +844,17 @@ A few lines each: the remaining `src/` and `public/js/` files in the diffstat,
 fork behaviour (`drop-it`, `paste-it`, `user-activity-it`, `ws-scheme-it`).
 
 ## Releases
+
+### 2.7.0-fork.18
+
+Maintainability cleanup pass focused on keeping upstream rebase hunks small and decomposing the largest fork modules, plus one narrow-viewport bugfix:
+
+- **Phone desktop-mode return control:** `layout-select-crowded` now hides the floating Layout select only when an open Files dock crowds it; with the dock collapsed, a phone switched into explicit desktop mode keeps its return control (fixes Firefox `mobile-restoration-browser.mjs`).
+- **`src/server.js` seam reduction:** moved the per-request HTTP/Host/loopback gate and hook peer/provider/token checks into `src/fork/request-guard.js` (`guardHttpRequest`, `guardHookPeer`, `verifyHookCaller`, `tokensMatch`), `detachedFromTerminal` and SIGHUP/crash wiring into `src/fork/lifecycle.js` (`installForkSignalHandlers`), and clipboard-image handler wiring into `src/fork/clipboard-image-http.js` (`attachClipboardImages`), removing ~50 inline fork lines from `src/server.js`.
+- **Shared browser fork helpers (`public/js/fork-util.js`):** consolidated duplicated `localStorage` wrappers, memoized lazy bundle loading, structured JSON fetch, and SVG icon markup used across the fork UI modules.
+- **Changes view decomposition (`public/js/changes/{chrome,navigation}.js`):** split the 507-line `buildChanges()` function into DOM/presentation helpers (`chrome.js`), scroll-anchor/hunk/file navigation (`navigation.js`), and the coordinator (`public/js/fork-changes-view.js`).
+- **Files dock decomposition (`public/js/files-dock/{icons,forms,tree}.js`):** split `public/js/fork-files-dock.js` (969 lines) into icon/format/path utilities, inline forms and context menu, virtualised tree rendering and keyboard navigation, and the coordinator.
+- **Code view and stream cleanup:** broke out disk-read, conflict/gone banner, and toolbar helpers from `attachEditing()` in `public/js/fork-code-view.js`, and hoisted stateless slot/socket/credit helpers out of `createSessionStream()` in `src/fork/session-stream.js`.
 
 ### 2.7.0-fork.17
 
