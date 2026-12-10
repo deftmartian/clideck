@@ -1,14 +1,19 @@
 'use strict';
 // Fork: the read-only Changes view's server half (public/js/fork-changes-view.js).
 //
-//   GET /api/changes/info?sessionId=&wt=                     -> worktrees, bases, default scope
-//   GET /api/changes/summary?sessionId=&wt=&scope=&base=     -> the complete changed-file list with counts
-//   GET /api/changes/file?sessionId=&wt=&scope=&base=&path=  -> one file's two sides (or its patch / a card)
+//   GET /api/changes/repos?sessionId=&from=&fresh=                    -> repositories to choose from (src/fork/repo-discovery.js)
+//   GET /api/changes/info?sessionId=&repo=&wt=                        -> worktrees, bases, default scope
+//   GET /api/changes/summary?sessionId=&repo=&wt=&scope=&base=        -> the complete changed-file list with counts
+//   GET /api/changes/file?sessionId=&repo=&wt=&scope=&base=&path=     -> one file's two sides (or its patch / a card)
 //
 // Nothing here writes: every git call is read-only and goes through the Git Changes plugin's hardened
 // runner (plugins/git-diff/git.js: allowlisted environment, BASE_ARGS, the folder's filter drivers switched
 // off by name, --ignore-submodules=dirty). The browser never names a free path or revision:
-//   - sessionId must be a known session; it fixes the repository (its cwd's top level);
+//   - sessionId must be a known session; it fixes the repository (its cwd's top level), unless `repo` picks another;
+//   - `repo` is an opaque id from this module's own `repos` answer for that session (a scan of folders below the
+//     session folder, or of a folder chosen with `from`); `from` is the only free path in the whole API and is only
+//     listed (readdir, lstat, a few bytes of HEAD), never handed to git. A repository's folder is lstat'ed for its
+//     `.git` again before git runs in it, and the filter-driver probe covers every selected tree as before;
 //   - `wt` is an opaque id from this module's own `git worktree list` of that repository;
 //   - `base` is a ref name that must appear in this repository's own branch list, and is resolved to a
 //     merge-base commit id before it reaches git;
@@ -22,9 +27,12 @@
 const crypto = require('crypto');
 const { promises: fsp, constants } = require('fs');
 const { spawn } = require('child_process');
-const { join, sep, isAbsolute, dirname, basename } = require('path');
+const { join, sep, isAbsolute, dirname, basename, relative } = require('path');
 const git = require('../../plugins/git-diff/git');
 const { requireLocal } = require('./request-guard');
+const { pathValue } = require('../files');
+const { discover, LIMITS: DISCOVERY_LIMITS } = require('./repo-discovery');
+const DISCOVERY_GRACE_MS = 2000;
 
 const LISTING_REUSE_MS = 2000;   // how long a file request may reuse the listing a summary just made
 const SCOPES = ['uncommitted', 'staged', 'unstaged', 'branch'];
@@ -42,12 +50,16 @@ const SNIFF = 8000;
 const MAX_UNTRACKED = 2000;                      // untracked files listed (the plugin's cap): a repository with an un-ignored node_modules must still open
 const MAX_RUNNING = 6;
 const CONTEXT_TTL_MS = 5000;
+const REPOS_TTL_MS = 30000;
+const MAX_REPO_IDS = 400, MAX_REPO_SESSIONS = 64;
+const REPO_ID = /^[0-9a-f]{16}$/;
 
 class ChangesError extends Error {
   constructor(code, message, status = 400) { super(message); this.code = code; this.status = status; }
 }
 
 const hash = (...parts) => crypto.createHash('sha1').update(parts.join('\0')).digest('hex').slice(0, 16);
+const repoIdOf = (real) => hash('repo', real);
 
 // ── parsers (pure; exported for the tests) ─────────────────────────────────────────────────────────────
 // `git status --porcelain=v2 -z`: "1 XY sub mH mI mW hH hI path", "2 XY sub mH mI mW hH hI Xscore path" + NUL +
@@ -240,8 +252,11 @@ function countLines(data) {
 
 // ── the service ────────────────────────────────────────────────────────────────────────────────────────
 class Changes {
-  constructor(server) {
+  constructor(server, options = {}) {
     this.server = server;
+    this.discovery = options.discovery || {};   // test seam: limits for repo-discovery
+    this.repoLists = new Map();  // session id + from -> { at, value }: the chooser's list (30 s)
+    this.repoIds = new Map();    // session id -> Map(repo id -> real path): what this session may name
     this.contexts = new Map();   // cwd -> { at, value }: the worktree list and filter drivers change rarely
     this.inflight = new Map();
     this.listings = new Map();
@@ -267,13 +282,110 @@ class Changes {
     return entry;
   }
 
-  // The repository the session is in, its worktrees (each with an opaque id) and the selected one.
-  async context(entry, wantedId) {
-    const cacheKey = entry.cwd;
+  // The folder git runs in: the session folder, or a repository this session's own `repos` answer listed.
+  async anchor(entry, repoId) {
+    if (!repoId) return entry.cwd;
+    const path = REPO_ID.test(repoId) ? this.repoIds.get(entry.id)?.get(repoId) : null;
+    if (!path) throw new ChangesError('bad_repo', 'Choose a repository from the list.', 400);
+    let info;
+    try { info = await fsp.lstat(join(path, '.git')); } catch { info = null; }
+    // As in discovery: a `.git` directory or `gitdir:` file, never a link, socket or other special file.
+    if (!info || (!info.isDirectory() && !info.isFile())) throw new ChangesError('not_a_repo', 'That folder is no longer a Git repository.', 409);
+    return path;
+  }
+
+  rememberRepos(entry, list) {
+    let ids = this.repoIds.get(entry.id);
+    if (!ids) {
+      ids = new Map(); this.repoIds.set(entry.id, ids);
+      if (this.repoIds.size > MAX_REPO_SESSIONS) this.repoIds.delete(this.repoIds.keys().next().value);
+    }
+    for (const repo of list) {
+      ids.delete(repo.id); ids.set(repo.id, repo.path);   // re-insert: the oldest ids fall out first
+      if (ids.size > MAX_REPO_IDS) ids.delete(ids.keys().next().value);
+    }
+  }
+
+  // The live folder of the session's process (Linux /proc), else the folder a plain shell last reported.
+  // A deadline shared by every call of one /repos request: the walk's budget plus a grace period.
+  // Reaching it also aborts `signal`, so the discovery the request gave up on stops instead of running on unseen.
+  ceiling() {
+    const at = Date.now() + (this.discovery.budgetMs ?? DISCOVERY_LIMITS.budgetMs) + (this.discovery.graceMs ?? DISCOVERY_GRACE_MS);
+    const controller = new AbortController();
+    return {
+      signal: controller.signal,
+      bound(promise) {
+        let timer;
+        return Promise.race([promise, new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new ChangesError('slow_disk', 'Looking for repositories took too long: a folder may be on a disk or mount that is not answering.', 503));
+          }, Math.max(0, at - Date.now()));
+          timer.unref?.();
+        })]).finally(() => clearTimeout(timer));
+      },
+    };
+  }
+
+  async liveFolder(entry) {
+    const pid = this.server.sessions?.get?.(entry.id)?.terminal?.pid;
+    if (pid && process.platform === 'linux') {
+      try { return await fsp.readlink(`/proc/${pid}/cwd`); } catch {}
+    }
+    return entry.shellCwd || null;
+  }
+
+  // Repositories to choose from. `from` (an absolute path) only picks where to scan; nothing here runs git.
+  async repos(query) {
+    const entry = this.session(query.get('sessionId'));
+    const rawFrom = query.get('from') || '';
+    let from = '';
+    if (rawFrom) {
+      try { from = pathValue(rawFrom); } catch { throw new ChangesError('bad_from', 'Choose an absolute folder path.', 400); }
+    }
+    const scanFrom = from || entry.cwd;
+    // Every filesystem call on this route can meet a mount that stopped answering (NFS, sshfs, autofs): all of it,
+    // the folder check included, runs under one ceiling that frees the request's slot and says why.
+    const ceiling = this.ceiling();
+    let root = null;
+    try {
+      root = await ceiling.bound(fsp.realpath(scanFrom));
+      if (!(await ceiling.bound(fsp.stat(root))).isDirectory()) root = null;
+    } catch (error) { if (error.code === 'slow_disk') throw error; root = null; }
+    if (from && !root) throw new ChangesError('bad_from', 'That folder is not available.', 400);
+    const key = [entry.id, entry.cwd, rawFrom].join('\0');
+    const cached = this.repoLists.get(key);
+    if (cached && query.get('fresh') !== '1' && Date.now() - cached.at <= REPOS_TTL_MS) {
+      this.rememberRepos(entry, cached.value.repos);
+      return cached.value;
+    }
+    return this.run('repos|' + key, async () => {
+      // The walk ends at its own budget; a call outside it (the session's or live folder's repository, a sibling, an
+      // ancestor) is held to the same ceiling.
+      const found = await ceiling.bound((async () => discover({ root, home: entry.cwd, live: await this.liveFolder(entry), siblings: !from, limits: this.discovery, signal: ceiling.signal }))());
+      const idOf = (path) => (path ? repoIdOf(path) : null);
+      const repos = found.repos.map((repo) => ({
+        id: idOf(repo.path), path: repo.path, name: basename(repo.path) || repo.path,
+        rel: root ? relative(root, repo.path) || '.' : repo.path,
+        kind: repo.kind, branch: repo.branch, active: repo.active, where: repo.where,
+      }));
+      const value = { ok: true, root: root || scanFrom, home: idOf(found.home), live: idOf(found.live), partial: found.partial, scanned: found.scanned, repos };
+      this.rememberRepos(entry, repos);
+      this.repoLists.set(key, { at: Date.now(), value });
+      if (this.repoLists.size > 64) this.repoLists.delete(this.repoLists.keys().next().value);
+      return value;
+    });
+  }
+
+  // The repository the session (or the chosen repository) is in, its worktrees (each with an opaque id) and the
+  // selected one.
+  async context(entry, wantedId, repoId = '') {
+    const anchor = await this.anchor(entry, repoId);
+    const cacheKey = anchor;
     let cached = this.contexts.get(cacheKey);
     if (!cached || Date.now() - cached.at > CONTEXT_TTL_MS) {
       const plain = git.makeGit();
-      const home = await git.resolveRepo(plain, entry.cwd);
+      const home = await git.resolveRepo(plain, anchor);
       if (!home.ok) throw new ChangesError(home.code === 'no-git' ? 'no_git' : 'not_a_repo', home.message, 409);
       const listed = (await git.listWorktrees(plain, home.repoRoot).catch(() => [{ path: home.repoRoot, branch: '', detached: false }])).slice(0, 100);
       const trees = [];
@@ -499,12 +611,14 @@ class Changes {
 
   async info(query) {
     const entry = this.session(query.get('sessionId'));
-    return this.run('info|' + entry.id + '|' + (query.get('wt') || ''), async () => {
-      const ctx = await this.context(entry, query.get('wt') || '');
+    const repoId = query.get('repo') || '';
+    return this.run('info|' + entry.id + '|' + repoId + '|' + (query.get('wt') || ''), async () => {
+      const ctx = await this.context(entry, query.get('wt') || '', repoId);
       const worker = !!entry.workerWorktree && await fsp.realpath(entry.workerWorktree).then((real) => real === ctx.selected.real, () => false);
       const isWorker = worker || /^clideck\/worker-/.test(ctx.selected.branch || '');
       return {
         ok: true, repoKey: ctx.repoKey, root: ctx.root, branch: ctx.branch, selected: ctx.selected.id,
+        repo: { id: repoIdOf(ctx.homeReal), path: ctx.homeReal, name: basename(ctx.homeReal) },
         worktrees: ctx.trees.map((tree) => ({ id: tree.id, path: tree.real, name: basename(tree.real), branch: tree.branch, detached: tree.detached, main: tree.real === ctx.trees[0].real, home: tree.real === ctx.homeReal })),
         defaultScope: isWorker ? 'branch' : 'uncommitted', bases: await this.bases(ctx),
       };
@@ -514,8 +628,9 @@ class Changes {
   async summary(query) {
     const entry = this.session(query.get('sessionId'));
     const { scope, base } = this.scopeParam(query);
-    return this.run(['summary', entry.id, query.get('wt'), scope, base].join('|'), async () => {
-      const ctx = await this.context(entry, query.get('wt') || '');
+    const repoId = query.get('repo') || '';
+    return this.run(['summary', entry.id, repoId, query.get('wt'), scope, base].join('|'), async () => {
+      const ctx = await this.context(entry, query.get('wt') || '', repoId);
       const listing = await this.list(ctx, scope, base);
       const files = listing.files.map((file) => this.publicFile(file));
       const additions = files.reduce((sum, file) => sum + file.additions, 0), deletions = files.reduce((sum, file) => sum + file.deletions, 0);
@@ -533,8 +648,9 @@ class Changes {
     const entry = this.session(query.get('sessionId'));
     const { scope, base } = this.scopeParam(query);
     const path = query.get('path') || '';
-    return this.run(['file', entry.id, query.get('wt'), scope, base, path, query.get('format')].join('|'), async () => {
-      const ctx = await this.context(entry, query.get('wt') || '');
+    const repoId = query.get('repo') || '';
+    return this.run(['file', entry.id, repoId, query.get('wt'), scope, base, path, query.get('format')].join('|'), async () => {
+      const ctx = await this.context(entry, query.get('wt') || '', repoId);
       const cached = this.cachedListing(ctx, scope, base, LISTING_REUSE_MS);
       let listing = await (cached || this.list(ctx, scope, base));
       let file = listing.files.find((item) => item.path === path);   // the only way a path is accepted
@@ -614,7 +730,7 @@ const ctx_key = (root, path, sig) => root + '\0' + path + '\0' + sig;
 const services = new WeakMap();
 const serviceFor = (server) => { if (!services.has(server)) services.set(server, new Changes(server)); return services.get(server); };
 
-const ROUTE = /^\/api\/changes\/(info|summary|file)$/;
+const ROUTE = /^\/api\/changes\/(repos|info|summary|file)$/;
 async function handle(server, req, res, pathname, { sendJson }) {
   const match = ROUTE.exec(pathname);
   if (!match || req.method !== 'GET') return false;

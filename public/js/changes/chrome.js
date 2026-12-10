@@ -19,6 +19,7 @@ const ICONS = {
   refresh: '<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>',
   wrap: '<path d="M3 6h18"/><path d="M3 12h13a3 3 0 0 1 0 6h-4"/><path d="M14 15l-2 3 2 3"/><path d="M3 18h5"/>',
   files: '<path d="M4 6h16M4 12h16M4 18h10"/>',
+  repo: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 7v10"/><path d="M18 11c0 4-6 3-12 6"/>',
 };
 const icon = (name) => svgMarkup(ICONS[name], { size: 15, strokeWidth: 1.9 });
 const button = (cls, label, inner) => {
@@ -32,6 +33,9 @@ export function createChangesDom() {
   const bar = t("div", "chg-bar");
   const filesButton = button("chg-files-btn", "Show the file list", icon("files"));
   const filesText = t("span", "chg-btn-text", "Files"); filesButton.append(filesText);
+  const repoButton = button("chg-repo-btn", "Choose a repository", icon("repo"));
+  const repoText = t("span", "chg-btn-text chg-repo-text", "Repository"); repoButton.append(repoText);
+  repoButton.setAttribute("aria-haspopup", "dialog"); repoButton.setAttribute("aria-expanded", "false");
   const treeSelect = t("select", "chg-select chg-wt"); treeSelect.setAttribute("aria-label", "Worktree"); treeSelect.hidden = true;
   const scopeGroup = t("div", "chg-seg"); scopeGroup.setAttribute("role", "group"); scopeGroup.setAttribute("aria-label", "Scope");
   const scopeButtons = new Map();
@@ -54,7 +58,7 @@ export function createChangesDom() {
   const nextFile = button("chg-next-file", "Next file (Alt+Down)", icon("nextFile"));
   const refreshButton = button("chg-refresh", "Refresh", icon("refresh"));
   const navGroup = t("div", "chg-nav"); navGroup.append(prevHunk, nextHunk, prevFile, nextFile);
-  bar.append(filesButton, treeSelect, scopeGroup, scopeSelect, baseSelect, spacer, modeGroup, wrapButton, navGroup, refreshButton);
+  bar.append(filesButton, repoButton, treeSelect, scopeGroup, scopeSelect, baseSelect, spacer, modeGroup, wrapButton, navGroup, refreshButton);
 
   const main = t("div", "chg-main");
   const list = t("aside", "chg-list"); list.setAttribute("aria-label", "Changed files");
@@ -76,7 +80,7 @@ export function createChangesDom() {
   root.append(bar, main, foot);
 
   return {
-    root, bar, filesButton, filesText, treeSelect, scopeGroup, scopeButtons, scopeSelect, baseSelect,
+    root, bar, filesButton, filesText, repoButton, repoText, treeSelect, scopeGroup, scopeButtons, scopeSelect, baseSelect,
     modeGroup, unifiedButton, splitButton, wrapButton, prevHunk, nextHunk, prevFile, nextFile, refreshButton,
     list, totals, filter, rows, scrim, scroll, notice, sectionsEl, empty, foot,
   };
@@ -183,18 +187,22 @@ export function renderFooter(foot, summary, scope, checkedAt, error) {
   foot.textContent = error ? "Couldn’t refresh: " + error + " · retrying" : where + base + clock;
 }
 
-export function renderFatal(dom, error, onRetry) {
+// `chooser(container)` fills the message with the repository list (the session folder is not a repository).
+export function renderFatal(dom, error, onRetry, chooser) {
   dom.totals.textContent = "";
   dom.empty.hidden = false;
   const retry = t("button", "chg-btn chg-retry", "Retry");
   retry.type = "button";
   retry.addEventListener("click", () => { dom.empty.hidden = true; onRetry(); });
-  const message = error.code === "not_a_repo" ? "This session’s folder is not a Git repository."
+  const choosing = !!chooser && (error.code === "not_a_repo" || error.code === "bad_repo");
+  const message = choosing ? "This folder is not a Git repository. Choose one to look at."
+    : error.code === "not_a_repo" ? "This folder is not a Git repository."
     : error.code === "no_git" ? "Git was not found on this machine."
     : error.code === "unsafe_config" ? "This repository’s Git settings can’t be read safely, so its changes are not shown."
     : error.message || "The changes could not be read.";
   dom.empty.replaceChildren(t("b", "", message));
-  if (error.code !== "not_a_repo" && error.code !== "no_git") dom.empty.append(retry);
+  if (choosing) chooser(dom.empty);
+  else if (error.code !== "not_a_repo" && error.code !== "no_git") dom.empty.append(retry);
   dom.foot.className = "chg-foot";
   dom.foot.textContent = "";
 }

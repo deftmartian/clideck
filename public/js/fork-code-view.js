@@ -293,7 +293,7 @@ export function buildCode(item, report, options = {}) {
   const bundlePromise = codeBundle.load().catch(() => null);
   host._ready = Promise.all([textPromise, bundlePromise]).then(async ([text, bundle]) => {
     if (disposed) return;
-    if (!bundle || typeof bundle.openView !== "function" || heavyReason(text) || (!bundle.matchLanguage(item.name) && !edit)) { plain(text); return; }
+    if (!bundle || typeof bundle.openView !== "function" || heavyReason(text) || (!bundle.matchLanguage(item.name, { path: item.sourcePath, text }) && !edit)) { plain(text); return; }
     const parent = h("div", "cv-editor");
     const meta = h("div", "cv-meta");
     const label = h("span", "cv-lang");
@@ -303,7 +303,7 @@ export function buildCode(item, report, options = {}) {
     host.replaceChildren(meta, banner, parent);
     try {
       controller = await bundle.openView({
-        parent, doc: text, name: item.name, wrap: wrapPref(), plain: edit,
+        parent, doc: text, name: item.name, path: item.sourcePath, wrap: wrapPref(), plain: edit,
         onChange: () => { if (host._onDirty) host._onDirty(); },
         onSave: () => { if (host._save) host._save(); },
       });

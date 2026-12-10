@@ -498,3 +498,398 @@ test('file requests reuse the listing the summary just made; a summary always re
   assert.equal(listings, 4, 'a file whose stat moved since the listing forces a fresh one');
   assert.equal(moved.additions, 2, 'and the answer follows the file');
 });
+
+// ── repository chooser: /api/changes/repos and the `repo` parameter ───────────────────────────────────────
+function plainFolder(t) {
+  const root = mkdtempSync(join(tmpdir(), 'clideck-repos-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return root;
+}
+function repoIn(parent, name, { file = 'a.txt', text = 'one\n' } = {}) {
+  const dir = join(parent, name); mkdirSync(dir, { recursive: true });
+  sh(dir, 'init', '-q', '-b', 'main'); sh(dir, 'config', 'user.name', 'T'); sh(dir, 'config', 'user.email', 't@e.invalid');
+  writeFileSync(join(dir, file), text); sh(dir, 'add', '.'); sh(dir, 'commit', '-qm', 'init');
+  return dir;
+}
+function services(cwds, options = {}) {
+  const entries = new Map(Object.entries(cwds).map(([id, cwd]) => [id, { id, cwd }]));
+  return new Changes({ persistence: { get: (id) => entries.get(id) } }, options);
+}
+const realOf = (path) => require('node:fs').realpathSync(path);
+const names = (list) => list.repos.map((r) => r.name);
+
+test('repos: a folder that is not a repository lists the repositories below it, with kinds, ids and branches', async (t) => {
+  const root = plainFolder(t);
+  const one = repoIn(root, 'one'), two = repoIn(root, 'two');
+  const nested = repoIn(join(root, 'group', 'deep'), 'three');
+  sh(one, 'branch', 'feature');
+  sh(one, 'worktree', 'add', '-q', '-b', 'wt-branch', join(root, 'one-wt'));
+  const mod = repoIn(root, 'sub-src');
+  sh(two, 'submodule', 'add', mod, 'vendor');                           // a submodule checked out inside `two`
+  sh(root, 'init', '-q', '--bare', 'bare.git');                        // a bare repository: neither listed nor descended
+  sh(join(root, 'bare.git'), 'worktree', 'add', '-q', '--orphan', '-b', 'o', join(root, 'bare-wt'));
+  mkdirSync(join(root, 'node_modules', 'pkg'), { recursive: true }); repoIn(join(root, 'node_modules'), 'hidden');
+  const svc = services({ S: root });
+  const list = await svc.repos(q({}));
+  assert.equal(list.ok, true); assert.equal(list.root, realOf(root)); assert.equal(list.home, null); assert.equal(list.live, null);
+  assert.equal(list.partial, false); assert.ok(list.scanned > 3);
+  const byName = Object.fromEntries(list.repos.map((r) => [r.name, r]));
+  assert.deepEqual(Object.keys(byName).sort(), ['bare-wt', 'one', 'one-wt', 'sub-src', 'three', 'two', 'vendor']);
+  assert.equal(byName.one.kind, 'repo'); assert.equal(byName.one.branch, 'main'); assert.equal(byName.one.where, 'below'); assert.equal(byName.one.rel, 'one');
+  assert.equal(byName['one-wt'].kind, 'worktree'); assert.equal(byName['one-wt'].branch, 'wt-branch');
+  assert.equal(byName['bare-wt'].kind, 'worktree');
+  assert.equal(byName.vendor.kind, 'submodule'); assert.equal(byName.three.rel, 'group/deep/three');
+  assert.ok(list.repos.every((r) => /^[0-9a-f]{16}$/.test(r.id) && r.active > 0));
+  assert.equal(new Set(list.repos.map((r) => r.id)).size, list.repos.length);
+  assert.ok(nested);
+  assert.ok(list.repos.every((r, i) => i === 0 || list.repos[i - 1].active >= r.active), 'newest activity first');
+});
+
+test('repos: the session folder\'s repository comes first, then the live folder\'s, then siblings and ancestors', async (t) => {
+  const root = plainFolder(t);
+  const outer = repoIn(root, 'outer'), sibling = repoIn(root, 'sibling'), live = repoIn(root, 'elsewhere');
+  const inner = repoIn(join(outer, 'packages'), 'inner');
+  const fsMod = require('node:fs');
+  const svc = services({ S: join(outer, 'packages') });
+  svc.server.sessions = new Map([['S', { terminal: { pid: process.pid } }]]);
+  const originalCwd = process.cwd();
+  process.chdir(live);                                                  // this process's own live folder stands in for the agent's
+  let list;
+  try { list = await svc.repos(q({})); } finally { process.chdir(originalCwd); }
+  void fsMod;
+  assert.equal(list.repos[0].path, realOf(outer)); assert.equal(list.repos[0].where, 'session');
+  assert.equal(list.home, list.repos[0].id);
+  assert.equal(list.repos[1].path, realOf(live)); assert.equal(list.repos[1].where, 'live'); assert.equal(list.live, list.repos[1].id);
+  const where = Object.fromEntries(list.repos.map((r) => [r.name, r.where]));
+  assert.equal(where.inner, 'below'); assert.equal(where.outer, 'session');
+  assert.ok(sibling && inner);
+  // From a folder that is itself a repository, its siblings are offered too ("nearby").
+  const own = services({ S: outer });
+  const nearby = await own.repos(q({}));
+  assert.equal(nearby.repos.find((r) => r.name === 'sibling').where, 'nearby');
+  assert.equal(nearby.repos[0].name, 'outer');
+  // A repository above the scan root is "above".
+  const deep = services({ S: join(root, 'plain-sub') });
+  mkdirSync(join(root, 'plain-sub'));
+  sh(root, 'init', '-q', '-b', 'main');
+  const above = await deep.repos(q({}));
+  assert.equal(above.repos.find((r) => r.path === realOf(root)).where, 'session', 'the repository containing the session folder is the session one');
+});
+
+test('repo: info, summary and file follow the chosen repository; unknown, forged and foreign ids are refused', async (t) => {
+  const root = plainFolder(t);
+  const a = repoIn(root, 'alpha'), b = repoIn(root, 'beta');
+  writeFileSync(join(a, 'a.txt'), 'one\nA\n'); writeFileSync(join(b, 'only-b.txt'), 'b\n');
+  sh(a, 'worktree', 'add', '-q', '-b', 'side', join(root, 'alpha-wt'));
+  const svc = services({ S: root, T: root });
+  await rejects(svc.summary(q({})), 'not_a_repo');                        // the session folder itself is no repository
+  const list = await svc.repos(q({}));
+  const idA = list.repos.find((r) => r.name === 'alpha').id, idB = list.repos.find((r) => r.name === 'beta').id;
+  const infoA = await svc.info(q({ repo: idA }));
+  assert.equal(infoA.repo.id, idA); assert.equal(infoA.repo.name, 'alpha'); assert.equal(infoA.root, realOf(a));
+  assert.deepEqual((await svc.summary(q({ repo: idA }))).files.map((f) => f.path), ['a.txt']);
+  assert.deepEqual((await svc.summary(q({ repo: idB }))).files.map((f) => f.path), ['only-b.txt']);
+  assert.equal((await svc.file(q({ repo: idA, path: 'a.txt' }))).kind, 'text');
+  await rejects(svc.file(q({ repo: idB, path: 'a.txt' })), 'not_changed');
+  for (const bad of ['0123456789abcdef', 'zz', '../x', idA.toUpperCase(), 'a'.repeat(300)]) await rejects(svc.info(q({ repo: bad })), 'bad_repo');
+  await rejects(svc.summary(q({ repo: '0123456789abcdef' })), 'bad_repo');
+  await rejects(svc.file(q({ repo: '0123456789abcdef', path: 'a.txt' })), 'bad_repo');
+  await rejects(services({ S: root }).info(q({ repo: idA })), 'bad_repo');            // never listed for this service / session
+  await rejects(svc.info(new URLSearchParams({ sessionId: 'T', repo: idA })), 'bad_repo');   // listed for S only
+  // A worktree id from repository A is not valid under B.
+  const infoA2 = await svc.info(q({ repo: idA }));
+  const wtOfA = infoA2.worktrees.find((w) => w.name === 'alpha-wt').id;
+  await rejects(svc.summary(q({ repo: idB, wt: wtOfA })), 'bad_worktree');
+  assert.equal((await svc.summary(q({ repo: idA, wt: wtOfA }))).ok, true);
+});
+
+test('repo: a repository deleted after it was listed is a not_a_repo answer, a replaced .git link too', async (t) => {
+  const root = plainFolder(t);
+  const a = repoIn(root, 'alpha'), b = repoIn(root, 'beta');
+  const svc = services({ S: root });
+  const list = await svc.repos(q({}));
+  const idA = list.repos.find((r) => r.name === 'alpha').id, idB = list.repos.find((r) => r.name === 'beta').id;
+  rmSync(join(a, '.git'), { recursive: true });
+  await rejects(svc.info(q({ repo: idA })), 'not_a_repo');
+  const elsewhere = plainFolder(t); sh(elsewhere, 'init', '-q');
+  rmSync(join(b, '.git'), { recursive: true }); symlinkSync(join(elsewhere, '.git'), join(b, '.git'));
+  await rejects(svc.info(q({ repo: idB })), 'not_a_repo');
+});
+
+test('repo: a forged .git file lists as a repository but git refuses it', async (t) => {
+  const root = plainFolder(t);
+  mkdirSync(join(root, 'forged')); writeFileSync(join(root, 'forged', '.git'), 'gitdir: /nonexistent/place\n');
+  const svc = services({ S: root });
+  const list = await svc.repos(q({}));
+  assert.deepEqual(names(list), ['forged']); assert.equal(list.repos[0].branch, '');
+  await rejects(svc.info(q({ repo: list.repos[0].id })), 'not_a_repo');
+});
+
+test('repo: a repository with hostile config is still unsafe_config when chosen from the list', async (t) => {
+  const root = plainFolder(t);
+  const bad = repoIn(root, 'bad');
+  sh(bad, 'config', 'filter.bad name.clean', 'cat'); writeFileSync(join(bad, 'a.txt'), 'x\n');
+  const svc = services({ S: root });
+  const list = await svc.repos(q({}));
+  await rejects(svc.summary(q({ repo: list.repos[0].id })), 'unsafe_config');
+});
+
+test('repos: `from` is validated and only scans; the session folder is the default', async (t) => {
+  const root = plainFolder(t), other = plainFolder(t);
+  repoIn(root, 'here'); repoIn(other, 'there');
+  const svc = services({ S: root });
+  assert.deepEqual(names(await svc.repos(q({}))), ['here']);
+  assert.deepEqual(names(await svc.repos(q({ from: other }))), ['there']);
+  assert.equal((await svc.repos(q({ from: other }))).root, realOf(other));
+  for (const bad of ['relative/path', '../x', 'a\0b', '/no/such/folder', join(root, 'here', 'a.txt'), '/' + 'x'.repeat(5000)]) await rejects(svc.repos(q({ from: bad })), 'bad_from');
+  // a repository found through `from` is usable, and listing it did not run git (a hostile .git/config is not read here)
+  const id = (await svc.repos(q({ from: other }))).repos[0].id;
+  assert.equal((await svc.summary(q({ repo: id }))).ok, true);
+});
+
+test('repos: depth, directory and time caps give partial answers; the repo cap lists the first 200', async (t) => {
+  const root = plainFolder(t);
+  repoIn(join(root, 'a', 'b', 'c'), 'deep'); repoIn(root, 'top');
+  const shallow = await services({ S: root }, { discovery: { maxDepth: 2 } }).repos(q({}));
+  assert.deepEqual(names(shallow), ['top']); assert.equal(shallow.partial, true);
+  const quiet = plainFolder(t);
+  mkdirSync(join(repoIn(quiet, 'proj'), 'src', 'a', 'b', 'c'), { recursive: true });
+  const inside = await services({ S: quiet }, { discovery: { maxDepth: 2 } }).repos(q({}));
+  assert.deepEqual(names(inside), ['proj']); assert.equal(inside.partial, false, 'a repository\'s own deep source tree is not a truncation');
+  const few = await services({ S: root }, { discovery: { maxDirs: 2 } }).repos(q({}));
+  assert.equal(few.partial, true);
+  let clock = 0;
+  const timed = await require('../../src/fork/repo-discovery').discover({ root, limits: { budgetMs: 5 }, now: () => (clock += 10) });
+  assert.equal(timed.partial, true);
+  const capped = await services({ S: root }, { discovery: { maxRepos: 1 } }).repos(q({}));
+  assert.equal(capped.repos.length, 1); assert.equal(capped.partial, true);
+  assert.equal((await services({ S: root }).repos(q({}))).partial, false);
+});
+
+test('repos: symlink loops, unreadable folders and many siblings do not break the scan', async (t) => {
+  const root = plainFolder(t);
+  repoIn(root, 'good');
+  symlinkSync(root, join(root, 'loop'));                                // a link to the scan root itself
+  mkdirSync(join(root, 'locked')); chmodSync(join(root, 'locked'), 0);
+  let list;
+  try { list = await services({ S: root }).repos(q({})); } finally { chmodSync(join(root, 'locked'), 0o755); }
+  assert.deepEqual(names(list), ['good']);
+  // siblings beyond the cap are counted as partial
+  const parent = plainFolder(t);
+  const home = repoIn(parent, 'home');
+  for (let i = 0; i < 6; i++) mkdirSync(join(parent, `d${i}`));
+  const capped = await services({ S: home }, { discovery: { maxSiblings: 3 } }).repos(q({}));
+  assert.equal(capped.partial, true);
+});
+
+test('repos: cached for 30 s per session and folder, `fresh=1` bypasses, and ids survive a cache hit', async (t) => {
+  const root = plainFolder(t);
+  repoIn(root, 'first');
+  const svc = services({ S: root });
+  const one = await svc.repos(q({}));
+  repoIn(root, 'second');
+  assert.deepEqual(names(await svc.repos(q({}))), ['first'], 'a repeat within 30 s is served from the cache');
+  assert.deepEqual(names(await svc.repos(q({ fresh: '1' }))).sort(), ['first', 'second']);
+  svc.repoIds.clear();
+  await svc.repos(q({}));
+  assert.equal((await svc.info(q({ repo: one.repos[0].id }))).ok, true, 'a cache hit re-registers the ids');
+  await rejects(svc.repos(q({ sessionId: 'nobody' })), 'unknown_session');
+});
+
+test('repo ids: capped per session and in the number of sessions', async (t) => {
+  const svc = services({ S: '/' });
+  const entry = { id: 'S' };
+  svc.rememberRepos(entry, Array.from({ length: 450 }, (_, i) => ({ id: String(i).padStart(16, '0'), path: '/p' + i })));
+  assert.equal(svc.repoIds.get('S').size, 400);
+  assert.equal(svc.repoIds.get('S').has('0000000000000449'), true); assert.equal(svc.repoIds.get('S').has('0000000000000000'), false);
+  for (let i = 0; i < 70; i++) svc.rememberRepos({ id: 'sess' + i }, [{ id: 'f'.repeat(16), path: '/p' }]);
+  assert.equal(svc.repoIds.size, 64);
+  void t;
+});
+
+test('repos: a mount point next to the session repository is not touched, and a hung call answers slow_disk on time', async (t) => {
+  const root = plainFolder(t);
+  for (const name of ['own', 'mounted']) { mkdirSync(join(root, name)); sh(join(root, name), 'init', '-q', '-b', 'main'); }
+  const { discover } = require('../../src/fork/repo-discovery');
+  const mountPoints = new Set([realOf(join(root, 'mounted'))]);
+  const found = await discover({ root: realOf(join(root, 'own')), home: realOf(join(root, 'own')), siblings: true, mountPoints });
+  assert.deepEqual(found.repos.map((r) => r.path), [realOf(join(root, 'own'))], 'the sibling on another mount is skipped');
+
+  // A filesystem call outside the walk that never comes back (a dead mount): the route gives up at the ceiling.
+  const fsp = require('node:fs').promises;
+  const real = fsp.realpath;
+  const hang = realOf(join(root, 'own'));
+  fsp.realpath = (path, ...rest) => (path === hang ? new Promise(() => {}) : real.call(fsp, path, ...rest));
+  try {
+    const svc = services({ S: hang }, { discovery: { budgetMs: 50, graceMs: 50 } });
+    const started = Date.now();
+    await rejects(svc.repos(q({})), 'slow_disk');
+    assert.ok(Date.now() - started < 1500, 'answered at the ceiling');
+  } finally { fsp.realpath = real; }
+});
+
+// ── discovery without git: a `.git` directory is all classify() needs, so these use bare folders ──
+const discovery = require('../../src/fork/repo-discovery');
+function fakeRepo(parent, name) { mkdirSync(join(parent, name, '.git'), { recursive: true }); return realOf(join(parent, name)); }
+const relsOf = (result, base) => result.repos.map((r) => require('node:path').relative(base, r.path) || '.');
+
+test('discovery: a bare repository (HEAD file, objects and refs folders) is pruned; anything less is an ordinary folder', async (t) => {
+  const root = realOf(plainFolder(t));
+  const make = (name, { head = true, objects = 'dir', refs = 'dir' } = {}) => {
+    mkdirSync(join(root, name));
+    if (head) writeFileSync(join(root, name, 'HEAD'), 'ref: refs/heads/main\n');
+    for (const [entry, kind] of [['objects', objects], ['refs', refs]]) {
+      if (kind === 'dir') mkdirSync(join(root, name, entry)); else if (kind === 'file') writeFileSync(join(root, name, entry), '');
+    }
+    fakeRepo(join(root, name), 'inner');
+  };
+  make('bare');
+  make('no-head', { head: false });
+  make('no-refs', { refs: null });
+  make('objects-file', { objects: 'file' });
+  make('refs-file', { refs: 'file' });
+  const result = await discovery.discover({ root, mountPoints: new Set() });
+  assert.deepEqual(relsOf(result, root).sort(), ['no-head/inner', 'no-refs/inner', 'objects-file/inner', 'refs-file/inner']);
+});
+
+test('discovery: a folder or root link skipped as another mount makes the answer partial', async (t) => {
+  const root = realOf(plainFolder(t));
+  fakeRepo(root, 'here');
+  const clean = await discovery.discover({ root, mountPoints: new Set(['/']) });
+  assert.deepEqual([relsOf(clean, root), clean.partial], [['here'], false], '(set-up) nothing skipped, not partial');
+
+  mkdirSync(join(root, 'nfs')); fakeRepo(join(root, 'nfs'), 'hidden');
+  const child = await discovery.discover({ root, mountPoints: new Set(['/', join(root, 'nfs')]) });
+  assert.deepEqual([relsOf(child, root), child.partial], [['here'], true], 'a mount point below the root');
+
+  const remote = realOf(plainFolder(t));
+  fakeRepo(remote, 'far');
+  rmSync(join(root, 'nfs'), { recursive: true });
+  symlinkSync(remote, join(root, 'remote-link'));
+  const linked = await discovery.discover({ root, mountPoints: new Set(['/', remote]) });
+  assert.deepEqual([relsOf(linked, root), linked.partial], [['here'], true], 'a root link into another mount');
+
+  const sibling = realOf(plainFolder(t));
+  const own = fakeRepo(sibling, 'own'); fakeRepo(sibling, 'mounted');
+  const nearby = await discovery.discover({ root: own, home: own, siblings: true, mountPoints: new Set(['/', join(sibling, 'mounted')]) });
+  assert.deepEqual([relsOf(nearby, sibling), nearby.partial], [['own'], true], 'a sibling on another mount');
+});
+
+test('anchor: a listed repository whose .git is neither a file nor a folder (a FIFO, a socket) is not_a_repo', async (t) => {
+  const root = plainFolder(t);
+  repoIn(root, 'alpha');
+  const svc = services({ S: root });
+  const id = (await svc.repos(q({}))).repos.find((r) => r.name === 'alpha').id;
+  assert.equal((await svc.anchor({ id: 'S', cwd: root }, id)), realOf(join(root, 'alpha')), '(set-up) a real .git folder anchors');
+  const fsp = require('node:fs').promises;
+  const lstat = fsp.lstat;
+  fsp.lstat = async (path, ...rest) => (String(path).endsWith('/alpha/.git')
+    ? { isDirectory: () => false, isFile: () => false, isSymbolicLink: () => false, isFIFO: () => true }
+    : lstat.call(fsp, path, ...rest));
+  t.after(() => { fsp.lstat = lstat; });
+  await rejects(svc.anchor({ id: 'S', cwd: root }, id), 'not_a_repo');
+  await rejects(svc.info(q({ repo: id })), 'not_a_repo');
+});
+
+test('discovery: a .git file\'s gitdir with a NUL byte is refused; worktrees and submodules are told apart by the target', async (t) => {
+  const root = plainFolder(t);
+  const gitFile = (name, text) => { mkdirSync(join(root, name)); writeFileSync(join(root, name, '.git'), text); return join(root, name); };
+  assert.equal(await discovery.classify(gitFile('nul', 'gitdir: /srv/x\0y\n')), null);
+  assert.equal(await discovery.classify(gitFile('none', 'not a pointer\n')), null);
+  assert.deepEqual(await discovery.classify(gitFile('wt', 'gitdir: /srv/r/.git/worktrees/w\r\n')), { kind: 'worktree', gitDir: '/srv/r/.git/worktrees/w' });
+  assert.deepEqual(await discovery.classify(gitFile('sub', 'gitdir: ../r/.git/modules/m \n')), { kind: 'submodule', gitDir: join(root, 'r/.git/modules/m') });
+  assert.equal((await discovery.classify(gitFile('plain', 'gitdir:/srv/r.git'))).kind, 'repo');
+});
+
+test('discovery: equal activity sorts by path; the session and live repositories come first', async (t) => {
+  const base = realOf(plainFolder(t));
+  fakeRepo(base, '');                                          // `base` itself is a repository: found "above" the scan
+  mkdirSync(join(base, 'scan'));
+  for (const name of ['b', 'c', 'a']) fakeRepo(join(base, 'scan'), name);
+  const scan = join(base, 'scan');
+  const plain = await discovery.discover({ root: scan, mountPoints: new Set() });
+  assert.deepEqual(relsOf(plain, base), ['.', 'scan/a', 'scan/b', 'scan/c'], 'no activity anywhere: path order, the later "above" included');
+  const homed = await discovery.discover({ root: scan, home: join(scan, 'c'), live: join(scan, 'b'), mountPoints: new Set() });
+  assert.deepEqual(relsOf(homed, base), ['scan/c', 'scan/b', '.', 'scan/a']);
+});
+
+test('discovery: a repository named by several sources keeps the strongest: session, live, below, nearby, above', async (t) => {
+  const parent = realOf(plainFolder(t));
+  const own = fakeRepo(parent, 'own'), sib = fakeRepo(parent, 'sib'), liv = fakeRepo(parent, 'liv');
+  const result = await discovery.discover({ root: parent, home: own, live: liv, siblings: true, mountPoints: new Set() });
+  const where = Object.fromEntries(result.repos.map((r) => [r.path, r.where]));
+  assert.deepEqual(where, { [own]: 'session', [liv]: 'live', [sib]: 'below' });
+  assert.deepEqual([result.home, result.live], [own, liv]);
+  const nearby = await discovery.discover({ root: own, home: own, siblings: true, mountPoints: new Set() });
+  assert.deepEqual(Object.fromEntries(nearby.repos.map((r) => [r.path, r.where])), { [own]: 'session', [sib]: 'nearby', [liv]: 'nearby' });
+});
+
+test('discovery: maxSiblings and maxRepos are exact; siblings that are links, files or skipped names are not looked at', async (t) => {
+  const parent = realOf(plainFolder(t));
+  const own = fakeRepo(parent, 'own');
+  mkdirSync(join(parent, 'd1')); mkdirSync(join(parent, 'd2'));
+  const sibs = (max) => discovery.discover({ root: own, home: own, siblings: true, limits: { maxSiblings: max }, mountPoints: new Set() });
+  assert.equal((await sibs(3)).partial, false, 'three entries, cap three');
+  assert.equal((await sibs(2)).partial, true);
+  // links, files and skipped names next to the session repository
+  const elsewhere = realOf(plainFolder(t));
+  symlinkSync(fakeRepo(elsewhere, 'target'), join(parent, 'linked'));
+  fakeRepo(parent, 'node_modules');
+  writeFileSync(join(parent, 'notes.txt'), '');
+  assert.deepEqual(relsOf(await sibs(10), parent), ['own']);
+  // the repository cap
+  const scan = realOf(plainFolder(t));
+  fakeRepo(scan, 'r1'); fakeRepo(scan, 'r2');
+  const capped = (max) => discovery.discover({ root: scan, limits: { maxRepos: max }, mountPoints: new Set() });
+  const two = await capped(2);
+  assert.deepEqual([two.repos.length, two.partial], [2, false]);
+  const one = await capped(1);
+  assert.deepEqual([one.repos.length, one.partial], [1, true]);
+});
+
+test('discovery: an abort stops the sibling and ancestor passes, not only the walk', async (t) => {
+  const base = realOf(plainFolder(t));
+  fakeRepo(base, '');                                          // an ancestor repository
+  mkdirSync(join(base, 'p'));
+  const parent = join(base, 'p');
+  const own = fakeRepo(parent, 'own'); fakeRepo(parent, 'sib');
+  const fsp = require('node:fs').promises;
+  const { readdir, lstat } = fsp;
+  t.after(() => { fsp.readdir = readdir; fsp.lstat = lstat; });
+  const all = await discovery.discover({ root: own, home: own, siblings: true, mountPoints: new Set() });
+  assert.deepEqual(relsOf(all, base).sort(), ['.', 'p/own', 'p/sib'], 'without an abort: the sibling and the ancestor');
+
+  const during = new AbortController();
+  fsp.readdir = (path, ...rest) => { if (path === parent) during.abort(); return readdir.call(fsp, path, ...rest); };
+  const siblings = await discovery.discover({ root: own, home: own, siblings: true, mountPoints: new Set(), signal: during.signal });
+  assert.deepEqual(relsOf(siblings, base), ['p/own'], 'aborted as the siblings are listed: no sibling, no ancestor');
+  assert.equal(siblings.partial, true);
+  fsp.readdir = readdir;
+
+  const climbing = new AbortController(), looked = [];
+  fsp.lstat = (path, ...rest) => { looked.push(path); if (path === join(parent, '.git')) climbing.abort(); return lstat.call(fsp, path, ...rest); };
+  const ancestors = await discovery.discover({ root: own, mountPoints: new Set(), signal: climbing.signal });
+  assert.deepEqual(relsOf(ancestors, base), ['p/own'], 'aborted on the first ancestor: the climb stops there');
+  assert.ok(!looked.includes(join(base, '.git')), 'nothing above the abort is touched');
+  assert.equal(ancestors.partial, true);
+});
+
+test('repos: reaching the ceiling aborts the discovery it gave up on', async (t) => {
+  const parent = realOf(plainFolder(t));
+  const own = fakeRepo(parent, 'own');
+  for (const name of ['s1', 's2', 's3', 's4']) mkdirSync(join(parent, name));
+  const fsp = require('node:fs').promises;
+  const lstat = fsp.lstat, looked = [];
+  fsp.lstat = (path, ...rest) => {
+    if (/\/s\d\/\.git$/.test(String(path))) {
+      looked.push(path);
+      if (looked.length === 1) return new Promise((_, reject) => setTimeout(() => reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })), 250));
+    }
+    return lstat.call(fsp, path, ...rest);
+  };
+  t.after(() => { fsp.lstat = lstat; });
+  const svc = services({ S: own }, { discovery: { budgetMs: 50, graceMs: 50 } });
+  await rejects(svc.repos(q({})), 'slow_disk');
+  await new Promise((resolve) => setTimeout(resolve, 400));    // the slow sibling answers; nothing after it is asked
+  assert.equal(looked.length, 1, `siblings looked at after the ceiling: ${looked.slice(1).join(', ')}`);
+});

@@ -109,6 +109,9 @@ export function renderVirtualTree(dock, state, height) {
 }
 
 export function handleTreeKey(event, { state, dock, rowHeight, actions }) {
+  // `/` and Ctrl+F (Cmd+F) search the file names, before the Ctrl/Meta early return below.
+  if (state && !event.altKey && !event.shiftKey && ((event.key === '/' && !event.ctrlKey && !event.metaKey)
+    || ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === 'f'))) { event.preventDefault(); actions.focusSearch(); return; }
   if (!state || event.ctrlKey || event.metaKey) return;
   if (event.altKey) {
     if (event.key === 'ArrowUp' && !event.shiftKey) { event.preventDefault(); void actions.goUp(state); }

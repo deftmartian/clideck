@@ -187,7 +187,7 @@ type(root.querySelector(".fdock-form"), "renamed.txt"); await tick();
 ok("the exact name deletes, and the row goes", requests.filter((r) => r.action === "delete").length === 1 && !names().includes("renamed.txt"));
 
 // upload by the input and by drop
-const upload = root.querySelector('input[type]');
+const upload = root.querySelectorAll("input").find((input) => input.type === "file");
 upload.files = [{ name: "up.bin" }]; upload.value = "x";
 bubbleFire(row("docs"), "click"); await tick();
 upload.onchange(); await tick(); await tick();

@@ -53,6 +53,8 @@ test('Sec-Fetch-Site: only same-origin, none or absent pass; same-site is refuse
       ['GET', '/api/config/status'],
       ['GET', '/api/tasks'],
       ['GET', `/api/files/download?sessionId=${session.id}&path=/nonexistent`],
+      ['GET', `/api/changes/repos?sessionId=${session.id}`],
+      ['GET', `/api/files/search?sessionId=${session.id}&root=/nonexistent&q=a`],
       ['GET', `/api/session/agents?callerSessionId=${session.id}`],
       ['POST', '/api/session/restore/preview', { body: {} }],
       ['POST', '/ask', { body: { target: 'x', text: 'y' } }],

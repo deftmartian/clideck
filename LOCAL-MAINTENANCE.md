@@ -2,7 +2,7 @@
 
 The maintenance record for the fork: what it changes and why, what to check when
 rebasing onto the next upstream release, how to verify, and the deployment
-boundary. The fork is `2.7.0-fork.18` on upstream `6bf390a` (CliDeck 2.7.0, tag
+boundary. The fork is `2.7.0-fork.19` on upstream `6bf390a` (CliDeck 2.7.0, tag
 `v2.7.0`). The v2 engine and plugin SDK replace v1; Autopilot is retired.
 
 Order: rebase procedure, rebase hotspots, verification, deployment, the fork's
@@ -85,12 +85,12 @@ conflict but must follow upstream API changes.
 | `public/js/ui/tab-drag.js` | ~90 changed lines vs upstream: `escape` callback (24 px side/up, 8 px down on downward pulls, 24 px during horizontal reorders), vertical start for mouse/pen only (never touch), lone-tab start for mouse/pen, window-level pointer/blur + `lostpointercapture` cleanup and detached-tab `edgeScroll` guard |
 | `public/js/ui/plugin-composition.js` | `registerShowTerminal` |
 | `public/js/app.js` | `initFork()` only |
-| `src/files.js`, `src/fork/http-routes.js`, `src/content-store.js` | code view: `saveText`/`Files.save`/`serialise` split out of `Files.mutate`; the `content-edit` route call; `ContentStore.servable()` |
+| `src/files.js`, `src/fork/http-routes.js`, `src/content-store.js` | code view: `saveText`/`Files.save`/`serialise` split out of `Files.mutate`; the `content-edit` route call; `ContentStore.servable()`; Files search: the `/api/files/search` dispatch to `src/fork/file-search.js` (`src/files.js` itself is untouched by search) |
 | `public/js/ui/files.js` | reduced to `recoverEditor` (exported, with an inline close question) and the `el` helper; the pane, the textarea editor and every `prompt()`/`confirm()` are gone (the tree is `fork-files-dock.js`) |
 | `public/js/ui/content-viewer.js` | `onOpenFailed` skips a quiet single-click open (`isQuietOpen`) |
 | `tools/build-client.js`, `public/index.html`, `public/js/fork-init.js` | code view: the second (code-split) esbuild bundle into `vendor/code/`; the `fork-code-view.css` link; `initCodeView()`, `initMarkdownEdit()`, `initDocTabs()`. Files dock: the `#th-files` header button deleted, the `fork-files-dock.css` link, `initFilesDock()` in place of `initFiles()` |
 | `public/js/ui/action-registry.js`, `public/js/fork-mobile.js`, `public/js/ui/content-renderers.js` | Changes view: `setActionFilter` hides the plugin's header action; the phone Git button finds `fork-changes/open`; `renderDiff` parses through `fork-diff-ui.js` |
-| `plugins/git-diff/git.js`, `src/fork/http-routes.js`, `tools/build-client.js` | Changes view: allowlisted git environment, `--ignore-submodules=dirty`, extra exports; the `changes` route call; `merge` as a second entry of the code-split build |
+| `plugins/git-diff/git.js`, `src/fork/http-routes.js`, `tools/build-client.js` | Changes view: allowlisted git environment, `--ignore-submodules=dirty`, extra exports; the `changes` route call (now also `/api/changes/repos`); `merge` as a second entry of the code-split build |
 | `tools/build-client.js`, `src/static.js`, `desktop/main.cjs` | mermaid as an esbuild bundle (no `node_modules` fallback); tracked-only copy and screenshot filter; lazy xterm resolution; the desktop menu moved to `desktop/lib/menu.cjs`, load, shortcut, notification and throttle fixes |
 | `tools/code-editor-entry.js` | `openView` `plain` option (no language) |
 | `public/js/notify.js`, `ui/session-menu.js` | `canAlertSession()` suppresses idle sound/browser alerts (and hides Mute) for plain shells and non-agent custom commands |
@@ -112,6 +112,8 @@ Run tests with the `CLIDECK_*` variables unset and not from inside a CliDeck
 terminal: a CliDeck terminal exports the live engine's address and some tests
 would reach it. A scrubbed shell is
 `env -u CLIDECK_URL -u CLIDECK_PORT -u CLIDECK_SESSION_ID -u CLIDECK_NEXT_SESSION_ID -u CLIDECK_HOOK_TOKEN HOME="$(mktemp -d)" <cmd>`.
+With a temporary `HOME`, the browser lanes cannot find browsers installed in
+`~/.cache/ms-playwright`; set `PLAYWRIGHT_BROWSERS_PATH` to that directory.
 
 ```sh
 npm ci
@@ -316,6 +318,43 @@ Tests: `test-ui/files-dock-it.mjs`, `files-edit-it.mjs`, and the browser lanes
 `files-dock-browser.mjs` and `files-edit-browser.mjs` (the phone drawer is in
 `mobile-restoration-browser.mjs`).
 
+*File search* (fork.19). A field between the toolbars and the tree
+(`public/js/files-dock/search.js`); `/` or `Ctrl+F` in the tree, or
+`Ctrl+Alt+P` anywhere, focuses it. Results replace the tree; Escape clears the
+query and returns to the tree. Click previews, Enter or double-click pins (the
+same `openFile` path as the tree), a directory result reveals itself in the
+tree. The scope chip offers this view's folder (the default, so Up and Session
+folder move the search too), the selected folder, the session folder, the parent
+and "Choose folder…"; a folder's context menu has "Search in this folder".
+`state.search` is per session, and the dock's poll pauses while a query is
+active. Server: `GET /api/files/search?sessionId=&root=&q=&hidden=&all=&limit=`
+in `src/fork/file-search.js` (dispatched from `src/fork/http-routes.js`, not
+`src/files.js`): `requireLocal`, a known session, `root` through `pathValue()`
+and realpath and a directory, `q` up to 200 characters, strict `limit`
+(1–200)/`hidden`/`all`, no-store. `root` is not confined to the session folder,
+like `list`. Names only, built on `src/fork/tree-walk.js` (bounded BFS, one fs
+call at a time, each raced against the deadline so a hung NFS/sshfs call is
+abandoned and the build ends; other mounts, read once from
+`/proc/self/mountinfo`, are never entered, so an autofs trigger is not touched). An index per (root, hidden, all): 150,000 entries or 16 MiB of
+path text (`truncated`), depth 24, a 20 s walk; two builds at once (a third
+answers 503 `busy` with `retry`), three kept, each dropped 30 s after it
+completes. A request waits up to 1.2 s and then answers `complete: false`; the
+client asks again every 600 ms. `.git` is always skipped; `node_modules`,
+`.terraform`, `__pycache__`, `.venv`, `venv`, `.tox`, `.mypy_cache`,
+`.pytest_cache`, `.ruff_cache`, `.cache`, `.gradle`, `.next` are skipped unless
+`all=1` (the answer names what was skipped, the UI offers "Include"); dot names
+unless `hidden=1`. No `.gitignore`. Symlinks are listed as links and never
+descended (the tree expands them); a link's `target` is its realpath's
+basename. Ranking: all terms required, smart case per term, a term with `/`
+matches the path; tiers exact basename, prefix, word start (camel humps
+included), basename substring, path substring, basename subsequence; ties go to
+the shallower, then shorter path. Measured 2026-12-10 on `~/Repos`: 11,782
+entries in 64 ms with the defaults; with `hidden=1&all=1` it hits the 150,000
+cap in 623 ms. Tests: `test/fork/file-search.test.js`,
+`test/fork/tree-walk.test.js`, `test-ui/files-search-it.mjs`, and the
+search steps in `files-dock-browser.mjs`, `files-dock-scale-browser.mjs` (typing
+over 4,000 entries) and `mobile-restoration-browser.mjs` (16 px field, 44 px rows).
+
 **Attachments and clipboard.** Attach, terminal drops and file-only pastes share
 a per-session draft tray (any file type). Two uploads run and eight wait; 32
 attachments per draft; 25 MiB per image, 100 MiB per other file; PNG/JPEG/WebP
@@ -476,7 +515,9 @@ fences, per-language tag patches for Go, JS/TS, Python, Rust, CSS and YAML, SQL
 builtin functions, a diff warning fix; checked against the real parsers in
 `test/fork/code-languages.test.js`), `tools/code-dockerfile.js` (our own
 Dockerfile tokenizer), `tools/code-shell.js` (our own sh/bash tokenizer, replacing the
-legacy mode), `tools/code-yaml.js` (YAML true/null/number colouring),
+legacy mode), `tools/code-hcl.js` (our own HCL/Terraform tokenizer: comments,
+`${}`/`%{}` interpolation with a depth cap, heredocs, block types, attribute
+keys, functions, `var.`/`local.`/`module.`… roots), `tools/code-yaml.js` (YAML true/null/number colouring),
 `tools/code-search-ui.js` (find-panel labels and the match counter), `public/css/fork-code-view.css` (the
 `--code-*` colours for dark and light; the editor's own chrome reads the app's CSS variables, so a theme switch
 repaints with no re-render). `tools/build-client.js` builds the entry as a
@@ -495,6 +536,23 @@ imports them, so the fake-DOM tests run without the bundle; the viewer imports
   other name loads the bundle and uses the code view when
   `LanguageDescription.matchFilename` knows it, so `--stdin --kind text --name
   foo.py` highlights too.
+- *Language resolution* (fork.19). Every caller goes through
+  `resolveLanguage(name, { path, text })` in `tools/code-languages.js` (cheap,
+  synchronous; `matchLanguage(name, hints)` keeps its one-argument form, so the
+  fake-DOM stubs still work). `X.j2`, `.jinja` and `.jinja2` give Jinja over the
+  language of `X` (`@codemirror/lang-jinja`, pinned in `devDependencies` and
+  imported dynamically) and over an inert base when `X` is unknown, never HTML;
+  the label reads `Jinja (YAML)` and so on. Terraform (`tf`, `tfvars`, `hcl`,
+  `tofu`; fence aliases `hcl`, `tf`, `terraform`, `tofu`); `*.tfstate` and
+  `*.tfstate.backup` are JSON, `.tf.json` stays JSON. `cfg` moved from TTCN-CFG
+  to "Properties files", which also takes systemd and NetworkManager names
+  (`service timer socket mount target path nmconnection link network netdev
+  repo`). Extensionless files under a `group_vars` or `host_vars` segment, or
+  whose first line is `---`, are YAML; a first line starting `$ANSIBLE_VAULT;`
+  means no language. Files passes `item.sourcePath` and the text; Changes hunks
+  pass only the name and path (`highlightSnippets` has no first line).
+  Re-check the three remapped stock entries when `@codemirror/language-data` is
+  bumped, and bump `lang-jinja` with it.
 - *Server.* `clideck show foo.py` no longer needs `--kind text`: an agent-shown
   file with an unknown extension is shown as `text` when it passes the UTF-8
   sniff `addOpenFile` already used (`sniffText` in `src/content-store.js`);
@@ -591,6 +649,47 @@ plugin's own header action. The plugin stays installed as a fallback.
   name that must be one of the repository's own branches (resolved to a
   merge-base commit id), and a path that must equal a path in the server's
   changed-file list for that scope. Nothing else reaches git or the filesystem.
+- *Repositories* (fork.19). `/api/changes/repos?sessionId=&from=&fresh=` lists
+  repositories as a flat list with opaque ids (`src/fork/repo-discovery.js`);
+  `info`, `summary` and `file` take an optional `repo=<id>`, and without it
+  behave exactly as before (the session folder's repository). Sources,
+  de-duplicated by realpath: the session folder's repository, the live folder's
+  (`/proc/<pid>/cwd`, else `shellCwd`), repositories below the scan root,
+  siblings (only when scanning from the session folder) and the repository
+  above `from`. Discovery runs no git: it reads only the type of `.git`, the
+  first 4 KiB of a `.git` file (`O_NOFOLLOW`; `/worktrees/` = linked worktree,
+  `/modules/` = submodule) and the first 512 bytes of HEAD (branch name, display
+  only). A `.git` symlink is ignored; bare repositories are neither listed nor
+  descended. Limits: depth 4, 4,000 directories, 2.5 s, 200 listed, 500
+  siblings; any limit sets `partial`, except a depth cut inside a found
+  repository's own tree. Cached 30 s per session, cwd and `from`; `fresh=1`
+  rescans; `/repos` is never polled and shares the 6-request busy cap. Other
+  mounts are never entered (the walk and the sibling pass skip mount points, and
+  root symlinks check their lexical `readlink()` target against
+  `/proc/self/mountinfo` before `realpath()` or `stat()` touch another mount,
+  with a second check after `realpath()` for chained symlinks; any skipped mount
+  also sets `partial`),
+  and every filesystem call of the route, the folder check included, runs under
+  one ceiling (the 2.5 s budget plus 2 s): past it the answer is `slow_disk`
+  (503) and the slot is free again. A `bad_repo` recovery rescans quietly from
+  the picked repository's own path (stored with the pick as `path`), not from a
+  folder browsed since.
+  `from` is the only free path in the API: `pathValue()`, realpath, must be a
+  directory, and is only listed (`bad_from`, 400). Ids are `sha1('repo',
+  realpath)` cut to 16 hex and valid only if this session's own `/repos`
+  answer listed them (400 per session, oldest evicted; 64 sessions); a miss is
+  `bad_repo` (400). Before git runs, `<anchor>/.git` is lstat'ed again (gone or a
+  symlink: `not_a_repo`, 409). Context and `run()` cache keys include the
+  anchor; the filter-driver probe, `makeGit` and the worktree `commonOf` check
+  are unchanged, so a worktree id from one repository fails under another
+  (`bad_worktree`). Client (`public/js/changes/repos.js`): a repository button in
+  the bar opens a filterable list (popover; a full-width sheet with 44 px rows on
+  a phone, bar and main `inert`); a session folder that is not a repository shows
+  the list in place of the old dead end. The pick is
+  `localStorage["clideck.changesRepo:<sessionId>"] = {id, from, path}`; `bad_repo`
+  refetches `/repos` once and retries, then drops the pick. Measured 2026-12-10:
+  `~/Repos` lists 37 (31 repositories, 6 worktrees) in about 40 ms; `~` lists 44
+  in about 100 ms, partial on the depth cap.
 - *Git.* Every call goes through the plugin's `makeGit` (allowlisted environment,
   `BASE_ARGS`, the folder's filter drivers switched off by name, a config the probe
   cannot read refuses the repository) with `--ignore-submodules=dirty`. Lists come
@@ -646,7 +745,7 @@ plugin's own header action. The plugin stays installed as a fallback.
 
 **Security.** One guard, `src/fork/request-guard.js` (`requireLocal`), covers
 the engine's local HTTP routes (every `/api` route on a loopback bind, uploads,
-content edit, changes, clipboard images, `/ask`, `/show`): the peer must be loopback, any `Origin`
+content edit, changes (including `/api/changes/repos`), file search, clipboard images, `/ask`, `/show`): the peer must be loopback, any `Origin`
 must be the engine's own or listed in `CLIDECK_ALLOWED_ORIGINS`, and
 `Sec-Fetch-Site` must be absent (CLI, curl), `same-origin` or `none`; a missing
 `Origin` passes, so the guard stops browsers and not another local process.
@@ -706,6 +805,8 @@ pipeline), `public/js/fork-keys.js` (chords, copy helper, labels).
 | `Ctrl+Alt+R` | Read selection aloud (plugin setting, default only) | page, code editor, composer, search field, agent terminal |
 | any plugin shortcut | Plugin action (e.g. emoji picker, unset by default) | page, text fields (modifier chords and function keys only), agent terminal |
 | `Ctrl+Alt+E` | Show or hide the Files dock; focuses its tree when it opens | page, text fields, agent terminal (not side shells) |
+| `Ctrl+Alt+P` | Open the Files dock and focus its search field (`FIXED_CHORDS.fileSearch`) | page, text fields, agent terminal (not side shells) |
+| `/`, `Ctrl+F` | Focus the Files search field | Files tree |
 | `Ctrl+Alt+\` | Move the focused tab to a new group | whole window |
 | `Ctrl+Alt+.` | Focus the next group | whole window |
 | ``Ctrl+Alt+` `` | Open a side shell | whole window |
@@ -844,6 +945,14 @@ A few lines each: the remaining `src/` and `public/js/` files in the diffstat,
 fork behaviour (`drop-it`, `paste-it`, `user-activity-it`, `ws-scheme-it`).
 
 ## Releases
+
+### 2.7.0-fork.19
+
+- **Changes view: move between repositories.** A repository picker lists the session's repository, the one the session is working in now, repositories and worktrees below the session folder (including `.claude/worktrees`), submodules and siblings, with a filter, Browse… (scan from another folder) and Rescan. A session folder that is not a repository shows the picker instead of a dead end; the pick is remembered per session. The browser still never names a folder git runs in: `/repos` is the only route that takes a path, and it runs no git. Also fixes the Retry after a failed first load, which did nothing.
+- **Terraform and Ansible highlighting.** Our own HCL tokenizer for `.tf`, `.tfvars`, `.hcl`, `.tofu`; `.tfstate` as JSON; Jinja templates (`*.j2`) highlight over their inner language instead of HTML; `ansible.cfg` and systemd/NetworkManager units read as INI; `group_vars`/`host_vars` and `---` files as YAML. Behaviour change: `.cfg` is INI, no longer TTCN-CFG.
+- **Files dock: file search.** Ranked name search with a movable scope, `/`, `Ctrl+F` and `Ctrl+Alt+P`, skip list with "Include", partial answers while the index builds.
+- **Shared bounded walker** `src/fork/tree-walk.js` for both.
+- New fork-only files: `src/fork/{tree-walk,repo-discovery,file-search}.js`, `public/js/changes/repos.js`, `public/js/files-dock/search.js`, `tools/code-hcl.js`, `test/fork/{tree-walk,file-search}.test.js`, `test-ui/files-search-it.mjs`.
 
 ### 2.7.0-fork.18
 

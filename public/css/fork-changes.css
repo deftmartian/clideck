@@ -175,5 +175,38 @@
 .chg-root.narrow .chg-spacer { display:none; }
 @media (prefers-reduced-motion: reduce) { .chg-list, .chg-toggle { transition:none; } }
 
+/* repository chooser (public/js/changes/repos.js): a popover under the bar, a full-width sheet on phones, or the body of
+   the "not a repository" message */
+.chg-repo-btn { max-width:220px; }
+.chg-repo-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+.chg-repos { display:flex; flex-direction:column; gap:8px; box-sizing:border-box; padding:10px; border:1px solid var(--border); border-radius:10px; background:var(--bg-side); color:var(--text); text-align:left; }
+.chg-repos[hidden] { display:none; }
+.chg-repos.pop { position:absolute; z-index:30; left:12px; width:min(480px, calc(100% - 24px)); max-height:min(72%, 520px); box-shadow:0 12px 36px var(--shadow); }
+.chg-repos.inline { width:min(560px, 100%); max-height:420px; margin-top:6px; }
+.chg-repos-head { display:flex; flex-direction:column; gap:6px; }
+.chg-repos-filter { width:100%; box-sizing:border-box; padding:6px 8px; border:1px solid var(--border); border-radius:7px; background:var(--surface-2); color:var(--text); font:12px var(--sans); outline:none; }
+.chg-repos-filter:focus { border-color:var(--accent); }
+.chg-repos-actions { display:flex; flex-wrap:wrap; gap:6px; }
+.chg-repos-actions [hidden] { display:none; }
+.chg-repos-close { display:none; margin-left:auto; }
+.chg-repos-list { flex:1 1 auto; min-height:0; overflow:auto; display:flex; flex-direction:column; gap:1px; }
+.chg-repo-row { display:flex; flex-direction:column; gap:1px; width:100%; padding:6px 8px; border:0; border-radius:7px; background:transparent; color:var(--text); text-align:left; font:inherit; cursor:pointer; }
+.chg-repo-row:hover, .chg-repo-row.active { background:var(--surface-2); }
+.chg-repo-row.current { background:var(--accent-soft); }
+.chg-repo-top { display:flex; align-items:baseline; gap:8px; min-width:0; }
+.chg-repo-name { font-weight:620; white-space:nowrap; }
+.chg-repo-branch { color:var(--dim); font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+.chg-repo-tag { margin-left:auto; flex:none; padding:0 6px; border:1px solid var(--border); border-radius:9px; color:var(--dim); font:500 10.5px var(--sans); }
+.chg-repo-top .chg-repo-branch + .chg-repo-tag { margin-left:auto; }
+.chg-repo-path { color:var(--dim); font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; direction:rtl; text-align:left; }
+.chg-repos-note { color:var(--dim); font:500 11.5px var(--sans); }
+.chg-root.narrow .chg-repos.pop { inset:0; left:0; width:auto; max-height:none; border:0; border-radius:0; padding:10px 10px 14px; z-index:40; }
+.chg-root.narrow .chg-repos-close { display:inline-flex; }
+.chg-root.narrow .chg-repos .chg-btn { min-height:44px; padding-inline:12px; }
+.chg-root.narrow .chg-repos-filter { min-height:44px; font-size:16px; }
+.chg-root.narrow .chg-repo-row { min-height:44px; justify-content:center; padding:8px 10px; }
+.chg-root.narrow .chg-repo-btn { max-width:140px; }
+.chg-root.narrow .chg-repo-btn .chg-repo-text { display:inline; }
+
 /* the side of a split view that has no text (a new or deleted file) shows no gutter */
 .chg-cm .cm-editor.chg-empty-doc .cm-gutters { visibility:hidden; }

@@ -78,6 +78,21 @@ try {
   console.log(`  perf (${label}): 4,000 entries, 40 renamed to sort first: new name on screen after the Refresh click in ${timing.latency.toFixed(0)} ms (includes the listing); worst frame gap ${timing.gap.toFixed(0)} ms`);
   if (!firefoxRun) assert.ok(timing.gap < 100, `a changed listing re-renders in under 100 ms (worst frame gap ${timing.gap} ms)`);
 
+  // Search over the same 4,000 entries: typing draws at most 100 results, and the page is never frozen while it does.
+  await page.evaluate(() => { window.__gap = 0; });
+  const searchField = page.locator('.fdock-search-input');
+  await searchField.click();
+  await searchField.pressSequentially('f00', { delay: 40 });
+  await page.waitForFunction(() => /Showing 100 of/.test(document.querySelector('.fdock-search-status')?.textContent || ''), null, { timeout: 8000 });
+  assert.equal(await page.locator('.fdock-res').count(), 100, 'the results page is capped at 100 rows');
+  await searchField.fill('a0039');
+  await page.waitForFunction(() => document.querySelectorAll('.fdock-res').length === 1 && document.querySelector('.fdock-res').getAttribute('aria-label') === 'a0039.txt', null, { timeout: 8000 });
+  const searchGap = await page.evaluate(() => window.__gap);
+  console.log(`  perf (${label}): searching 4,000 entries while typing: worst frame gap ${searchGap.toFixed(0)} ms`);
+  if (!firefoxRun) assert.ok(searchGap < 100, `typing a search stays under 100 ms per frame (worst frame gap ${searchGap} ms)`);
+  await searchField.press('Escape');
+  await page.locator('.fdock-tree').waitFor({ state: 'visible' });
+
   // The Layout select no longer floats over the window on desktop (it lives in Settings > Appearance).
   assert.equal(await page.evaluate(() => getComputedStyle(document.getElementById('interface-mode')).display), 'none', 'no floating Layout select on desktop');
   // At a narrow width with the desktop layout forced, the select appears in the corner and stays clear of the dock.

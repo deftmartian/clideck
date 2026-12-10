@@ -4,9 +4,8 @@ const assert = require('node:assert/strict');
 
 // Parse a source with the code view's real language table and report, per token, the semantic role the highlight
 // tags resolve to (a tag -> label highlighter, so tests assert tags, not colours).
-async function roles(name, source) {
-  const { languages } = await import('../../tools/code-languages.js');
-  const { LanguageDescription } = await import('@codemirror/language');
+async function roles(name, source, hints) {
+  const { resolveLanguage } = await import('../../tools/code-languages.js');
   const { tags: t, tagHighlighter, highlightTree } = await import('@lezer/highlight');
   const highlighter = tagHighlighter([
     { tag: t.function(t.definition(t.variableName)), class: 'def-function' },
@@ -36,7 +35,7 @@ async function roles(name, source) {
     { tag: t.heading, class: 'heading' },
     { tag: t.strikethrough, class: 'strike' },
   ]);
-  const description = LanguageDescription.matchFilename(languages, name);
+  const description = resolveLanguage(name, hints);
   const support = await description.load();
   const found = {};
   const list = [];
@@ -406,4 +405,288 @@ test('Shell: process substitution runs a command and an indexed assignment is no
   assert.deepEqual(commandsOf(list), ['tee', 'gzip']);
   list = await run('arr[0]=x\narr[i]+=y\nls\n');
   assert.deepEqual(commandsOf(list), ['ls']);
+});
+
+// ── Terraform / OpenTofu, Ansible and unit files ──
+async function matchName(name, hints) {
+  const { resolveLanguage } = await import('../../tools/code-languages.js');
+  const description = resolveLanguage(name, hints);
+  return description ? description.name : null;
+}
+
+test('Language table: Terraform, Ansible and unit-file names map to their languages', async () => {
+  for (const name of ['main.tf', 'terraform.tfvars', 'prod.auto.tfvars', 'x.hcl', '.terraform.lock.hcl', 'x.tofu']) assert.equal(await matchName(name), 'Terraform', name);
+  for (const name of ['terraform.tfstate', 'terraform.tfstate.backup', 'x.tf.json']) assert.equal(await matchName(name), 'JSON', name);
+  for (const name of ['ansible.cfg', 'setup.cfg', 'unit.service', 'x.timer', 'x.socket', 'x.mount', 'x.target', 'x.path', 'x.nmconnection', 'x.link', 'x.network', 'x.netdev', 'epel.repo', 'app.ini']) assert.equal(await matchName(name), 'Properties files', name);
+  assert.equal(await matchName('site.yml'), 'YAML');
+  assert.equal(await matchName('mystery.zzz'), null);
+  assert.equal(await matchName('Makefile.txt'), null);
+});
+
+test('Language table: .j2 is Jinja over the language of the inner name, not over HTML', async () => {
+  assert.equal(await matchName('site.yml.j2'), 'Jinja (YAML)');
+  assert.equal(await matchName('unit.service.j2'), 'Jinja (Properties files)');
+  assert.equal(await matchName('main.tf.jinja'), 'Jinja (Terraform)');
+  assert.equal(await matchName('index.html.j2'), 'Jinja (HTML)');
+  assert.equal(await matchName('thing.zzz.jinja2'), 'Jinja');
+  assert.equal(await matchName('motd.j2'), 'Jinja');
+  assert.equal(await matchName('.j2'), 'Jinja');   // a bare ".j2" has no inner name: plain Jinja
+  assert.equal(await matchName('hosts.j2', { path: 'roles/x/templates/hosts.j2', text: '---\na: 1\n' }), 'Jinja (YAML)');
+});
+
+test('Language table: extensionless Ansible variable files and --- files are YAML; a vault is none', async () => {
+  assert.equal(await matchName('all', { path: 'inventory/group_vars/all' }), 'YAML');
+  assert.equal(await matchName('web1', { path: '/srv/ansible/host_vars/web1' }), 'YAML');
+  assert.equal(await matchName('all', { path: 'group_vars\\all' }), 'YAML');
+  assert.equal(await matchName('inventory', { path: 'inventory', text: '---\nall:\n' }), 'YAML');
+  assert.equal(await matchName('inventory', { path: 'inventory', text: '--- \r\nall:\n' }), 'YAML');
+  assert.equal(await matchName('inventory', { path: 'inventory', text: '----\nx' }), null);
+  assert.equal(await matchName('notes', { path: 'docs/notes', text: 'plain words\n' }), null);
+  assert.equal(await matchName('all', { path: 'other/all', text: 'x\n' }), null);
+  assert.equal(await matchName('vault.yml', { path: 'group_vars/all/vault.yml', text: '$ANSIBLE_VAULT;1.1;AES256\n6162\n' }), null);
+  assert.equal(await matchName('all', { path: 'group_vars/all', text: '$ANSIBLE_VAULT;1.1;AES256\n6162\n' }), null);
+  assert.equal(await matchName('vault.yml.j2', { text: '$ANSIBLE_VAULT;1.1;AES256\n' }), null);
+});
+
+const TF_SAMPLE = [
+  '# comment',
+  'resource "aws_instance" "web" {',
+  '  ami   = var.ami',
+  '  count = length(var.list) > 0 ? 1 : 0',
+  '  tags = {',
+  '    Name = "web-${local.env}-$${x}"',
+  '  }',
+  '  dynamic "ingress" {',
+  '    for_each = [for s in var.ports : s if s > 1]',
+  '  }',
+  '}',
+  'variable foo { type = list(string) }',
+  'locals { on = true, off = null }',
+  '',
+].join('\n');
+
+test('Terraform: block types, keys, labels, functions, namespaces, types and literals', async () => {
+  const { found, list } = await roles('main.tf', TF_SAMPLE);
+  assert.equal(found['# comment'], 'comment');
+  assert.equal(found.resource, 'keyword');
+  assert.equal(found.dynamic, 'keyword');
+  assert.equal(found.variable, 'keyword');
+  assert.equal(found['"aws_instance"'], 'string');
+  assert.equal(found.foo, 'def-var');           // a bare block label
+  assert.equal(found.ami, 'def-prop');
+  assert.equal(found.tags, 'def-prop');
+  assert.equal(found.Name, 'def-prop');
+  assert.equal(found.for_each, 'def-prop');
+  assert.equal(found.length, 'function');
+  assert.equal(found.var, 'namespace');
+  assert.equal(found.local, 'namespace');
+  assert.equal(found.for, 'control');
+  assert.equal(found.in, 'control');
+  assert.equal(found.if, 'control');
+  assert.equal(found.list, 'type');
+  assert.equal(found.string, 'type');
+  assert.equal(found['0'], 'constant');
+  assert.equal(found.true, 'constant');
+  assert.equal(found.null, 'constant');
+  assert.equal(found['='], 'operator');
+  assert.equal(found['>'], 'operator');
+  // attribute access after a dot is plain: var.ami, var.list
+  assert.ok(!list.some(([text, cls]) => (text === 'ami' && cls !== 'def-prop') || text === 'ports'), 'attributes after a dot stay plain');
+});
+
+test('Terraform: interpolation nests inside strings, $${ is an escape, directives are control words', async () => {
+  const { list } = await roles('main.tf', 'a = "x-${upper(var.n["k${y}"])}-$${z}-%{ if v }1%{ else }2%{ endif }"\n');
+  const at = (text, nth = 0) => list.filter(([t]) => t === text)[nth][1];
+  assert.equal(at('upper'), 'function');
+  assert.equal(at('var'), 'namespace');
+  assert.equal(at('"k'), 'string');   // a string inside an expression inside a string
+  assert.equal(at('if'), 'control');
+  assert.equal(at('else'), 'control');
+  assert.equal(at('endif'), 'control');
+  assert.ok(list.some(([t, c]) => /\$\$\{z\}/.test(t) && c === 'string'), 'the escape stays inside the string');
+  assert.ok(!list.some(([t]) => t === 'z'), 'nothing inside $${ } is an expression');
+});
+
+test('Terraform: heredocs run to their tag, hold interpolation, and `<<-` allows an indented tag', async () => {
+  const src = 'a = <<EOT\n  text ${var.x} and "quote\n  not = "key"\nEOT\nb = 1\nc = <<-IND\n    body\n    IND\nd = 2\n';
+  const { list } = await roles('main.tf', src);
+  const cls = (text) => (list.find(([t]) => t === text) || [])[1];
+  assert.equal(cls('<<EOT'), 'meta');
+  assert.equal(cls('EOT'), 'meta');
+  assert.equal(cls('var'), 'namespace');
+  assert.ok(!list.some(([t, c]) => /not/.test(t) && c === 'def-prop'), 'no key inside a heredoc body');
+  assert.equal(cls('b'), 'def-prop');
+  assert.equal(cls('<<-IND'), 'meta');
+  assert.equal(cls('d'), 'def-prop');
+  assert.equal(list.filter(([t]) => t === '2').length, 1);
+});
+
+test('Terraform: block comments span lines; # and // end at the line', async () => {
+  const { list } = await roles('main.tf', 'a = 1 /* one\ntwo = 3\nthree */ b = 2 // tail\nc = 3 # tail\n');
+  const comments = list.filter(([, c]) => c === 'comment').map(([t]) => t);
+  assert.deepEqual(comments, ['/* one', 'two = 3', 'three */', '// tail', '# tail']);
+  assert.equal(list.find(([t]) => t === 'b')[1], 'def-prop');
+});
+
+test('Terraform: an unterminated string ends with its line and the next line is code again', async () => {
+  const { list } = await roles('main.tf', 'a = "never closed ${var.x\nb = 2\nresource "t" "n" {\n  c = 1\n}\n');
+  const cls = (text) => (list.find(([t]) => t === text) || [])[1];
+  assert.equal(cls('b'), 'def-prop');
+  assert.equal(cls('resource'), 'keyword');
+  assert.equal(cls('c'), 'def-prop');
+});
+
+test('Terraform: nesting is capped however many openers stay unclosed', async () => {
+  const { hclMode } = await import('../../tools/code-hcl.js');
+  const state = hclMode.startState();
+  const { StringStream } = await import('@codemirror/language');
+  for (const opener of ['{"', '(', '[', '"${', '<<EOT\n${']) {
+    for (let i = 0; i < 400; i++) {
+      const line = opener.repeat(8);
+      const stream = new StringStream(line, 2, 2);
+      while (!stream.eol()) { stream.start = stream.pos; hclMode.token(stream, state); }
+      assert.ok(state.stack.length <= 64, 'stack stays within the cap');
+    }
+  }
+  const copy = hclMode.copyState(state);
+  assert.notEqual(copy.stack, state.stack);
+});
+
+test('Terraform: a long unterminated heredoc and a long line stay fast and bounded', async () => {
+  const body = ('x = <<EOT\n' + 'line ${a} %{ if b }\n'.repeat(5000));
+  const started = Date.now();
+  const { list } = await roles('main.tf', body + 'a'.repeat(100000) + '\n');
+  assert.ok(list.length > 0);
+  assert.ok(Date.now() - started < 5000, 'tokenizes in a bounded time');
+});
+
+test('Jinja over YAML: keys and Jinja tags colour together', async () => {
+  const { found, list } = await roles('site.yml.j2', '---\nname: {{ item.name }}\n{% for a in b %}\nx: 1\n{% endfor %}\n');
+  assert.equal(list.find(([t]) => t === 'name')[1], 'def-prop');
+  assert.equal(found.x, 'def-prop');
+  assert.equal(found.for, 'control');
+  assert.equal(found.endfor, 'control');
+});
+
+test('Jinja over a unit file: sections and keys colour; Jinja tags colour; there are no HTML tags', async () => {
+  const { found, list } = await roles('unit.service.j2', '[Service]\nExecStart={{ bin }} -x\n{% if a %}\nRestart=always\n{% endif %}\n');
+  assert.equal(found.ExecStart, 'def-var');
+  assert.equal(found.if, 'control');
+  assert.ok(!list.some(([, c]) => c === 'tag'), 'no HTML tag colours');
+});
+
+test('Jinja over an unknown type: only the Jinja syntax is coloured, never HTML', async () => {
+  const { list } = await roles('thing.zzz.j2', '<div class="a">{{ x }}</div> & {% if y %}z{% endif %}\n');
+  assert.ok(!list.some(([, c]) => c === 'tag' || c === 'attr'), 'the template text is not parsed as HTML');
+  assert.ok(list.some(([t, c]) => t === 'if' && c === 'control'));
+});
+
+test('ansible.cfg is INI (Properties), not TTCN-CFG', async () => {
+  const { list } = await roles('ansible.cfg', '[defaults]\ninventory = hosts\n# note\n');
+  assert.deepEqual(list.filter(([, c]) => c === 'comment').map(([t]) => t), ['# note']);
+  assert.ok(list.some(([t, c]) => /inventory/.test(t) && c === 'def-var'));
+});
+
+test('group_vars/all and a leading --- are YAML', async () => {
+  const a = await roles('all', 'ntp_server: pool.ntp.org\nlist:\n  - a\n', { path: 'inventory/group_vars/all' });
+  assert.equal(a.found.ntp_server, 'def-prop');
+  const b = await roles('inventory', 'ntp: 1\n', { path: 'inventory', text: '---\nntp: 1\n' });
+  assert.equal(b.found.ntp, 'def-prop');
+});
+
+test('usesYaml: YAML and Jinja over YAML get the scalar colouring; nothing else does', async () => {
+  const { usesYaml, resolveLanguage } = await import('../../tools/code-languages.js');
+  assert.equal(usesYaml(resolveLanguage('a.yaml')), true);
+  assert.equal(usesYaml(resolveLanguage('site.yml.j2')), true);
+  for (const name of ['main.tf', 'unit.service.j2', 'motd.j2', 'a.json']) assert.equal(usesYaml(resolveLanguage(name)), false, name);
+  assert.equal(usesYaml(null), false);
+  assert.equal(usesYaml(undefined), false);
+});
+
+test('TTCN-CFG keeps its name and alias but gives up .cfg', async () => {
+  const { languages, resolveLanguage } = await import('../../tools/code-languages.js');
+  const ttcn = languages.find((language) => language.name === 'TTCN_CFG');
+  assert.ok(ttcn, 'still listed');
+  assert.deepEqual(ttcn.extensions, []);
+  assert.ok(ttcn.alias.includes('ttcn_cfg'));
+  assert.equal(resolveLanguage('x.cfg').name, 'Properties files');
+});
+
+test('Jinja over YAML: booleans, null and numbers in the template text are found too (the YAML tree is an overlay)', async () => {
+  const { scalarRanges } = await import('../../tools/code-yaml.js');
+  const { resolveLanguage } = await import('../../tools/code-languages.js');
+  const src = '---\nname: {{ item.name }}\non: true\n{% for a in b %}\nport: 8080\nq: "1"\n{% endfor %}\nz: ~\n';
+  const tree = (await resolveLanguage('site.yml.j2').load()).language.parser.parse(src);
+  const ranges = scalarRanges(tree, (a, b) => src.slice(a, b), 0, src.length);
+  assert.deepEqual(ranges.map(([a, b]) => src.slice(a, b)), ['true', '8080', '~']);
+  assert.ok(ranges.every(([a], i) => i === 0 || ranges[i - 1][0] < a), 'in document order');
+  const part = scalarRanges(tree, (a, b) => src.slice(a, b), src.indexOf('port'), src.length);
+  assert.deepEqual(part.map(([a, b]) => src.slice(a, b)), ['8080', '~'], 'limited to the range asked for');
+});
+
+test('Jinja over YAML: an overlay that starts after a leading tag is offset correctly and not searched outside the window', async () => {
+  const { scalarRanges } = await import('../../tools/code-yaml.js');
+  const { resolveLanguage } = await import('../../tools/code-languages.js');
+  const { NodeProp } = await import('@lezer/common');
+  const parse = async (src) => (await resolveLanguage('site.yml.j2').load()).language.parser.parse(src);
+  const overlayStart = (tree) => { let at = null; tree.iterate({ enter(n) { const m = n.tree && n.tree.prop(NodeProp.mounted); if (m && m.overlay && at === null) at = n.from + m.overlay[0].from; } }); return at; };
+
+  const src = '{# header #}\na: true\n';
+  const tree = await parse(src);
+  assert.ok(overlayStart(tree) > 0, '(set-up) the YAML overlay starts after the comment');
+  const all = scalarRanges(tree, (a, b) => src.slice(a, b), 0, src.length);
+  assert.deepEqual(all, [[src.indexOf('true'), src.indexOf('true') + 4]], 'document positions, offset by where the overlay starts');
+  assert.deepEqual(scalarRanges(tree, (a, b) => src.slice(a, b), 0, 10), []);
+
+  // A constant at the very start of the overlay, with the window ending before the overlay begins.
+  const edge = '{# header #}true\n';
+  const edgeTree = await parse(edge);
+  assert.equal(overlayStart(edgeTree), edge.indexOf('true'), '(set-up) the overlay starts at the constant');
+  assert.deepEqual(scalarRanges(edgeTree, (a, b) => edge.slice(a, b), 0, edge.length), [[12, 16]]);
+  assert.deepEqual(scalarRanges(edgeTree, (a, b) => edge.slice(a, b), 0, 10), [], 'an overlay after the window is not walked');
+});
+
+test('Terraform: object keys take `:` or `=`, a block body only `=`; `==` is not an assignment', async () => {
+  const { list } = await roles('main.tf', 'm = {\n  a: 1\n  b = 2\n  c == 3\n}\nresource "t" "n" {\n  k: 1\n  j = 2\n}\n');
+  const cls = (text) => (list.find(([t]) => t === text) || [])[1];
+  assert.equal(cls('a'), 'def-prop');
+  assert.equal(cls('b'), 'def-prop');
+  assert.notEqual(cls('c'), 'def-prop');
+  assert.equal(cls('k'), 'keyword', 'a colon in a block body is no key: the word starts a statement');
+  assert.equal(cls('j'), 'def-prop');
+});
+
+test('Terraform: directive words are control words only inside %{ }', async () => {
+  const { list } = await roles('main.tf', 'a = "%{ for x in y }${x}%{ endfor }"\nb = "${ endfor }"\nc = endif\nd = else\n');
+  assert.deepEqual(list.filter(([t]) => ['endfor', 'endif', 'else'].includes(t)).map(([t, c]) => `${t}:${c}`), ['endfor:control']);
+});
+
+test('Terraform: ... && || != are operators, a lone dot is punctuation', async () => {
+  const { found } = await roles('main.tf', 'v = f(xs...) && a || b != c\nw = var.x\n');
+  for (const op of ['...', '&&', '||', '!=']) assert.equal(found[op], 'operator', op);
+  assert.equal(found['.'], 'punct');
+});
+
+test('Terraform: a namespace word is a namespace only before .name', async () => {
+  const { list } = await roles('main.tf', 'a = var.x\nb = var\nc = local.0\nd = foo.bar\ne = self.id\n');
+  assert.deepEqual(list.filter(([, c]) => c === 'namespace').map(([t]) => t), ['var', 'self']);
+});
+
+test('Terraform: openers beyond the depth cap are counted, so their closers balance and the next line is code', async () => {
+  const { hclMode } = await import('../../tools/code-hcl.js');
+  const { StringStream } = await import('@codemirror/language');
+  const run = (state, line) => {
+    const stream = new StringStream(line, 2, 2), out = [];
+    while (!stream.eol()) { stream.start = stream.pos; const style = hclMode.token(stream, state); out.push([stream.current(), style]); }
+    return out;
+  };
+  for (const [open, close] of [['(', ')'], ['{', '}'], ['[', ']']]) {
+    const state = hclMode.startState();
+    run(state, 'x = ' + open.repeat(70));
+    assert.deepEqual([state.stack.length, state.over], [64, 6], `${open}: 64 frames kept, 6 counted`);
+    run(state, close.repeat(70));
+    assert.deepEqual([state.stack.length, state.over], [0, 0], `${close}: all closed`);
+    assert.deepEqual(run(state, 'b = 1')[0], ['b', 'key'], 'back at the top level');
+    assert.deepEqual(run(state, 'resource "t" "n" {')[0], ['resource', 'keyword']);
+  }
 });

@@ -74,3 +74,15 @@ test('a config held for recovery is neither changed nor marked', () => {
   assert.deepEqual(migrateShortcutDefaults(store, dataDir), []);
   assert.equal(existsSync(join(dataDir, SHORTCUT_MIGRATION_MARKER)), false);
 });
+
+test('no plugin default shortcut, and not the Trim & Copy default, takes one of the fixed window chords (Ctrl+Alt+P is file search)', async (t) => {
+  const { FIXED_CHORDS, TRIM_COPY_DEFAULT } = await import(require('node:url').pathToFileURL(join(__dirname, '..', '..', 'public', 'js', 'fork-keys.js')).href);
+  assert.equal(FIXED_CHORDS.fileSearch, 'Ctrl+Alt+KeyP');
+  const fixed = Object.values(FIXED_CHORDS);
+  assert.equal(new Set(fixed).size, fixed.length, 'the fixed chords are distinct');
+  const manager = await open(dirFor());
+  t.after(() => manager.close());
+  const defaults = [TRIM_COPY_DEFAULT, ...Object.values(shortcuts(manager))].filter(Boolean);
+  assert.ok(defaults.length >= 3);
+  for (const chord of defaults) assert.ok(!fixed.includes(chord), `${chord} is a fixed chord`);
+});

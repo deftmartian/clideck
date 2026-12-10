@@ -1,6 +1,6 @@
 {
   "name": "clideck",
-  "version": "2.7.0-fork.18",
+  "version": "2.7.0-fork.19",
   "description": "Run AI agents from different providers, let them work with you and each other, and view their work in one place",
   "main": "src/server.js",
   "bin": {
@@ -51,6 +51,7 @@
   },
   "devDependencies": {
     "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-jinja": "6.0.1",
     "@codemirror/lang-markdown": "6.5.3",
     "@codemirror/lang-sql": "6.10.0",
     "@codemirror/language": "6.13.1",
@@ -60,6 +61,7 @@
     "@codemirror/search": "6.7.3",
     "@codemirror/state": "6.7.6",
     "@codemirror/view": "6.44.2",
+    "@lezer/common": "1.5.7",
     "@lezer/highlight": "1.2.5",
     "@xterm/addon-unicode11": "0.10.0-beta.301",
     "@xterm/addon-webgl": "0.20.0-beta.300",

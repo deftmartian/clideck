@@ -4,8 +4,8 @@
 // so the fake-DOM tests (plain Node) never need them.
 import { EditorState, Compartment, StateEffect, StateField, Text } from "@codemirror/state";
 import { Decoration, EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, highlightSpecialChars } from "@codemirror/view";
-import { LanguageDescription, syntaxHighlighting, bracketMatching, indentOnInput, foldGutter, foldKeymap } from "@codemirror/language";
-import { languages } from "./code-languages.js";
+import { syntaxHighlighting, bracketMatching, indentOnInput, foldGutter, foldKeymap } from "@codemirror/language";
+import { resolveLanguage, usesYaml } from "./code-languages.js";
 import { search, searchKeymap, openSearchPanel, highlightSelectionMatches } from "@codemirror/search";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { searchPhrases, searchCounter } from "./code-search-ui.js";
@@ -27,8 +27,9 @@ const markField = StateField.define({
 });
 
 // Cheap and synchronous: filename metadata only, no language pack is fetched.
-export function matchLanguage(name) {
-  const description = LanguageDescription.matchFilename(languages, String(name || ""));
+// `hints` is { path, text }: the full path and the content, for names alone cannot place (group_vars/all, a leading `---`).
+export function matchLanguage(name, hints) {
+  const description = resolveLanguage(name, hints);
   return description ? description.name : null;
 }
 
@@ -38,8 +39,8 @@ export function matchLanguage(name) {
 //   onChange(dirty)  fires when the buffer starts or stops differing from the last saved text
 //   onSave()         Ctrl/Cmd+S (always swallowed, so the browser never offers to save the page)
 // Read-only until setEditable(true); then history (undo/redo), Tab indents, and Ctrl+H opens find-and-replace.
-export async function openView({ parent, doc, name, onChange, onSave, wrap = false, plain = false }) {
-  const description = LanguageDescription.matchFilename(languages, String(name || ""));
+export async function openView({ parent, doc, name, path, onChange, onSave, wrap = false, plain = false }) {
+  const description = resolveLanguage(name, { path, text: doc });
   if (!description && !plain) throw new Error("no language for " + name);
   const support = description ? await description.load() : null;
   const editable = new Compartment();
@@ -56,7 +57,7 @@ export async function openView({ parent, doc, name, onChange, onSave, wrap = fal
       lineNumbers(), foldGutter({ openText: "\u2304", closedText: "\u203a" }), highlightActiveLine(), highlightActiveLineGutter(), highlightSpecialChars(), drawSelection(),
       history(), indentOnInput(), bracketMatching(), highlightSelectionMatches(),
       syntaxHighlighting(codeHighlight), codeTheme, ...(support ? [support] : []), markField,
-      ...(description && description.name === "YAML" ? [yamlConstants] : []),
+      ...(usesYaml(description) ? [yamlConstants] : []),
       search({ top: true }), searchPhrases, searchCounter,
       keymap.of([
         { key: "Mod-s", run: () => { if (onSave) onSave(); return true; }, preventDefault: true },

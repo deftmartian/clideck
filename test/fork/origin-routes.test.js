@@ -14,7 +14,7 @@ const { join } = require('node:path');
 const { HeadlessServer } = require('../../src/server');
 
 const SOURCES = ['server.js', 'plugin-http.js', 'user-notifications.js', 'monitor-http.js', 'agent-error-http.js',
-  'fork/http-routes.js', 'fork/changes.js', 'fork/content-edit.js', 'fork/clipboard-image-http.js'];
+  'fork/http-routes.js', 'fork/file-search.js', 'fork/changes.js', 'fork/content-edit.js', 'fork/clipboard-image-http.js'];
 
 // key: what the source scan reports for the route; the table below must account for every key.
 // json: send a JSON body. own: the control request carries the engine's own Origin (a browser-only route).
@@ -48,7 +48,9 @@ const ROUTES = [
   { key: '/api/config/status', method: 'GET', path: '/api/config/status' },
   { key: '/api/config/recover', method: 'POST', path: '/api/config/recover', json: {} },
   { key: '/api/files/download', method: 'GET', path: '/api/files/download?sessionId=x&path=a' },
+  { key: '/api/files/search', method: 'GET', path: '/api/files/search?sessionId=x&root=/&q=a' },
   { key: '/api/files', method: 'POST', path: '/api/files', json: {} },
+  { key: '/api/changes/', method: 'GET', path: '/api/changes/repos?sessionId=x' },
   { key: '/api/changes/', method: 'GET', path: '/api/changes/info?sessionId=x' },
   { key: '/api/changes/', method: 'GET', path: '/api/changes/summary?sessionId=x' },
   { key: '/api/changes/', method: 'GET', path: '/api/changes/file?sessionId=x&path=a' },

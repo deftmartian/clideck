@@ -3,7 +3,7 @@
 // is requested, what is drawn for each kind of file, what a refresh refetches, and what the toolbar and keys do.
 import { installFakeDom } from "./fakedom.mjs";
 import { waitFor } from './it-harness.mjs';
-installFakeDom();
+const fakeDom = installFakeDom();
 globalThis.fetch = async () => ({ ok: false, status: 404, json: async () => ({}), text: async () => "" });
 const { parsePatch, buildPatchBody } = await import("../public/js/fork-diff-ui.js");
 const view = await import("../public/js/fork-changes-view.js");
@@ -336,6 +336,304 @@ root._dispose();
   ok("the rows read in path order", names.map((n) => n.textContent).join() === "src/a/one.js,src/b/two.js,top.js");
   ok("a file in the top directory has no prefix", names[2].children.length === 1 && names[2].children[0].tag === "b");
   v._dispose();
+}
+
+// ── the repository chooser: not_a_repo draws the list, a pick rides on every request, picks are remembered ──
+{
+  const repoList = [
+    { id: "idAAAAAAAAAAAAAA", path: "/w/alpha", name: "alpha", rel: "alpha", kind: "repo", branch: "main", active: 3, where: "below" },
+    { id: "idBBBBBBBBBBBBBBB", path: "/w/beta", name: "beta", rel: "beta", kind: "repo", branch: "dev", active: 2, where: "below" },
+    { id: "idCCCCCCCCCCCCCCC", path: "/w/beta-wt", name: "beta-wt", rel: "beta-wt", kind: "worktree", branch: "wt", active: 1, where: "below" },
+  ];
+  const sentRequests = [];
+  const held = { alpha: null };   // a deferred answer for alpha's summary
+  const infoOf = (repo) => baseInfo({ root: repo.path, repo: { id: repo.id, path: repo.path, name: repo.name }, branch: repo.branch, repoKey: "key-" + repo.name, selected: "wt-" + repo.name, worktrees: [{ id: "wt-" + repo.name, name: repo.name, branch: repo.branch, home: true }] });
+  const router = { notARepoAtHome: true, knownIds: new Set(repoList.map((r) => r.id)), reposFail: false };
+  globalThis.fetch = async (url) => {
+    const u = new URL(url, "http://x"); const route = u.pathname.split("/").pop(); const id = u.searchParams.get("repo");
+    sentRequests.push(route + "?" + u.searchParams.toString());
+    const reply = (body, status = 200) => ({ ok: status === 200 && body.ok !== false, status, json: async () => body });
+    if (route === "repos" && router.registerFrom && u.searchParams.get("from") === router.registerFrom.path) router.knownIds.add(router.registerFrom.id);
+    if (route === "repos") return router.reposFail ? reply({ ok: false, error: "bad_from", message: "nope" }, 400) : reply({ ok: true, root: "/w", home: null, live: null, partial: true, scanned: 5, repos: repoList });
+    const repo = repoList.find((r) => r.id === id) || (id ? undefined : { id: "idHOMEHOMEHOME000", path: "/w/home", name: "home", branch: "main" });
+    if (id && (!repo || !router.knownIds.has(id))) return reply({ ok: false, error: "bad_repo", message: "Choose a repository from the list." }, 400);
+    if (!id && router.notARepoAtHome) return reply({ ok: false, error: "not_a_repo", message: "Not a git repository" }, 409);
+    if (route === "info") return reply(infoOf(repo));
+    if (route === "summary") {
+      const body = summaryOf([meta(repo.name + ".js")]);
+      if (repo.name === "alpha" && held.alpha) { await held.alpha; }
+      return reply(body);
+    }
+    return reply(text(u.searchParams.get("path"), "a\n", "b\n"));
+  };
+  const clickEl = (el) => (el._on.click || []).forEach((fn) => fn({ target: el }));
+  const rowsOf = (v) => [...v.querySelectorAll(".chg-repo-row")];
+
+  localStorage.removeItem("clideck.changesRepo:R1");
+  const v = view.buildChanges({ id: "R1" }); document.body.appendChild(v); await tick(30);
+  ok("not_a_repo draws the repository list in place of the dead end", rowsOf(v).length === 3 && /Choose one/.test(v.querySelector(".chg-empty").textContent) && !!v.querySelector(".chg-empty .chg-repos"));
+  ok("the list was asked for once, with no repo and no from", sentRequests.filter((r) => r.startsWith("repos")).length === 1 && !/repo=|from=/.test(sentRequests.find((r) => r.startsWith("repos"))));
+  ok("a partial scan says so", /stopped at its limits/.test(v.querySelector(".chg-repos-note").textContent));
+  const filter = v.querySelector(".chg-repos-filter");
+  filter.value = "wt"; (filter._on.input || []).forEach((fn) => fn({ target: filter }));
+  ok("the filter narrows the list", rowsOf(v).length === 1 && rowsOf(v)[0].dataset.id === "idCCCCCCCCCCCCCCC");
+  filter.value = "beta"; (filter._on.input || []).forEach((fn) => fn({ target: filter }));
+  ok("the filter matches names", rowsOf(v).length === 2);
+  const before = sentRequests.length;
+  clickEl(rowsOf(v)[0]); await tick(30);
+  const after = sentRequests.slice(before);
+  ok("a pick asks for info with the repo, then the summary with it", /^info\?.*repo=idBBBBBBBBBBBBBBB/.test(after[0]) && after.some((r) => /^summary\?.*repo=idBBBBBBBBBBBBBBB/.test(r)));
+  ok("the view shows that repository: files, button label", v.querySelectorAll(".chg-row").length === 1 && v.querySelector(".chg-row").dataset.path === "beta.js" && v.querySelector(".chg-repo-text").textContent === "beta");
+  ok("later file requests carry the repo", sentRequests.slice(before).some((r) => /^file\?.*repo=idBBBBBBBBBBBBBBB.*path=beta\.js|^file\?.*path=beta\.js.*repo=idBBBBBBBBBBBBBBB/.test(r)));
+  ok("the pick is remembered per session", JSON.parse(localStorage.getItem("clideck.changesRepo:R1")).id === "idBBBBBBBBBBBBBBB");
+  // reopening from the button: Escape closes it, a pick of another repository switches
+  clickEl(v.querySelector(".chg-repo-btn")); await tick(10);
+  const pop = v.querySelector(".chg-repos");
+  ok("the button opens the list as a popover with the current repository marked", !pop.hidden && pop.classList.contains("pop") && v.querySelector(".chg-repo-btn").getAttribute("aria-expanded") === "true" && rowsOf(v).some((r) => r.classList.contains("current") && r.dataset.id === "idBBBBBBBBBBBBBBB"));
+  (pop._on.keydown || []).forEach((fn) => fn({ key: "Escape", target: pop, preventDefault() {}, stopPropagation() {} }));
+  ok("Escape closes it and returns focus to the button", pop.hidden && document.activeElement === v.querySelector(".chg-repo-btn") && v.querySelector(".chg-repo-btn").getAttribute("aria-expanded") === "false");
+  // an older answer after a switch is dropped
+  let release; held.alpha = new Promise((resolve) => { release = resolve; });
+  clickEl(v.querySelector(".chg-repo-btn")); await tick(10);
+  clickEl(rowsOf(v).find((r) => r.dataset.id === "idAAAAAAAAAAAAAA")); await tick(10);       // alpha's summary is held
+  held.alpha = null;
+  clickEl(v.querySelector(".chg-repo-btn")); await tick(10);
+  clickEl(rowsOf(v).find((r) => r.dataset.id === "idBBBBBBBBBBBBBBB")); await tick(20);
+  release(); await tick(30);
+  ok("an older repository's answer arriving after a switch is dropped", v.querySelectorAll(".chg-row").length === 1 && v.querySelector(".chg-row").dataset.path === "beta.js");
+  // the session folder button resets
+  clickEl(v.querySelector(".chg-repo-btn")); await tick(10);
+  const resetButton = [...v.querySelectorAll(".chg-repos-actions .chg-btn")].find((b) => b.textContent === "Session folder");
+  ok("Session folder is offered once a pick or folder is set", resetButton && !resetButton.hidden);
+  clickEl(resetButton); await tick(30);
+  ok("it forgets the pick and shows the chooser again", localStorage.getItem("clideck.changesRepo:R1") === "" && rowsOf(v).length === 3);
+  v._dispose();
+
+  // a stored pick is restored on the next open
+  localStorage.setItem("clideck.changesRepo:R2", JSON.stringify({ id: "idBBBBBBBBBBBBBBB", from: "/w" }));
+  sentRequests.length = 0;
+  const r2 = view.buildChanges({ id: "R2" }); document.body.appendChild(r2); await tick(30);
+  ok("a stored pick is sent with the first request", /^info\?.*repo=idBBBBBBBBBBBBBBB/.test(sentRequests[0]) && r2.querySelector(".chg-repo-text").textContent === "beta" && r2.querySelectorAll(".chg-row").length === 1);
+  r2._dispose();
+
+  // a stale stored pick: the list is refetched once, then the view falls back to the session folder
+  router.knownIds.delete("idBBBBBBBBBBBBBBB"); router.notARepoAtHome = false;
+  sentRequests.length = 0;
+  localStorage.setItem("clideck.changesRepo:R3", JSON.stringify({ id: "idBBBBBBBBBBBBBBB", from: "/w" }));
+  const r3 = view.buildChanges({ id: "R3" }); document.body.appendChild(r3); await tick(40);
+  const kinds = sentRequests.map((r) => r.split("?")[0] + (/repo=/.test(r) ? "+repo" : ""));
+  ok("a stale pick: info, one repos refetch (with from), a retry, then info without it", kinds.slice(0, 4).join() === "info+repo,repos,info+repo,info" && /from=%2Fw/.test(sentRequests[1]));
+  ok("it falls back to the session folder and forgets the pick", localStorage.getItem("clideck.changesRepo:R3") === "" && r3.querySelectorAll(".chg-row").length >= 1);
+  r3._dispose();
+
+  // after an engine restart, with a folder browsed elsewhere since the pick: recovery rescans the picked repository
+  // itself (stored at pick time), quietly, and keeps the pick
+  router.knownIds.delete("idBBBBBBBBBBBBBBB"); router.registerFrom = { path: "/w/beta", id: "idBBBBBBBBBBBBBBB" };
+  sentRequests.length = 0;
+  localStorage.setItem("clideck.changesRepo:R4", JSON.stringify({ id: "idBBBBBBBBBBBBBBB", from: "/elsewhere", path: "/w/beta" }));
+  const r4 = view.buildChanges({ id: "R4" }); document.body.appendChild(r4); await tick(40);
+  const kinds4 = sentRequests.map((r) => r.split("?")[0] + (/repo=/.test(r) ? "+repo" : ""));
+  ok("recovery rescans from the picked repository, not the browsed folder", kinds4.slice(0, 3).join() === "info+repo,repos,info+repo" && /from=%2Fw%2Fbeta/.test(sentRequests[1]));
+  ok("the pick survives and its repository is shown", JSON.parse(localStorage.getItem("clideck.changesRepo:R4")).id === "idBBBBBBBBBBBBBBB" && r4.querySelector(".chg-repo-text").textContent === "beta");
+  r4._dispose();
+  router.registerFrom = null;
+
+  // a pick stores the repository's path for that recovery
+  router.notARepoAtHome = true; router.knownIds.add("idAAAAAAAAAAAAAA");
+  localStorage.removeItem("clideck.changesRepo:R5");
+  const r5 = view.buildChanges({ id: "R5" }); document.body.appendChild(r5); await tick(30);
+  clickEl(rowsOf(r5).find((r) => r.dataset.id === "idAAAAAAAAAAAAAA")); await tick(30);
+  ok("a pick stores the repository's path", JSON.parse(localStorage.getItem("clideck.changesRepo:R5")).path === "/w/alpha");
+  r5._dispose();
+
+  // not_a_repo: opening the list from the button and closing it puts the list back into the message
+  localStorage.removeItem("clideck.changesRepo:R6");
+  const r6 = view.buildChanges({ id: "R6" }); document.body.appendChild(r6); await tick(30);
+  ok("the message hosts the list", !!r6.querySelector(".chg-empty .chg-repos"));
+  clickEl(r6.querySelector(".chg-repo-btn")); await tick(10);
+  ok("the button moves it into a popover", !r6.querySelector(".chg-empty .chg-repos") && r6.querySelector(".chg-repos").classList.contains("pop"));
+  clickEl(r6.querySelector(".chg-repo-btn")); await tick(10);
+  const back = r6.querySelector(".chg-empty .chg-repos");
+  ok("closing it returns the list to the message, visible", !!back && !back.hidden && !back.classList.contains("pop") && rowsOf(r6).length === 3);
+  r6._dispose();
+
+  // "Browse…" puts the folder picker (a modal) over the popover: a click inside it is not a click outside the list
+  router.notARepoAtHome = false; router.knownIds = new Set(repoList.map((r) => r.id));
+  localStorage.setItem("clideck.changesRepo:R7", JSON.stringify({ id: "idBBBBBBBBBBBBBBB", path: "/w/beta" }));
+  const r7 = view.buildChanges({ id: "R7" }); document.body.appendChild(r7); await tick(30);
+  clickEl(r7.querySelector(".chg-repo-btn")); await tick(10);
+  const pop7 = r7.querySelector(".chg-repos");
+  const outside = (target) => fakeDom.docFire("pointerdown", { type: "pointerdown", target });
+  const overlay = document.createElement("div"); overlay.className = "fp-overlay";
+  const inModal = document.createElement("button"); overlay.appendChild(inModal); document.body.appendChild(overlay);
+  document.body.classList.add("cd-modal-open");
+  outside(inModal);
+  ok("a click inside the folder picker leaves the list open", !pop7.hidden);
+  document.body.classList.remove("cd-modal-open");
+  outside(inModal);
+  ok("so does one on the picker's overlay while it closes", !pop7.hidden);
+  overlay.remove();
+  const elsewhere = document.createElement("div"); document.body.appendChild(elsewhere);
+  outside(elsewhere);
+  ok("a click anywhere else still closes it", pop7.hidden && r7.querySelector(".chg-repo-btn").getAttribute("aria-expanded") === "false");
+  elsewhere.remove();
+  r7._dispose();
+
+  // "Browse…" answers through the folder picker, which can outlive the tab: a folder chosen after the view closed is
+  // dropped (no rescan, nothing remembered); the same choice on a live view rescans from it
+  {
+    const { store } = await import("../public/js/store.js");
+    const browseOnce = async (id, closeFirst) => {
+      localStorage.setItem("clideck.changesRepo:" + id, JSON.stringify({ id: "idBBBBBBBBBBBBBBB", path: "/w/beta" }));
+      const v = view.buildChanges({ id }); document.body.appendChild(v); await tick(30);
+      clickEl(v.querySelector(".chg-repo-btn")); await tick(10);
+      clickEl([...v.querySelectorAll(".chg-repos-actions .chg-btn")].find((b) => b.textContent === "Browse…")); await tick(20);
+      // the newest picker: a closed one stays in the page for its 180 ms fade
+      const start = document.querySelectorAll(".fp-path").at(-1)?.textContent;
+      store.applyEvent({ type: "dirs.list.result", path: start, success: true, resolvedPath: "/picked", entries: [] }); await tick();
+      const select = document.querySelectorAll("button").filter((b) => b.className === "fp-select").at(-1);
+      if (closeFirst) v._dispose();
+      sentRequests.length = 0;
+      select?._fire("click"); await tick(20);
+      if (!closeFirst) v._dispose();
+      return { opened: !!select && start === "/w/beta", rescans: sentRequests.filter((r) => r.startsWith("repos") && /from=%2Fpicked/.test(r)).length, stored: JSON.parse(localStorage.getItem("clideck.changesRepo:" + id)).from };
+    };
+    const live = await browseOnce("R10", false);
+    ok("(control) Browse… on a live view rescans from the chosen folder and remembers it", live.opened && live.rescans === 1 && live.stored === "/picked");
+    const closed = await browseOnce("R11", true);
+    ok("a folder chosen after the view closed is dropped: no rescan, nothing remembered", closed.opened && closed.rescans === 0 && closed.stored === undefined);
+  }
+
+  // a pick that goes bad on a file or a worktree switch (not only on a poll) restarts on the session folder, so no
+  // request is left carrying the dropped repository's worktree id
+  const bothTrees = (repo) => ({ ...infoOf(repo), worktrees: [{ id: "wt-" + repo.name, name: repo.name, branch: repo.branch, home: true }, { id: "wt2-" + repo.name, name: repo.name + "-2", branch: "two" }] });
+  const plainFetch = globalThis.fetch;
+  let forget = null;   // { route, id }: that route answers bad_repo for that id, and a rescan does not bring it back
+  globalThis.fetch = async (url, init) => {
+    const u = new URL(url, "http://x"); const route = u.pathname.split("/").pop(); const id = u.searchParams.get("repo");
+    if (forget && id === forget.id && (route === forget.route || route === "info" && forget.route === "info")) {
+      sentRequests.push(route + "?" + u.searchParams.toString());
+      return { ok: false, status: 400, json: async () => ({ ok: false, error: "bad_repo", message: "Choose a repository from the list." }) };
+    }
+    if (route === "info" && id === "idBBBBBBBBBBBBBBB") { sentRequests.push(route + "?" + u.searchParams.toString()); return { ok: true, status: 200, json: async () => bothTrees(repoList[1]) }; }
+    return plainFetch(url, init);
+  };
+  const staleWt = () => sentRequests.filter((r) => /wt=wt2?-beta/.test(r) && !/repo=id/.test(r));
+  const homeShown = (v) => v.querySelector(".chg-repo-text").textContent === "home" && [...v.querySelectorAll(".chg-row")].some((r) => r.dataset.path === "home.js");
+
+  localStorage.setItem("clideck.changesRepo:R8", JSON.stringify({ id: "idBBBBBBBBBBBBBBB", path: "/w/beta" }));
+  const r8 = view.buildChanges({ id: "R8" }); document.body.appendChild(r8); await tick(30);
+  ok("(set-up) the picked repository is shown with two worktrees", r8.querySelector(".chg-repo-text").textContent === "beta" && !r8.querySelector(".chg-wt").hidden);
+  sentRequests.length = 0; forget = { route: "info", id: "idBBBBBBBBBBBBBBB" };
+  const wtSelect = r8.querySelector(".chg-wt"); wtSelect.value = "wt2-beta"; (wtSelect._on.change || []).forEach((fn) => fn());
+  await tick(40);
+  ok("a worktree switch that meets a dropped pick restarts on the session folder", homeShown(r8) && localStorage.getItem("clideck.changesRepo:R8") === "");
+  ok("and nothing is asked with the dropped repository's worktree and no repository", staleWt().length === 0 && r8._changes.state.wt === "wt-home");
+  r8._dispose();
+
+  forget = null;
+  localStorage.setItem("clideck.changesRepo:R9", JSON.stringify({ id: "idBBBBBBBBBBBBBBB", path: "/w/beta" }));
+  const r9 = view.buildChanges({ id: "R9" }); document.body.appendChild(r9); await tick(30);
+  sentRequests.length = 0; forget = { route: "file", id: "idBBBBBBBBBBBBBBB" };
+  const betaSection = r9._changes.sections.get("beta.js");
+  betaSection.state = "idle"; betaSection.card.set(false); betaSection.card.head._fire("click");   // reopened: loads the file
+  await tick(40);
+  ok("a file request that meets a dropped pick restarts on the session folder too", homeShown(r9) && localStorage.getItem("clideck.changesRepo:R9") === "");
+  ok("without a request for the old worktree", staleWt().length === 0 && !r9.querySelector(".chg-retry"));
+  ok("the drop asked: file, a quiet rescan, file again, then the session folder's info", sentRequests.map((r) => r.split("?")[0] + (/repo=id/.test(r) ? "+repo" : "")).slice(0, 4).join() === "file+repo,repos,file+repo,info");
+  r9._dispose();
+  globalThis.fetch = plainFetch; forget = null;
+}
+
+// ── the repository picker on its own (public/js/changes/repos.js): keys, ARIA, labels, counts and the filter ──
+{
+  const { createRepoPicker, matches } = await import("../public/js/changes/repos.js");
+  const picks = []; let closes = 0, browses = 0, rescans = 0, resets = 0;
+  const p = createRepoPicker({ onPick: (repo) => picks.push(repo.id), onClose: () => closes++, onBrowse: () => browses++, onRescan: () => rescans++, onReset: () => resets++ });
+  document.body.appendChild(p.el); p.el.hidden = false;
+  const list = p.el.querySelector(".chg-repos-list"), note = p.el.querySelector(".chg-repos-note");
+  const rows = () => [...p.el.querySelectorAll(".chg-repo-row")];
+  const activeIndex = () => rows().findIndex((r) => r.classList.contains("active"));
+  const key = (name, target = p.filter) => { const event = { key: name, target, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, stopPropagation() {} }; p.el._fire("keydown", event); return event; };
+  const type = (value) => { p.filter.value = value; p.filter._fire("input"); };
+  const repos = [
+    { id: "r0", path: "/w", name: "w", rel: ".", kind: "repo", branch: "main", where: "session" },
+    { id: "r1", path: "/w/api", name: "api", rel: "api", kind: "worktree", branch: "feature/login", where: "below" },
+    { id: "r2", path: "/w/lib/vendor", name: "vendor", rel: "lib/vendor", kind: "submodule", branch: "", where: "nearby" },
+  ];
+  ok("picker: the filter is a combobox that controls the listbox", p.filter.getAttribute("role") === "combobox" && p.filter.getAttribute("aria-controls") === list.id && list.getAttribute("role") === "listbox" && !!list.id);
+  ok("picker: before any data the combobox is collapsed and names no active row", p.filter.getAttribute("aria-expanded") === "false" && !p.filter.hasAttribute("aria-activedescendant"));
+  p.set({ data: { root: "/w", repos, partial: false }, current: "r1", canReset: false });
+  ok("picker: the current repository starts active, marked current and selected", activeIndex() === 1 && rows()[1].classList.contains("current") && rows()[1].getAttribute("aria-selected") === "true"
+    && rows().filter((r) => r.getAttribute("aria-selected") === "true").length === 1 && !rows()[0].classList.contains("current"));
+  ok("picker: aria-activedescendant names the active row, and the list is expanded", p.filter.getAttribute("aria-activedescendant") === list.id + "-1" && rows()[1].id === list.id + "-1" && p.filter.getAttribute("aria-expanded") === "true");
+  const pathOf = (i) => rows()[i].querySelector(".chg-repo-path").textContent, tagsOf = (i) => rows()[i].querySelectorAll(".chg-repo-tag").map((n) => n.textContent);
+  ok("picker: a repository at the scan root shows its full path, others their relative path", pathOf(0) === "/w" && pathOf(1) === "api" && pathOf(2) === "lib/vendor");
+  ok("picker: kind and source tags; a plain repository found below has none", tagsOf(0).join() === "session folder" && tagsOf(1).join() === "worktree" && tagsOf(2).join() === "submodule,next to the session folder");
+  ok("picker: the branch is shown when there is one", rows()[1].querySelector(".chg-repo-branch").textContent === "feature/login" && !rows()[2].querySelector(".chg-repo-branch"));
+  ok("picker: the note counts in the plural and names the folder", note.textContent === "3 repositories · in /w");
+  ok("picker: Session folder is hidden without a pick", p.el.querySelectorAll(".chg-btn").find((b) => b.textContent === "Session folder").hidden === true);
+
+  const down = key("ArrowDown");
+  ok("picker: Down moves to the next row and is swallowed", activeIndex() === 2 && down.defaultPrevented && p.filter.getAttribute("aria-activedescendant") === list.id + "-2");
+  key("ArrowDown");
+  ok("picker: Down on the last row wraps to the first", activeIndex() === 0);
+  const up = key("ArrowUp");
+  ok("picker: Up on the first row wraps to the last", activeIndex() === 2 && up.defaultPrevented);
+  key("ArrowUp");
+  ok("picker: Up moves back one", activeIndex() === 1);
+  ok("picker: Enter outside the filter picks nothing", !key("Enter", rows()[0]).defaultPrevented && picks.length === 0);
+  const enter = key("Enter");
+  ok("picker: Enter in the filter picks the active row", picks.join() === "r1" && enter.defaultPrevented);
+  key("Escape");
+  ok("picker: Escape asks to close", closes === 1);
+  ok("picker: another key does nothing", !key("a").defaultPrevented && picks.length === 1 && closes === 1);
+
+  type("worktree");
+  ok("picker: the filter matches the kind tag, and the count is singular", rows().map((r) => r.dataset.id).join() === "r1" && note.textContent.startsWith("1 repository ·"));
+  type("login");
+  ok("picker: the filter matches the branch", rows().map((r) => r.dataset.id).join() === "r1");
+  type("lib/vendor");
+  ok("picker: the filter matches the relative path", rows().map((r) => r.dataset.id).join() === "r2");
+  type("/w/api");
+  ok("picker: the filter matches the full path", rows().map((r) => r.dataset.id).join() === "r1");
+  type("API LOGIN");
+  ok("picker: every word must match, in any case", rows().map((r) => r.dataset.id).join() === "r1");
+  type("api vendor");
+  ok("picker: words that no one repository holds match nothing", rows().length === 0 && note.textContent.startsWith("No repository matches."));
+  ok("picker: with no rows nothing is active and the list is collapsed", !p.filter.hasAttribute("aria-activedescendant") && p.filter.getAttribute("aria-expanded") === "false");
+  key("ArrowDown"); key("Enter");
+  ok("picker: keys on an empty list do nothing", picks.length === 1);
+  type("repo");
+  ok("picker: a plain repository has no kind word to match", rows().length === 0);
+  type("");
+  ok("picker: clearing the filter shows all, active on the current one again", rows().length === 3 && activeIndex() === 1);
+  key("ArrowUp"); type("w");
+  ok("picker: typing puts the active row back on the current repository", rows().length === 3 && activeIndex() === 1);
+  ok("picker: matches() with only spaces matches everything", matches(repos[0], "   ") && !matches(repos[0], "zzz"));
+
+  key("ArrowDown");
+  p.set({ data: { root: "/w", repos: repos.slice(0, 2) } });
+  ok("picker: an active row past a shorter list moves to its last row", activeIndex() === 1 && note.textContent === "2 repositories · in /w");
+  p.set({ data: { root: "/x", repos: [], partial: true }, canReset: true });
+  ok("picker: an empty scan says none were found, and that it stopped at its limits", /^No repositories found\. · in \/x · The search stopped at its limits/.test(note.textContent));
+  ok("picker: Session folder shows once there is a pick", p.el.querySelectorAll(".chg-btn").find((b) => b.textContent === "Session folder").hidden === false);
+  p.set({ loading: true });
+  ok("picker: while looking it says so and Rescan waits", note.textContent === "Looking for repositories…" && p.el.querySelectorAll(".chg-btn").find((b) => b.textContent === "Rescan").disabled === true);
+  p.set({ loading: false, error: "boom" });
+  ok("picker: an error is shown", note.textContent === "Couldn’t look for repositories: boom");
+  for (const [label, count] of [["Browse…", () => browses], ["Rescan", () => rescans], ["Session folder", () => resets], ["Close", () => closes]]) {
+    const before = count(); p.el.querySelectorAll(".chg-btn").find((b) => b.textContent === label)._fire("click");
+    ok(`picker: ${label} calls its handler`, count() === before + 1);
+  }
+  p.inline(true);
+  ok("picker: inline there is no Close button", p.closeButton.hidden === true && p.el.classList.contains("inline"));
+  p.set({ data: { root: "/w", repos }, error: "" }); p.clearFilter(); type("api"); p.clearFilter();
+  ok("picker: clearFilter empties the filter and shows every row", p.filter.value === "" && rows().length === 3);
+  p.set({ data: { root: "/w", repos: [] } }); key("ArrowDown"); key("ArrowUp");
+  p.set({ data: { root: "/w", repos }, current: "r2" });
+  ok("picker: arrows on an empty list leave nothing behind: the next list starts on its current row", activeIndex() === 2 && p.filter.getAttribute("aria-activedescendant") === list.id + "-2");
+  p.el.remove();
 }
 const failed = checks.filter(([, pass]) => !pass);
 console.log(failed.length ? `✗ ${failed.length} failed` : `✓ ${checks.length} passed, 0 failed`);

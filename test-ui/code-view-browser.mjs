@@ -26,6 +26,9 @@ try {
   const source = 'import os\n\n# greet\ndef greet(name):\n    return "hello " + name\n\nprint(greet(os.name), 42)\n';
   writeFileSync(join(work, 'app.py'), source);
   writeFileSync(join(work, 'run.sh'), '#!/bin/sh\necho "hi"\n');
+  writeFileSync(join(work, 'main.tf'), '# web\nresource "aws_instance" "web" {\n  ami = var.ami\n}\n');
+  writeFileSync(join(work, 'site.yml'), '---\n- hosts: all\n  tasks: []\n');
+  writeFileSync(join(work, 'unit.service.j2'), '[Service]\nExecStart={{ bin }}\n{% if x %}\nRestart=always\n{% endif %}\n');
   writeFileSync(join(work, 'mystery.zzz'), 'just words\nin an unknown format\n');
   writeFileSync(join(work, 'big.log'), Array.from({ length: 40000 }, (_, i) => `2026-12-04 12:00:00 INFO request ${i} served in ${i % 97}ms`).join('\n'));
   const bigLines = Array.from({ length: 60000 }, (_, i) => `value_${i} = ${i} + compute(${i % 13}, "item-${i}")`).join('\n');
@@ -118,6 +121,20 @@ try {
   await show('run.sh');
   await tab('run.sh').waitFor();
   await page.locator('.cd-code:not([hidden]) .cv-lang', { hasText: /shell/i }).waitFor();
+  // Terraform has its own tokenizer; Ansible YAML and Jinja unit templates are labelled by their real language.
+  await show('main.tf');
+  await tab('main.tf').waitFor();
+  await page.locator('.cd-code:not([hidden]) .cv-lang', { hasText: /^Terraform · 5 lines/ }).waitFor();
+  const keyColour = await page.locator('.cd-code:not([hidden]) .cm-line span', { hasText: /^resource$/ }).first().evaluate((node) => getComputedStyle(node).color);
+  const plainColour = await page.locator('.cd-code:not([hidden]) .cm-content').evaluate((node) => getComputedStyle(node).color);
+  assert.notEqual(keyColour, plainColour, `the resource keyword is coloured (${keyColour} vs ${plainColour})`);
+  await show('site.yml');
+  await tab('site.yml').waitFor();
+  await page.locator('.cd-code:not([hidden]) .cv-lang', { hasText: /^YAML ·/ }).waitFor();
+  await show('unit.service.j2');
+  await tab('unit.service.j2').waitFor();
+  await page.locator('.cd-code:not([hidden]) .cv-lang', { hasText: /^Jinja \(Properties files\) ·/ }).waitFor();
+  assert.ok(await page.locator('.cd-code:not([hidden]) .cm-line span', { hasText: /^if$/ }).count() >= 1, 'the Jinja tag word is highlighted');
   await show('mystery.zzz');
   await tab('mystery.zzz').waitFor();
   await page.locator('.cd-render:not([hidden]) .ct-text-body').waitFor();

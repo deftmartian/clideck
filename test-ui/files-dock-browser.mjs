@@ -178,6 +178,40 @@ try {
   await page.waitForFunction(() => document.querySelector('.fdock-title').textContent === 'work');
   await treeRow('renamed.txt').waitFor();
 
+  // 7b. File search: Ctrl+Alt+P focuses the finderField, the fixed skip list hides node_modules until Include, a click
+  // previews the hit in a tab, Escape returns to the tree, and the scope chip reaches the folder above.
+  mkdirSync(join(work, 'node_modules', 'm'), { recursive: true }); mkdirSync(join(dir, 'find'));
+  writeFileSync(join(work, 'zz-finder-main.txt'), 'x\n'); writeFileSync(join(work, 'node_modules', 'm', 'finder-dep.txt'), 'x\n'); writeFileSync(join(dir, 'find', 'finder-up.txt'), 'x\n');
+  if (await collapsed()) await page.keyboard.press('Control+Alt+e');
+  await page.locator('.xterm').click();
+  await page.keyboard.press('Control+Alt+p');
+  const finderField = page.locator('.fdock-search-input');
+  await waitUntil(() => finderField.evaluate((node) => node === document.activeElement), { label: 'Ctrl+Alt+P to focus the search finderField' });
+  await finderField.fill('finder');
+  const finderHits = () => page.locator('.fdock-res').evaluateAll((nodes) => nodes.map((node) => node.getAttribute('aria-label')));
+  await waitUntil(async () => (await finderHits()).length > 0 && /result/.test(await page.locator('.fdock-search-status').innerText()), { label: 'search results' });
+  assert.deepEqual(await finderHits(), ['zz-finder-main.txt'], 'node_modules is skipped');
+  assert.ok(await page.locator('.fdock-tree').isHidden(), 'the results replace the tree');
+  assert.match(await page.locator('.fdock-search-status').innerText(), /Skipped node_modules/);
+  await page.locator('.fdock-link', { hasText: 'Include' }).click();
+  await waitUntil(async () => (await finderHits()).length === 2, { label: 'node_modules results after Include' });
+  assert.ok((await finderHits()).includes('node_modules/m/finder-dep.txt'));
+  await page.locator('.fdock-res[aria-label="zz-finder-main.txt"]').click();
+  await tab('zz-finder-main.txt').waitFor();
+  assert.ok(await finderField.evaluate((node) => node === document.activeElement), 'a click on a result keeps the cursor in the search field');
+  await page.locator('.fdock-search-input').press('Escape');
+  await page.locator('.fdock-tree').waitFor({ state: 'visible' });
+  assert.equal(await finderField.inputValue(), '');
+  assert.ok(await page.evaluate(() => !!document.activeElement?.closest?.('.fdock-tree')), 'Escape returns the keyboard to the tree');
+  await page.keyboard.press('/');
+  await finderField.fill('finder');
+  await page.locator('.fdock-chip').click();
+  await page.locator('.menu-item', { hasText: 'Parent folder' }).click();
+  await waitUntil(async () => (await finderHits()).some((rel) => rel.endsWith('find/finder-up.txt')), { label: 'results from the parent folder' });
+  assert.match(await page.locator('.fdock-chip').innerText(), /^in /);
+  await finderField.press('Escape');
+  await page.locator('.fdock-tree').waitFor({ state: 'visible' });
+
   // 8. The width is dragged, clamped, and survives a reload along with the open state.
   const handleBox = await page.locator('.fdock-handle').boundingBox();
   const before = await dockWidth();

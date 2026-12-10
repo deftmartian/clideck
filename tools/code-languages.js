@@ -5,6 +5,12 @@
 //  - Tag patches for Go, JS/TS/JSX/TSX, Python, Rust, CSS and YAML (calls, definitions, decorators, custom properties,
 //    plain scalars), and SQL (common functions and window words), each listed below with its reason.
 //  - Shell and Dockerfile use our own tokenizers (tools/code-shell.js, tools/code-dockerfile.js), not the legacy modes.
+//  - Terraform / OpenTofu (tools/code-hcl.js) is ours too: language-data has no HCL. `*.tfstate` is JSON.
+//  - `.cfg` and systemd / NetworkManager / yum unit extensions read as INI ("Properties files"); stock maps `.cfg` to
+//    TTCN-CFG, which colours ansible.cfg as noise.
+//  - resolveLanguage() adds the rules a bare file name cannot express: `X.j2` is Jinja over the language of `X`
+//    (not over HTML), extensionless group_vars / host_vars files and files that begin `---` are YAML, and an Ansible
+//    Vault file has no language.
 // The patches are checked against the real parsers in test/fork/code-languages.test.js.
 import { LanguageDescription, LanguageSupport, StreamLanguage } from "@codemirror/language";
 import { languages as stock } from "@codemirror/language-data";
@@ -12,6 +18,7 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { sql, StandardSQL, PostgreSQL, MySQL, SQLDialect } from "@codemirror/lang-sql";
 import { shell } from "./code-shell.js";
 import { dockerfile } from "./code-dockerfile.js";
+import { hcl } from "./code-hcl.js";
 import { diff } from "@codemirror/legacy-modes/mode/diff";
 import { styleTags, tags as t } from "@lezer/highlight";
 
@@ -80,8 +87,15 @@ export function patched(support, tags) {
   return new LanguageSupport(support.language.configure({ props: [styleTags(tags)] }), support.support);
 }
 
-export const languages = stock.map((description) => {
+// Unit-style files that are INI in all but name (the legacy Properties mode reads `[Section]` headers and `key=value`).
+export const INI_EXTENSIONS = ["cfg", "service", "timer", "socket", "mount", "target", "path", "nmconnection", "link", "network", "netdev", "repo"];
+const TFSTATE = /\.tfstate(?:\.backup)?$/;
+
+export const languages = [...stock.map((description) => {
   const { name } = description;
+  if (name === "TTCN_CFG") return LanguageDescription.of({ name, alias: description.alias, extensions: description.extensions.filter((e) => e !== "cfg"), filename: description.filename, load: () => description.load() });
+  if (name === "Properties files") return LanguageDescription.of({ name, alias: description.alias, extensions: [...description.extensions, ...INI_EXTENSIONS], filename: description.filename, load: () => description.load() });
+  if (name === "JSON") return LanguageDescription.of({ name, alias: description.alias, extensions: description.extensions, filename: TFSTATE, load: () => description.load() });
   const load = name === "Markdown" ? async () => markdown({ base: markdownLanguage, codeLanguages: languages })
     : name === "SQL" ? async () => sqlSupport(StandardSQL)
     : name === "PostgreSQL" ? async () => sqlSupport(PostgreSQL)
@@ -91,4 +105,53 @@ export const languages = stock.map((description) => {
     : PATCHES[name] ? async () => patched(await description.load(), PATCHES[name])
     : null;
   return load ? LanguageDescription.of({ name, alias: description.alias, extensions: description.extensions, filename: description.filename, load }) : description;
-});
+}), LanguageDescription.of({ name: "Terraform", alias: ["hcl", "tf", "terraform", "tofu"], extensions: ["tf", "tfvars", "hcl", "tofu"], load: async () => hcl() })];
+
+// ── names and paths that need more than an extension ──
+const JINJA_SUFFIX = /\.(?:j2|jinja2?)$/i;
+const VAULT_HEAD = /^\$ANSIBLE_VAULT;/;
+const YAML_HEAD = /^---[ \t]*(?:\r?\n|$)/;
+const ANSIBLE_VARS = /(?:^|[\\/])(?:group_vars|host_vars)[\\/]/;
+const baseName = (path) => String(path || "").split(/[\\/]/).pop();
+const byName = (name) => languages.find((language) => language.name === name);
+
+// A language that shows nothing: the template text under Jinja when the real file type is unknown (not HTML).
+const inertBase = () => new LanguageSupport(StreamLanguage.define({ name: "text", token(stream) { stream.skipToEnd(); return null; } }));
+const jinjaCache = new Map();
+function jinjaOver(inner) {
+  const key = inner ? inner.name : "";
+  if (!jinjaCache.has(key)) {
+    jinjaCache.set(key, LanguageDescription.of({
+      name: inner ? "Jinja (" + inner.name + ")" : "Jinja",
+      load: async () => {
+        const { jinja } = await import("@codemirror/lang-jinja");
+        return jinja({ base: inner ? await inner.load() : inertBase() });
+      },
+    }));
+  }
+  return jinjaCache.get(key);
+}
+
+// Whether the view should add the YAML scalar colouring (tools/code-yaml.js) for this language.
+export const usesYaml = (description) => !!description && (description.name === "YAML" || description.name === "Jinja (YAML)");
+
+function resolveBase(file, path, text) {
+  const found = LanguageDescription.matchFilename(languages, file);
+  if (found) return found;
+  // Ansible variable files have no extension: `group_vars/all`, `host_vars/web1`. A leading `---` says YAML anywhere.
+  if (file && !/.\./.test(file) && (ANSIBLE_VARS.test(path) || YAML_HEAD.test(text))) return byName("YAML");
+  return null;
+}
+
+// The language for a file: `name` is the file name, `hints.path` the full path when the host knows one, and
+// `hints.text` the content (only its first line matters). Cheap and synchronous, like matchFilename: nothing loads
+// until description.load() is called. Returns a LanguageDescription or null.
+export function resolveLanguage(name, hints = {}) {
+  const path = String(hints.path || name || "");
+  const text = typeof hints.text === "string" ? hints.text : "";
+  const file = baseName(name || path);
+  if (VAULT_HEAD.test(text)) return null;   // an encrypted Ansible Vault file is not YAML
+  const suffix = JINJA_SUFFIX.exec(file);
+  if (suffix) return jinjaOver(resolveBase(file.slice(0, suffix.index), JINJA_SUFFIX.test(path) ? path.replace(JINJA_SUFFIX, "") : path, text));
+  return resolveBase(file, path, text);
+}
