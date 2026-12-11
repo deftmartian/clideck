@@ -14,6 +14,7 @@ import { repaintDock } from "./ui/content-dock.js";
 import { recoverEditor } from "./ui/files.js";
 import { toast } from "./ui/toast.js";
 import { pinDocument } from "./fork-doc-tabs.js";
+import { mountGitMeta } from "./fork-git-tabs.js";
 import { createBundleLoader, fetchJson, storageGet, storageSet, svgMarkup } from "./fork-util.js";
 
 export const LIMITS = { chars: 5 * 1024 * 1024, line: 10000 };
@@ -277,13 +278,15 @@ export function buildCode(item, report, options = {}) {
   const focus = options.focus === undefined ? item.preview !== true : options.focus;
   const host = h("div", "cd-code");
   host.appendChild(h("div", "cd-loading", "Loading…"));
-  let controller = null, disposed = false, editing = null;
+  let controller = null, disposed = false, editing = null, unmountGit = null;
   host._dispose = () => {
     disposed = true;
+    if (unmountGit) { unmountGit(); unmountGit = null; }
     if (editing) { editing.dispose(); editing = null; }
     if (controller) { try { controller.destroy(); } catch {} controller = null; }
   };
   const plain = (text) => {
+    if (unmountGit) { unmountGit(); unmountGit = null; }
     host.className = "cd-render"; host._readText = undefined; host._codeView = undefined; host._focus = undefined;
     if (host._viewerTools) { host._viewerTools = undefined; repaintDock(); }
     host.replaceChildren(renderText(text));
@@ -298,7 +301,10 @@ export function buildCode(item, report, options = {}) {
     const meta = h("div", "cv-meta");
     const label = h("span", "cv-lang");
     const note = h("span", "cv-note"); note.textContent = "Read-only";
-    meta.append(label, note);
+    meta.append(label);
+    // The file's repository and branch (fork-git-tabs.js keeps it current); nothing for a preview sent inline.
+    if (item.sourcePath) { const git = h("span", "cv-git"); git.hidden = true; meta.append(git); unmountGit = mountGitMeta(git, item); }
+    meta.append(note);
     const banner = h("div", "cv-banner"); banner.setAttribute("role", "alert"); banner.hidden = true;
     host.replaceChildren(meta, banner, parent);
     try {

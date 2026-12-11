@@ -2,14 +2,19 @@
 import { h } from "../util.js";
 import { svgMarkup } from "../fork-util.js";
 import { t, noteCard, counts, countOptions, bytesLabel, badge } from "../fork-diff-ui.js";
+import { layoutTree } from "./tree.js";
+import { paintActiveRows } from "./navigation.js";
 
+// The live scopes. A pinned commit or range (`scope=pinned`) is not one of them: it has its own tab and no scope control.
 export const SCOPES = [["uncommitted", "Uncommitted"], ["staged", "Staged"], ["unstaged", "Unstaged"], ["branch", "Branch vs base"]];
 export const EMPTY = {
   uncommitted: "No uncommitted changes.",
   staged: "Nothing is staged.",
   unstaged: "No unstaged changes.",
   branch: "This branch has no changes against its base.",
+  pinned: "No differences between these two commits.",
 };
+const MAX_DEPTH = 6;   // indentation stops here, so a deep tree still fits the 300 px list
 
 const ICONS = {
   up: '<path d="M6 15l6-6 6 6"/>',
@@ -20,6 +25,8 @@ const ICONS = {
   wrap: '<path d="M3 6h18"/><path d="M3 12h13a3 3 0 0 1 0 6h-4"/><path d="M14 15l-2 3 2 3"/><path d="M3 18h5"/>',
   files: '<path d="M4 6h16M4 12h16M4 18h10"/>',
   repo: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="9" r="2"/><path d="M6 7v10"/><path d="M18 11c0 4-6 3-12 6"/>',
+  pin: '<path d="M12 17v5"/><path d="M9 3h6l-1 6 3 3v2H7v-2l3-3z"/>',
+  chevron: '<path d="M9 6l6 6-6 6"/>',
 };
 const icon = (name) => svgMarkup(ICONS[name], { size: 15, strokeWidth: 1.9 });
 const button = (cls, label, inner) => {
@@ -34,10 +41,18 @@ export function createChangesDom() {
   const filesButton = button("chg-files-btn", "Show the file list", icon("files"));
   const filesText = t("span", "chg-btn-text", "Files"); filesButton.append(filesText);
   const repoButton = button("chg-repo-btn", "Choose a repository", icon("repo"));
-  const repoText = t("span", "chg-btn-text chg-repo-text", "Repository"); repoButton.append(repoText);
+  const repoText = t("span", "chg-btn-text chg-repo-text", "Repository");
+  // The checked-out branch, dim, inside the same button (no third control to wrap the bar). With two or more worktrees
+  // the worktree select names it instead, and this stays hidden.
+  const repoBranch = t("span", "chg-repo-branch"); repoBranch.hidden = true;
+  repoButton.append(repoText, repoBranch);
   repoButton.setAttribute("aria-haspopup", "dialog"); repoButton.setAttribute("aria-expanded", "false");
   const treeSelect = t("select", "chg-select chg-wt"); treeSelect.setAttribute("aria-label", "Worktree"); treeSelect.hidden = true;
-  const scopeGroup = t("div", "chg-seg"); scopeGroup.setAttribute("role", "group"); scopeGroup.setAttribute("aria-label", "Scope");
+  // A pinned tab's header: the repository and the commit or range, as text (never markup), with the ids in full.
+  const pin = t("span", "chg-pin"); pin.hidden = true; pin.setAttribute("role", "note");
+  const pinRepo = t("b", "chg-pin-repo"), pinLabel = t("span", "chg-pin-label");
+  pin.append(h("span", "chg-pin-icon", icon("pin")), pinRepo, pinLabel);
+  const scopeGroup = t("div", "chg-seg chg-scope-seg"); scopeGroup.setAttribute("role", "group"); scopeGroup.setAttribute("aria-label", "Scope");
   const scopeButtons = new Map();
   for (const [value, label] of SCOPES) {
     const b = t("button", "chg-seg-btn", label); b.type = "button"; b.dataset.scope = value;
@@ -58,7 +73,7 @@ export function createChangesDom() {
   const nextFile = button("chg-next-file", "Next file (Alt+Down)", icon("nextFile"));
   const refreshButton = button("chg-refresh", "Refresh", icon("refresh"));
   const navGroup = t("div", "chg-nav"); navGroup.append(prevHunk, nextHunk, prevFile, nextFile);
-  bar.append(filesButton, repoButton, treeSelect, scopeGroup, scopeSelect, baseSelect, spacer, modeGroup, wrapButton, navGroup, refreshButton);
+  bar.append(filesButton, repoButton, pin, treeSelect, scopeGroup, scopeSelect, baseSelect, spacer, modeGroup, wrapButton, navGroup, refreshButton);
 
   const main = t("div", "chg-main");
   const list = t("aside", "chg-list"); list.setAttribute("aria-label", "Changed files");
@@ -66,7 +81,12 @@ export function createChangesDom() {
   const totals = t("div", "chg-totals", "Reading changes…");
   const filter = t("input", "chg-filter"); filter.type = "search"; filter.placeholder = "Filter files";
   filter.setAttribute("aria-label", "Filter files"); filter.spellcheck = false;
-  listHead.append(totals, filter);
+  const viewGroup = t("div", "chg-seg chg-view-seg"); viewGroup.setAttribute("role", "group"); viewGroup.setAttribute("aria-label", "File list layout");
+  const listButton = t("button", "chg-seg-btn", "List"), treeButton = t("button", "chg-seg-btn", "Tree");
+  for (const b of [listButton, treeButton]) b.type = "button";
+  listButton.dataset.view = "list"; treeButton.dataset.view = "tree"; viewGroup.append(listButton, treeButton);
+  const listTools = t("div", "chg-list-tools"); listTools.append(filter, viewGroup);
+  listHead.append(totals, listTools);
   const rows = t("div", "chg-rows"); rows.setAttribute("role", "list");
   list.append(listHead, rows);
   const scrim = t("div", "chg-scrim");
@@ -80,10 +100,23 @@ export function createChangesDom() {
   root.append(bar, main, foot);
 
   return {
-    root, bar, filesButton, filesText, repoButton, repoText, treeSelect, scopeGroup, scopeButtons, scopeSelect, baseSelect,
+    root, bar, filesButton, filesText, repoButton, repoText, repoBranch, pin, pinRepo, pinLabel, treeSelect, scopeGroup, scopeButtons, scopeSelect, baseSelect,
     modeGroup, unifiedButton, splitButton, wrapButton, prevHunk, nextHunk, prevFile, nextFile, refreshButton,
-    list, totals, filter, rows, scrim, scroll, notice, sectionsEl, empty, foot,
+    list, totals, filter, viewGroup, listButton, treeButton, rows, scrim, scroll, notice, sectionsEl, empty, foot,
   };
+}
+
+// A branch as the toolbar shows it: "main", or "@1a2b3c4" for a detached HEAD (the server says "detached at 1a2b3c4").
+export const shortBranch = (branch) => { const m = /^detached at (\S+)$/.exec(branch || ""); return m ? "@" + m[1] : (branch || ""); };
+
+// The pinned header: "repo · Commit 32a85a3 (vs first parent)", capped, as text; the full ids in its tooltip.
+const capText = (text, max) => (text.length > max ? text.slice(0, max - 1) + "…" : text);
+export function paintPin(dom, pinned) {
+  dom.pin.hidden = !pinned;
+  if (!pinned) return;
+  dom.pinRepo.textContent = capText(pinned.repoName || "Repository", 40);
+  dom.pinLabel.textContent = capText(pinned.label || pinned.from.slice(0, 7) + ".." + pinned.to.slice(0, 7), 80);
+  dom.pin.title = "Pinned: " + pinned.from + " → " + pinned.to + (pinned.mergeFirstParent ? " (a merge, against its first parent)" : "") + ". It does not refresh.";
 }
 
 export function noteBar(data) {
@@ -122,10 +155,12 @@ export function cardFor(data) {
   return noteCard("Can’t show this file", [data.note || "It could not be read."]);
 }
 
-function nameOnly(meta) {
+// In the tree the folder row above says where a file is, so its row names the file only; the full path stays in the
+// tooltip and a rename still says where it came from.
+function nameOnly(meta, short = false) {
   const wrap = t("span", "chg-name"); wrap.title = meta.path + (meta.oldPath ? "  \u2190 " + meta.oldPath : "");
   const slash = meta.path.lastIndexOf("/");
-  if (slash >= 0) wrap.append(t("span", "chg-dir", meta.path.slice(0, slash + 1)));
+  if (slash >= 0 && !short) wrap.append(t("span", "chg-dir", meta.path.slice(0, slash + 1)));
   wrap.append(t("b", "", meta.path.slice(slash + 1)));
   if (meta.oldPath) wrap.append(t("span", "chg-dir", "← " + meta.oldPath));
   return wrap;
@@ -140,18 +175,52 @@ function marksShort(meta) {
   return wrap;
 }
 
-export function renderFileList(dom, summary, filterText, activePath, onPick) {
-  dom.rows.replaceChildren();
+const depthOf = (el, depth) => el.style.setProperty("--chg-depth", String(Math.min(depth, MAX_DEPTH)));
+
+function fileRow(meta, onPick, depth, tree) {
+  const row = t("button", "chg-row");
+  row.type = "button"; row.setAttribute("role", "listitem"); row.dataset.path = meta.path; row.title = meta.path;
+  if (tree) depthOf(row, depth);
+  row.append(badge(meta.status), nameOnly(meta, tree), marksShort(meta), counts(meta.additions, meta.deletions, countOptions(meta)));
+  row.addEventListener("click", () => onPick(meta.path));
+  return row;
+}
+
+// A folder: a list item holding one toggle button (aria-expanded), keyed by its real path in data-dir. A compacted
+// chain (`src/fork`) is one row whose key is its deepest folder.
+// `filtering`: a filter is typed, so every folder is drawn open whatever its state; its toggle is disabled rather
+// than flipping a state the reader cannot see until the filter is cleared.
+function dirRow(row, onToggle, filtering) {
+  const el = t("div", "chg-dir-row"); el.setAttribute("role", "listitem");
+  el.dataset.dir = row.path; el.dataset.collapsed = row.open ? "0" : "1";
+  depthOf(el, row.depth);
+  const toggle = h("button", "chg-dir-btn", icon("chevron")); toggle.type = "button";
+  toggle.setAttribute("aria-expanded", String(row.open)); toggle.title = filtering ? "Clear the filter to open or close folders" : row.path + "/";
+  toggle.setAttribute("aria-label", row.label + ", " + row.count + (row.count === 1 ? " changed file" : " changed files"));
+  toggle.append(t("span", "chg-dir-name", row.label), t("span", "chg-dir-count", String(row.count)));
+  if (filtering) toggle.disabled = true;
+  toggle.addEventListener("click", () => onToggle(row.path));   // the view ignores it while filtering, too
+  el.append(toggle);
+  return el;
+}
+
+// The files a filter keeps, in the order given (List: the server's; Tree: re-laid out below).
+export const filterFiles = (files, filterText) => {
   const q = filterText.trim().toLowerCase();
+  return q ? files.filter((meta) => meta.path.toLowerCase().includes(q) || (meta.oldPath || "").toLowerCase().includes(q)) : files;
+};
+
+// `view`: { tree, collapsed (Set of real folder paths), onToggle(path) }. With a filter typed every folder is open.
+export function renderFileList(dom, summary, filterText, activePath, onPick, view = {}) {
+  dom.rows.replaceChildren();
   if (!summary) return;
-  for (const meta of summary.files) {
-    if (q && !(meta.path.toLowerCase().includes(q) || (meta.oldPath || "").toLowerCase().includes(q))) continue;
-    const row = t("button", "chg-row" + (meta.path === activePath ? " on" : ""));
-    row.type = "button"; row.setAttribute("role", "listitem"); row.dataset.path = meta.path; row.title = meta.path;
-    row.append(badge(meta.status), nameOnly(meta), marksShort(meta), counts(meta.additions, meta.deletions, countOptions(meta)));
-    row.addEventListener("click", () => onPick(meta.path));
-    dom.rows.append(row);
-  }
+  const files = filterFiles(summary.files, filterText);
+  if (view.tree) {
+    const filtering = !!filterText.trim();
+    const { rows } = layoutTree(files, { collapsed: view.collapsed, expandAll: filtering });
+    for (const row of rows) dom.rows.append(row.kind === "dir" ? dirRow(row, view.onToggle || (() => {}), filtering) : fileRow(row.meta, onPick, row.depth, true));
+  } else for (const meta of files) dom.rows.append(fileRow(meta, onPick, 0, false));
+  paintActiveRows(dom.rows, activePath);
   dom.totals.textContent = "";
   const total = summary.totals;
   dom.totals.append(t("b", "", String(total.files)), document.createTextNode(total.files === 1 ? " file " : " files "), counts(total.additions, total.deletions));
@@ -173,12 +242,19 @@ export function renderNotices(notice, summary) {
   if (un.more) more.push(un.more + " more untracked files are not shown.");
   if (un.directories) more.push(un.directories + " untracked " + (un.directories === 1 ? "folder is" : "folders are") + " not expanded (too many files to list).");
   if (un.unknown) more.push("Untracked files could not be listed (too many of them).");
+  if (summary.countsUnknown && summary.countsReason === "timeout") more.push("Line counts are not shown: counting them took longer than " + (Number(summary.timeoutSeconds) || 15) + " s.");
+  else if (summary.countsUnknown) more.push("Line counts are not shown: this clone does not have every file's contents (a partial clone).");
   notice.hidden = !more.length;
   notice.textContent = more.join(" ");
 }
 
 export function renderFooter(foot, summary, scope, checkedAt, error) {
   foot.className = "chg-foot" + (error ? " bad" : "");
+  if (scope === "pinned") {   // fixed ids: nothing to check again, so no clock
+    const p = summary && summary.pinned;
+    foot.textContent = error ? "Couldn’t load: " + error : p ? "pinned · " + p.from.slice(0, 10) + " → " + p.to.slice(0, 10) + " · does not refresh" : "";
+    return;
+  }
   const base = summary && scope === "branch" && summary.base
     ? "base " + summary.base.label + (summary.base.fallback ? " (none found)" : "") + " · "
     : "";
@@ -188,21 +264,25 @@ export function renderFooter(foot, summary, scope, checkedAt, error) {
 }
 
 // `chooser(container)` fills the message with the repository list (the session folder is not a repository).
-export function renderFatal(dom, error, onRetry, chooser) {
+// `pinned`: the pinned tab, which has no list. Its repository id is gone (the engine restarted): only a new
+// `clideck changes` can name it again, so there is nothing to retry.
+export function renderFatal(dom, error, onRetry, chooser, { pinned = false } = {}) {
   dom.totals.textContent = "";
   dom.empty.hidden = false;
   const retry = t("button", "chg-btn chg-retry", "Retry");
   retry.type = "button";
   retry.addEventListener("click", () => { dom.empty.hidden = true; onRetry(); });
   const choosing = !!chooser && (error.code === "not_a_repo" || error.code === "bad_repo");
-  const message = choosing ? "This folder is not a Git repository. Choose one to look at."
+  const expired = pinned && error.code === "bad_repo";
+  const message = expired ? "This pinned diff has expired; run `clideck changes` again."
+    : choosing ? "This folder is not a Git repository. Choose one to look at."
     : error.code === "not_a_repo" ? "This folder is not a Git repository."
     : error.code === "no_git" ? "Git was not found on this machine."
     : error.code === "unsafe_config" ? "This repository’s Git settings can’t be read safely, so its changes are not shown."
     : error.message || "The changes could not be read.";
   dom.empty.replaceChildren(t("b", "", message));
   if (choosing) chooser(dom.empty);
-  else if (error.code !== "not_a_repo" && error.code !== "no_git") dom.empty.append(retry);
+  else if (!expired && error.code !== "not_a_repo" && error.code !== "no_git") dom.empty.append(retry);
   dom.foot.className = "chg-foot";
   dom.foot.textContent = "";
 }

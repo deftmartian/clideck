@@ -102,6 +102,9 @@ test('/show validates split, tolerates unknown fields, and never stores or repla
 test('the agent guide mentions --split and stays within its budget with a full profile', () => {
   assert.match(AGENT_SESSION_GUIDE, /Add `--split` to show it beside the terminal instead of covering it/);
   assert.match(AGENT_SESSION_GUIDE, /you cannot close, move or resize panes/);
+  // fork.20: git changes go to the Changes view, not through a piped diff preview.
+  assert.match(AGENT_SESSION_GUIDE, /When the user asks to see git changes or a commit, use `clideck changes \[--scope staged\|--commit <rev>\|--range a\.\.\.b\] \[--file <path>\] \[--split\]` instead of piping `git diff` into `clideck show`/);
+  assert.doesNotMatch(AGENT_SESSION_GUIDE, /git diff \| clideck show/);
   // The guide embeds this checkout's node and CLI paths, so measure it with placeholders of a fixed 60 bytes each.
   const portable = AGENT_SESSION_GUIDE.split(process.execPath).join('N'.repeat(60)).split(CLI).join('C'.repeat(60));
   assert.ok(Buffer.byteLength(portable) <= 6000, `base guide ${Buffer.byteLength(portable)} bytes`);

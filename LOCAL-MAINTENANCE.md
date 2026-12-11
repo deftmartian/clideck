@@ -2,7 +2,7 @@
 
 The maintenance record for the fork: what it changes and why, what to check when
 rebasing onto the next upstream release, how to verify, and the deployment
-boundary. The fork is `2.7.0-fork.19` on upstream `6bf390a` (CliDeck 2.7.0, tag
+boundary. The fork is `2.7.0-fork.20` on upstream `6bf390a` (CliDeck 2.7.0, tag
 `v2.7.0`). The v2 engine and plugin SDK replace v1; Autopilot is retired.
 
 Order: rebase procedure, rebase hotspots, verification, deployment, the fork's
@@ -71,24 +71,24 @@ conflict but must follow upstream API changes.
 | `src/persistence.js`, `config-store.js` | worker fields; `historyTruncated`; read-failure buffering; `lastActive`; invalid-config hold and `recover()` |
 | `src/screen.js`, `claude-screen.js` | string sequences, faint tracking, line cache |
 | `src/control.js` | transport messages; 500×300 bounds; attachment `frames`/`paths`; `content.open` accepts boolean `split` on a path open |
-| `src/cli.js`, `ask.js` | usage; `--interrupt-existing`; `show --split`; one-line dispatch to `src/fork/cli.js`; cancelled/failed turns end the ask; a caller's bare name stays in its own project; `--session`/`--message` aliases removed |
+| `src/cli.js`, `ask.js` | usage (incl. the `clideck changes` line); `--interrupt-existing`; `show --split`; one-line dispatch to `src/fork/cli.js` (`spawn`, `worker`, `config`, `changes`); cancelled/failed turns end the ask; a caller's bare name stays in its own project; `--session`/`--message` aliases removed |
 | `src/claude-{provider,settings,hook}.js` | `--session-id`, hook token, extra hooks, status line |
 | `src/pty.js`, `static.js`, `updates.js`, `update-install.js`, `content-store.js` | env stripping; `dist/public` and br/gzip; local update policy; offline state and CSP; `content-store.js` unknown-extension text fallback (`sniffText`); `static.js` immutable `vendor/code/chunk-*` |
-| `src/context-usage.js`, `agent-session-guide.js`, `security.js` | Codex model from transcript metadata; worker guidance and 7 KiB; `--split` sentence; allowed origins |
+| `src/context-usage.js`, `agent-session-guide.js`, `security.js` | Codex model from transcript metadata; worker guidance and 7 KiB; `--split` sentence; the `clideck changes` sentence (the portable base stays under 6,000 bytes: about 5,945 now, so a new sentence must pay for itself); allowed origins |
 | `public/js/ws.js` | `fork-v6`, connection status, attachment input, offline queue (`enqueue` reports queued/dropped, `submit`); the inventory event goes to `resumeTerminal` (slot features) and is ignored without `ids`; `setEventInterceptor` hook (side shells); `dropSocket`/`socketClosed` end a socket at once; `report()` hands the stale state to the engine banner; `isTouchUiEnabled()` for the launch `touchUi` flag; `uploadFile` through `xhr-upload.js` |
-| `public/js/store.js` | `emit` isolates each subscriber; `applySnapshot` (one place for the snapshot fields; `lastActivity` moves only on a change); replayed output and repeated statuses leave `lastActivity` alone; streamed output keeps the 32 KB search tail; `setStale` disarms the create one-shot; `session:output` has no `parsed` argument; `reset()` and the `reset` event are gone (a reconnect keeps sessions and the inventory closes what the engine lacks), so upstream's `store.on("reset")` listeners in `title.js`, `ui/{read-aloud,plugin-composition,plugin-realtime,prompt,paths,terminal,terminal-search,sidebar,desktop,history,content-dock}.js` are removed too; `content-dock.js` also flushes a waiting render failure when an existing tab is replayed |
+| `public/js/store.js` | `emit` isolates each subscriber; `applySnapshot` (one place for the snapshot fields; `lastActivity` moves only on a change); replayed output and repeated statuses leave `lastActivity` alone; streamed output keeps the 32 KB search tail; `setStale` disarms the create one-shot; `session:output` has no `parsed` argument; `reset()` and the `reset` event are gone (a reconnect keeps sessions and the inventory closes what the engine lacks), so upstream's `store.on("reset")` listeners in `title.js`, `ui/{read-aloud,plugin-composition,plugin-realtime,prompt,paths,terminal,terminal-search,sidebar,desktop,history,content-dock}.js` are removed too; `content-dock.js` also flushes a waiting render failure when an existing tab is replayed; one `case "changes.open"` re-emits `changes:open` for `fork-changes-view.js` (`clideck changes`) |
 | `public/js/ui/paths.js` | the pending probes are cleared when the connection drops |
 | `public/js/ui/{terminal,drop}.js` | renderer, stream, fit before subscribe (reports an unmeasurable pane and forgets its last size); `drop.js` is upstream's, byte for byte (v2.7.0). The tray's drop handling is in `attachments.js`: a capture-phase `drop` takes a terminal drop's files into the draft and hands upstream an empty drop (a mixed folder+file drop: only the folders, with a uri list cut to match, which works around upstream's `uris[i]` index mismatch that pasted a file's path for a folder); bubble-phase `dragenter`/`dragover` repaint upstream's veil text ("Drop to attach to…", no reject state, since the tray takes any type). Upstream's veil is untouched over the tab strip; the index bug is still upstream's for a drop that reaches `drop.js` whole |
-| `src/backup.js` | side shells left out of backups and restores |
-| `public/js/ui/content-dock.js` | Files click-to-edit: `onPresent` hook (called in `presentInDock`), `dockItems`/`closeDocument` exports, the `preview` tab class and tab double-click pin, colophon wording for file-backed Markdown (`// fork`), `export { markdownShell }`; code view: `documentIndex` reads `node._readText`, `codeReadAlong`; `node._viewerTools` in the toolbar, `node._beforeClose` in `closeItem`/`reloadPreview`, the tab's unsaved dot, `repaintDock()`; reset keeps Files (per-group `pruneEntry`); tab groups: `import * as groups from "../fork-groups.js"`, `renderDock` loops groups, `newEntry()` with `activeId` accessor, `placeTab` in `presentInDock`, `visibleItem` for read-along and viewer text, per-strip toolbars and reveal, group menu rows and group-scoped close, neighbour per group in `dropLocally`, drop over several strips (`armDropStrips`/`hitDropStrip`), `#pane-tabs` reorder routed through `groups.reorder` with `escape: escapeTabDrag`; `openWorkspaceTab` honours `background` (placed on arrival) and `beforeClose`, `dropWorkspaceTab`, the side-shell icon, `afterRender` |
+| `src/backup.js` | side shells left out of backups and restores; `FLAG_PREFS` (incl. `clideck.changesFileTree`) |
+| `public/js/ui/content-dock.js` | Files click-to-edit: `onPresent` hook (called in `presentInDock`), `dockItems`/`closeDocument` exports, the `preview` tab class and tab double-click pin, colophon wording for file-backed Markdown (`// fork`), `export { markdownShell }`; code view: `documentIndex` reads `node._readText`, `codeReadAlong`; `node._viewerTools` in the toolbar, `node._beforeClose` in `closeItem`/`reloadPreview`, the tab's unsaved dot, `repaintDock()`; reset keeps Files (per-group `pruneEntry`); tab groups: `import * as groups from "../fork-groups.js"`, `renderDock` loops groups, `newEntry()` with `activeId` accessor, `placeTab` in `presentInDock`, `visibleItem` for read-along and viewer text, per-strip toolbars and reveal, group menu rows and group-scoped close, neighbour per group in `dropLocally`, drop over several strips (`armDropStrips`/`hitDropStrip`), `#pane-tabs` reorder routed through `groups.reorder` with `escape: escapeTabDrag`; `openWorkspaceTab` honours `background` (placed on arrival), `focus: false` (shown without focusing its group: an agent's `clideck changes`) and `beforeClose`, `dropWorkspaceTab`, the side-shell and pinned-changes icons, `afterRender` |
 | `src/session-agents.js` | side shells left out of `clideck agents` |
 | `public/js/ui/tab-drag.js` | ~90 changed lines vs upstream: `escape` callback (24 px side/up, 8 px down on downward pulls, 24 px during horizontal reorders), vertical start for mouse/pen only (never touch), lone-tab start for mouse/pen, window-level pointer/blur + `lostpointercapture` cleanup and detached-tab `edgeScroll` guard |
 | `public/js/ui/plugin-composition.js` | `registerShowTerminal` |
 | `public/js/app.js` | `initFork()` only |
-| `src/files.js`, `src/fork/http-routes.js`, `src/content-store.js` | code view: `saveText`/`Files.save`/`serialise` split out of `Files.mutate`; the `content-edit` route call; `ContentStore.servable()`; Files search: the `/api/files/search` dispatch to `src/fork/file-search.js` (`src/files.js` itself is untouched by search) |
+| `src/files.js`, `src/fork/http-routes.js`, `src/content-store.js` | code view: `saveText`/`Files.save`/`serialise` split out of `Files.mutate`; the `content-edit` route call; `ContentStore.servable()`; Files search: the `/api/files/search` dispatch to `src/fork/file-search.js`; git context: the `POST /api/files/git` dispatch to `src/fork/git-context.js` (`src/files.js` itself is untouched by both) |
 | `public/js/ui/files.js` | reduced to `recoverEditor` (exported, with an inline close question) and the `el` helper; the pane, the textarea editor and every `prompt()`/`confirm()` are gone (the tree is `fork-files-dock.js`) |
 | `public/js/ui/content-viewer.js` | `onOpenFailed` skips a quiet single-click open (`isQuietOpen`) |
-| `tools/build-client.js`, `public/index.html`, `public/js/fork-init.js` | code view: the second (code-split) esbuild bundle into `vendor/code/`; the `fork-code-view.css` link; `initCodeView()`, `initMarkdownEdit()`, `initDocTabs()`. Files dock: the `#th-files` header button deleted, the `fork-files-dock.css` link, `initFilesDock()` in place of `initFiles()` |
+| `tools/build-client.js`, `public/index.html`, `public/js/fork-init.js` | code view: the second (code-split) esbuild bundle into `vendor/code/`; the `fork-code-view.css` link; `initCodeView()`, `initMarkdownEdit()`, `initDocTabs()`, `initGitTabs()`. Files dock: the `#th-files` header button deleted, the `fork-files-dock.css` link, `initFilesDock()` in place of `initFiles()` |
 | `public/js/ui/action-registry.js`, `public/js/fork-mobile.js`, `public/js/ui/content-renderers.js` | Changes view: `setActionFilter` hides the plugin's header action; the phone Git button finds `fork-changes/open`; `renderDiff` parses through `fork-diff-ui.js` |
 | `plugins/git-diff/git.js`, `src/fork/http-routes.js`, `tools/build-client.js` | Changes view: allowlisted git environment, `--ignore-submodules=dirty`, extra exports; the `changes` route call (now also `/api/changes/repos`); `merge` as a second entry of the code-split build |
 | `tools/build-client.js`, `src/static.js`, `desktop/main.cjs` | mermaid as an esbuild bundle (no `node_modules` fallback); tracked-only copy and screenshot filter; lazy xterm resolution; the desktop menu moved to `desktop/lib/menu.cjs`, load, shortcut, notification and throttle fixes |
@@ -97,7 +97,7 @@ conflict but must follow upstream API changes.
 | `public/js/ui/settings.js` | the "Agent previews" row (`placementSettingRow` from `fork-groups.js`); the Trim & Copy shortcut row; the recorder refuses Super off a Mac |
 | `public/js/ui/hotkeys.js` | marked fork lines: Meta folds into Ctrl on a Mac only; `dispatch` guards (repeat, composition, AltGr); `inTerminal` and `firesFromTextField` (in `fork-keys.js`) in the global listener; copy via `handleCopyKey`; Shift+Enter composition guard; clear by `e.code` |
 | `public/js/ui/terminal-search.js` | `mountTerminalSearch` (also used by side shells), second Ctrl+F, `e.code` match, tooltip |
-| `public/js/ui/{menu,backup-restore}.js` | `menu.js` row `title`; `backup-restore.js` carries `clideck.trimCopyShortcut` |
+| `public/js/ui/{menu,backup-restore}.js` | `menu.js` row `title`; `backup-restore.js` carries `clideck.trimCopyShortcut` and `clideck.changesFileTree` |
 | `src/plugin-manager.js` | `start()` calls `migrateShortcutDefaults` (`src/fork/plugin-shortcut-migration.js`) |
 | `public/js/{connection-status,pwa}.js`, `ui/{ui-version,backup-restore}.js` | `reloadApp()` (from `fork-reload.js`) in place of `location.reload()` / `assign`, so the unload prompt skips the app's own reloads |
 | `plugins/{smart-dictation,supertonic}` | default shortcut `Ctrl+Alt+M` / `Ctrl+Alt+R` (manifest, client fallback, README) |
@@ -641,14 +641,106 @@ view's code-split build so language chunks are shared), `src/fork/changes.js`
 CodeMirror packages. Opened from the terminal header ("Git changes", also the
 phone button); `action-registry.js` has a `setActionFilter` hook that hides the
 plugin's own header action. The plugin stays installed as a fallback.
-- *Routes* (GET only, same loopback / same-origin / Host checks as the code view's
-  save route, no token): `/api/changes/info` (worktrees, base candidates, default
-  scope), `/summary` (the complete file list with counts and a revision), `/file`
-  (one file's two sides, or its patch, or a card). The browser sends only the
-  session id, a worktree id taken from the server's `git worktree list`, a base
-  name that must be one of the repository's own branches (resolved to a
-  merge-base commit id), and a path that must equal a path in the server's
-  changed-file list for that scope. Nothing else reaches git or the filesystem.
+- *Routes* (the browser's routes are GET, same loopback / same-origin / Host
+  checks as the code view's save route, no token): `/api/changes/info`
+  (worktrees, base candidates, default scope), `/summary` (the complete file list
+  with counts and a revision), `/file` (one file's two sides, or its patch, or a
+  card). The browser sends only the session id, a worktree id taken from the
+  server's `git worktree list`, a base name that must be one of the repository's
+  own branches (resolved to a merge-base commit id), a path that must equal a
+  path in the server's changed-file list for that scope, and (pinned only) two
+  full hex object ids. Nothing else reaches git or the filesystem. The one
+  write-shaped route, `POST /api/changes/open`, is the CLI's (below).
+- *Pinned commits and ranges* (fork.20). `scope=pinned&from=<oid>&to=<oid>`, never
+  in `SCOPES`: both ids must match `^[0-9a-f]{40}$|^[0-9a-f]{64}$` (same length,
+  no `base`) and are re-verified with `rev-parse --verify --quiet <id>^{commit}`;
+  `from` may instead be the empty tree of the repository's hash (SHA-1
+  `4b825dc6…`, SHA-256 `6ef19b41…5321`), a root commit's parent. The worktree
+  predicates are a positive `WORKTREE_SCOPES` set (`uncommitted`, `unstaged`,
+  `branch`), so pinned never runs `git status` or reads a worktree file: both
+  sides come from `cat-file` by id. In a blobless (partial) clone `--numstat` and
+  rename detection need blobs that `GIT_NO_LAZY_FETCH=1` will not fetch: the list
+  falls back to `--no-renames` and `countsUnknown` (a notice says so); a range
+  past git's timeout (`GIT_TIMEOUT`, 15 s, formatted from it) is a 504 with a
+  plain "try a smaller range" message; a `--numstat` that alone times out keeps
+  the list and says counting took too long (`countsReason: 'timeout'`), not
+  "partial clone".
+  `from`/`to` are in every cache key (`listKey`, `run()`, `revision`, the patch
+  spec); a pinned listing is reused for 5 minutes (the ids cannot change).
+- *`clideck changes`* (fork.20). `POST /api/changes/open` (in `src/fork/changes.js`,
+  through the existing `/api/changes/*` dispatch; any other method or route falls
+  through). CLI only: `requireLocal`, then 403 `cli_only` for any request with an
+  `Origin` or `Sec-Fetch-Site` header (a same-origin page passes `requireLocal`),
+  415 without `Content-Type: application/json`, 413 past 4 KiB, 400 for an
+  unknown key (`sessionId, cwd, repo, scope, base, commit, range, file, split`).
+  The caller is `resolveLiveCaller` then `showOwner` (a side shell opens in its
+  parent). The repository is `discover()` from `--repo` or the caller's cwd
+  (nearest ancestor, `.git` symlink refused) under the discovery ceiling,
+  registered with `rememberRepos`, then `anchor()` + the filter-driver probe
+  inside `run()`. This is the only place a symbolic revision is resolved: at most
+  200 characters, no leading `-`, no `:`, `^{/`, `@{`, `..` (inside one side),
+  whitespace or control characters. `--range a..b` is from=a; `a...b` is
+  from=`merge-base` (400 `no_merge_base` without one). `--commit` uses
+  `rev-list --parents -n 1`: no parent compares with the empty tree, a merge with
+  its first parent (`mergeFirstParent`). With no parent listed, `cat-file commit`
+  tells a root (`(root)`) from a shallow clone's boundary, whose object still has
+  a `parent` header (`(shallow clone: parent not fetched)`). `--base` must be one
+  of `bases()`; `--file` is made relative to the repository root (outside it:
+  400); a relative `--file` that names nothing from the CLI's folder is tried
+  from the repository root (`sub/x.txt` typed in `sub/`), still confined to it,
+  every filesystem call under one discovery ceiling. The answer
+  broadcasts `{type:'changes.open', sessionId: owner, request}` and returns
+  `{ok, delivered, sessionId, request}`; the CLI (`src/fork/cli.js`, 60 s request
+  timeout; a value-taking option refuses a following `--option` as its value,
+  `--opt=value` passes one) exits 1 when `delivered` is 0 (no browser
+  connected). Trade-off: like `/show` and `spawn`, the caller is named by
+  `CLIDECK_SESSION_ID` with no hook token (shells and side shells have none).
+  `--repo` (or the cwd) is any absolute path, not confined to the session
+  folder: it is accepted only if repository discovery classifies it as a
+  repository (a `.git` folder or `gitdir:` file; bare repositories and a
+  symlinked `.git` are refused), bounded by the discovery time ceiling, and the
+  route then opens only a read-only view of it.
+- *Tabs* (fork.20). `store.js` re-emits `changes.open`; `fork-changes-view.js`
+  keeps the request per `${sessionId}:${kind}` (`live` | `pinned`) until that tab's
+  view is built (a session switch fronts the terminal, so a background session's
+  request waits for its tab to be opened; closing an unbuilt tab or clicking
+  "Git changes" manually clears any stale pending request), and a mounted view
+  takes it at once (`_changes.apply`). It opens with `focus: false`
+  (`openWorkspaceTab` shows a `$core` workspace tab without focusing its group;
+  the view does not take the keyboard). `--split` places a new `$core` workspace
+  tab beside the terminal (`splitRequested` in `groups/placement.js`, which still
+  honours "As a tab over the terminal" and needs room for two groups); a tab that
+  already has a group stays there. The pinned tab
+  (`workspace:$core/changes-pinned`) has no restorer, never polls, hides the
+  repository, worktree, scope, base and refresh controls behind a pill
+  (repository, label capped at 80, ids in the tooltip), maps `bad_repo` on info,
+  summary and per-file loads to an expired-diff message without a dead Retry, and
+  a second pinned open replaces its content. An agent's repository, scope and
+  base are used for that start only: `persistPick` and the base key are never
+  written for them, and the user's own next choice is remembered again. `--file`
+  jumps once the view is actually visible (re-checked after refresh, on
+  `ResizeObserver` layout and on window focus). The live toolbar shows the
+  checked-out branch (dim, inside `repoButton` when a repository has fewer than
+  two worktrees, and in `treeSelect` when it has two or more — never duplicated),
+  and `revision` hashes `branch` and `head` so a clean-tree branch switch
+  repaints both the toolbar and the footer.
+- *List / Tree* (fork.20, `public/js/changes/tree.js`). Persisted as
+  `clideck.changesFileTree` (`"1"`/`"0"`, List by default; carried by backups).
+  A node keeps its sub-folders (`dirs` map) and its files (list) apart, so `D foo`
+  and `A foo/bar` coexist. Folders sort before files, by name (code units);
+  a chain of single-folder folders is one row (`src/fork`) keyed by its deepest
+  real path, so a closed folder stays closed when a new file splits the chain.
+  One display order drives the list, the sections, the first-twelve-open rule and
+  `Alt+ArrowUp/Down` (the tree order of a subset is a subsequence of the full
+  one, so a filtered list agrees). Rows stay flat children of `role="list"`:
+  `.chg-dir-row[data-dir]` holding an `aria-expanded` button, `.chg-row[data-path]`
+  naming the file only (full path in `title`); depth is `--chg-depth`, capped at
+  6. Closed folders reset on a repository or scope switch; a filter shows every
+  folder open (folder toggles are disabled and ignored while filtering); focus
+  returns to the toggled folder's button; a file being read inside a closed
+  folder marks that folder (`paintActiveRows`). 44 px rows and List/Tree buttons
+  in the narrow drawer, which is clipped by `.chg-main` so a closed drawer never
+  paints over a split neighbour.
 - *Repositories* (fork.19). `/api/changes/repos?sessionId=&from=&fresh=` lists
   repositories as a flat list with opaque ids (`src/fork/repo-discovery.js`);
   `info`, `summary` and `file` take an optional `repo=<id>`, and without it
@@ -735,8 +827,11 @@ plugin's own header action. The plugin stays installed as a fallback.
   do so through the plugin.
 - *Tests.* `test/fork/changes.test.js` (real temporary repositories: parsers,
   scopes, renames, binary, mode, untracked, symlinks, empty repo, worktree
-  confinement, refused paths, hostile config, submodule), `test-ui/changes-view-it.mjs`
-  (fake DOM with a stand-in bundle, `__setMergeBundleLoader`),
+  confinement, refused paths, hostile config, submodule; pinned and `/open`),
+  `test/fork/changes-cli.test.js` (the real CLI against a real engine),
+  `test-ui/changes-view-it.mjs` (fake DOM with a stand-in bundle,
+  `__setMergeBundleLoader`; tree and pinned), `test-ui/changes-open-it.mjs`
+  (`changes.open` through the real dock and groups),
   `test-ui/changes-view-browser.mjs` (Chromium / Firefox, desktop and phone;
   in `test:browser:fork`), `test-ui/changes-gallery.mjs` (screenshots, review only).
 - *Rebase friction.* `plugins/git-diff/git.js` is upstream's: the fork changes there
@@ -945,6 +1040,16 @@ A few lines each: the remaining `src/` and `public/js/` files in the diffstat,
 fork behaviour (`drop-it`, `paste-it`, `user-activity-it`, `ws-scheme-it`).
 
 ## Releases
+
+### 2.7.0-fork.20
+
+- **Changes view: List / Tree.** A toggle in the file sidebar shows the changed files as a folder tree (compacted single-folder chains, folders first, a file count per folder, keyboard-operable folder buttons). The tree order is the order of the sections and of `Alt+ArrowUp/Down`. Remembered as `clideck.changesFileTree`, carried by backups.
+- **Pinned commits and ranges.** `scope=pinned&from=&to=` diffs two commit ids without touching the worktree, in its own "Pinned changes" tab that never polls. An agent's open (live or pinned) never overwrites the saved repository pick or base; the user's own Mode / Wrap / List-Tree toggles still save their browser preferences in either tab, and the tab group layout persists as for any tab. Partial clones get a no-rename, no-count fallback; a range past the git timeout says so, and counts that time out are not blamed on a partial clone. A shallow clone's boundary commit is labelled as such, not `(root)`. A pinned tab whose repository id has expired (engine restart) says to run `clideck changes` again.
+- **`clideck changes`.** `clideck changes [--scope <scope> | --base <ref> | --commit <rev> | --range <a>..<b>] [--repo <path>] [--file <path>] [--split]` opens the live or pinned Changes tab in the caller's session (a side shell's parent) through the CLI-only `POST /api/changes/open`, without taking the keyboard from the terminal; it fails when no browser is connected. The agent guide tells agents to use it instead of piping `git diff` into `clideck show` (portable base 5,944 bytes).
+- **Git branch and worktree context across the UI.** Hang-isolated `POST /api/files/git` (`src/fork/git-context.js`, one sequential call at a time under a 250 ms ceiling, mount-safe ancestor climb and child probing, cross-mount `gitdir:` guard, one run per session) powers: a 22 px sticky context strip in the Files dock tracking the first visible row across expanded repos (reserved height, click-to-reveal) plus quiet repo-root row markers (kept out of `list` signatures; collapsed to a glyph below 240 px); open file tab context (`public/js/fork-git-tabs.js`) in code-view `cv-meta`, tab tooltips and tab context menus keyed on `sourcePath` and refreshed on focus/visibility/status; and the checked-out branch in the Changes toolbar (`repoButton` for single-worktree repos, `treeSelect` for multi-worktree repos) with `branch`/`head` hashed into `revision` so clean-tree branch switches repaint immediately.
+- **Fixes on the way.** The narrow-layout rule that hid the scope buttons also hid any other segmented control; a narrow Changes view's closed file drawer painted over whatever sat to its left (a split group, the sidebar).
+- Deferred to fork.21: `clideck show --kind diff` through the pinned machinery (`buildDiffKind` is unchanged).
+- New fork-only files: `src/fork/git-context.js`, `public/js/changes/tree.js`, `public/js/files-dock/git.js`, `public/js/fork-git-tabs.js`, `test/fork/{changes-cli,git-context}.test.js`, `test-ui/{changes-open-it,files-git-context-it}.mjs`, `test-ui/files-dock-git-browser.mjs`.
 
 ### 2.7.0-fork.19
 

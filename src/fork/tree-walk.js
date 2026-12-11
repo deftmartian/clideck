@@ -170,4 +170,4 @@ async function walk(root, options = {}) {
   return result;
 }
 
-module.exports = { walk, readMountPoints, mountOf };
+module.exports = { walk, readMountPoints, mountOf, bounded, TIMED_OUT, ABORTED };

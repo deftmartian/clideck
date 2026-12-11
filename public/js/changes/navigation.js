@@ -1,5 +1,17 @@
 // Fork: scroll-anchor place keeping, hunk/file jumping and keyboard navigation for the Changes view.
 
+// Marks the list row of the file being read. In the tree that file may sit inside a closed folder: then the closed
+// folder row that hides it is marked instead (the only visible one on its path: anything inside it is not drawn), so
+// the list never loses track of where the reader is.
+export function paintActiveRows(rows, activePath) {
+  let shown = false;
+  for (const row of rows.children) if (row.dataset.path !== undefined) { const on = !!activePath && row.dataset.path === activePath; row.classList.toggle("on", on); shown = shown || on; }
+  for (const row of rows.children) {
+    if (row.dataset.dir === undefined) continue;
+    row.classList.toggle("on", !shown && !!activePath && row.dataset.collapsed === "1" && activePath.startsWith(row.dataset.dir + "/"));
+  }
+}
+
 export function createNavigation({ root, scroll, sectionsEl, rows, sections, ordered, ensure, isDisposed }) {
   let lastAnchor = null;
   let activePath = "";
@@ -40,7 +52,7 @@ export function createNavigation({ root, scroll, sectionsEl, rows, sections, ord
     activePath = current;
     const reached = sections.get(current);
     if (reached) reached.card.updated.hidden = true;
-    for (const row of rows.children) row.classList.toggle("on", row.dataset.path === activePath);
+    paintActiveRows(rows, activePath);
   }
 
   scroll.addEventListener("scroll", () => {

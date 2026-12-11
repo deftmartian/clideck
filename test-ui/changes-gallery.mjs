@@ -1,6 +1,7 @@
 // Review-only gallery: screenshots the Changes view for a realistic repository, dark and light, unified and split,
 // desktop and phone. Usage: GALLERY_OUT=<dir> node test-ui/changes-gallery.mjs
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { execFile } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
@@ -50,11 +51,21 @@ try {
         await settle(900); await page.screenshot({ path: join(out, name + '-end.png') });
         if (device === 'phone' && theme === 'dark') {
           await page.locator('.chg-files-btn').evaluate((el) => el.click()); await settle(400); await page.screenshot({ path: join(out, name + '-drawer.png') });
+          await page.locator('.chg-view-seg [data-view="tree"]').evaluate((el) => el.click()); await settle(400); await page.screenshot({ path: join(out, name + '-drawer-tree.png') });
         }
         if (device === 'desktop' && mode === 'unified') {
           await page.locator('.chg-seg-btn[data-scope="branch"]').click(); await settle(1500);
           await page.locator('.chg-scroll').evaluate((el) => { el.scrollTop = 0; }); await settle(500);
           await page.screenshot({ path: join(out, name + '-branch.png') });
+          // the folder tree, with one folder closed
+          await page.locator('.chg-view-seg [data-view="tree"]').click(); await settle(500);
+          await page.locator('.chg-dir-row .chg-dir-btn').last().click(); await settle(300);
+          await page.screenshot({ path: join(out, name + '-tree.png') });
+          // the pinned tab, opened the way an agent opens it
+          await new Promise((resolve) => execFile(process.execPath, [join(root, 'bin/clideck.js'), 'changes', '--range', 'main...HEAD', '--split'],
+            { cwd: repo, env: { PATH: process.env.PATH, HOME: dir, CLIDECK_URL: httpUrl, CLIDECK_SESSION_ID: session.id } }, resolve));
+          await page.locator('.chg-root.pinned .chg-cm .cm-line').first().waitFor({ timeout: 15000 }); await settle(900);
+          await page.screenshot({ path: join(out, name + '-pinned.png') });
         }
         await context.close();
       }

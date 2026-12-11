@@ -26,6 +26,9 @@ export const ICONS = {
   collapse: svg('<path d="M9 6l6 6-6 6"/>'),
   expand: svg('<path d="M15 6l-6 6 6 6"/>'),
   close: svg('<path d="M6 6l12 12M18 6L6 18"/>'),
+  // git context markers (files-dock/git.js): a branch, and a worktree (a branch beside a second checkout)
+  branch: svg('<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10"/><path d="M18 10c0 4-6 3-12 7"/>'),
+  worktree: svg('<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10"/><path d="M18 10c0 4-6 3-12 7"/><path d="M14 17h7M14 21h7"/>'),
 };
 
 const iconTemplates = new Map();

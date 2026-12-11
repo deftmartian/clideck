@@ -450,23 +450,24 @@ export function mergeAll(entry) {
 // narrow for two groups, where the rows could only promise a split that would not be shown.
 const menuRowProviders = [];
 export function registerTabMenuRows(provider) { if (typeof provider === "function") menuRowProviders.push(provider); }
-function extraRows(entry) {
+// A provider gets (entry, id): the tab the menu is for (TERMINAL_TAB for the terminal). One-argument providers still work.
+function extraRows(entry, id) {
   const rows = [];
-  for (const provider of menuRowProviders) { try { rows.push(...(provider(entry) || [])); } catch {} }
+  for (const provider of menuRowProviders) { try { rows.push(...(provider(entry, id) || [])); } catch {} }
   return rows;
 }
 export function groupMenuItems(entry, id) {
   if (!entry) return [];
-  if (!canGroup()) return extraRows(entry);
+  if (!canGroup()) return extraRows(entry, id);
   normalize(entry);
   const isTerm = id === TERMINAL_TAB, item = isTerm ? null : entry.items.find((it) => it.id === id);
-  if (!isTerm && !item) return extraRows(entry);
+  if (!isTerm && !item) return extraRows(entry, id);
   const from = isTerm ? entry.termGroup : item.group, n = entry.groups.length;
   const rows = [{ label: "Move to new group", title: withChord("Move to new group", FIXED_CHORDS.split), disabled: n >= Math.min(MAX_GROUPS, cap) || tabCount(entry, from) < 2, onSelect: (ctl) => { ctl.close(); moveTab(entry, id, "new"); } }];
   for (let g = 0; g < n; g++) if (g !== from) rows.push({ label: "Move to group " + (g + 1), onSelect: (ctl) => { ctl.close(); moveTab(entry, id, g); } });
   if (n > 1) rows.push({ label: "Focus next group", title: withChord("Focus next group", FIXED_CHORDS.nextGroup), onSelect: (ctl) => { ctl.close(); focusNext(entry); } });
   if (n > 1) rows.push({ label: "Merge all groups", onSelect: (ctl) => { ctl.close(); mergeAll(entry); } });
-  return [...rows, ...extraRows(entry)];
+  return [...rows, ...extraRows(entry, id)];
 }
 
 // Called by content-dock at the end of every render: saves the layout and tells listeners (side shells take or

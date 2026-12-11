@@ -15,13 +15,33 @@ import { registerCoreViewer, viewerFor } from "./ui/viewer-registry.js";
 import { renderDiff } from "./ui/content-renderers.js";
 import { createBundleLoader, fetchJson, storageGet, storageSet } from "./fork-util.js";
 import { t, parsePatch, buildPatchBody, paintPatchTokens, fileCard, noteCard, counts } from "./fork-diff-ui.js";
-import { createChangesDom, noteBar, cardFor, renderFileList, renderEmptyState, renderNotices, renderFooter, renderFatal } from "./changes/chrome.js";
+import { createChangesDom, noteBar, cardFor, renderFileList, renderEmptyState, renderNotices, renderFooter, renderFatal, paintPin, shortBranch, SCOPES } from "./changes/chrome.js";
 import { createNavigation } from "./changes/navigation.js";
 import { createRepoPicker } from "./changes/repos.js";
+import { treeOrder } from "./changes/tree.js";
 
 const POLL_MS = 3000;
 const NARROW = 760;
-const MODE_KEY = "clideck.changesMode", WRAP_KEY = "clideck.changesWrap";
+const MODE_KEY = "clideck.changesMode", WRAP_KEY = "clideck.changesWrap", TREE_KEY = "clideck.changesFileTree";
+const PINNED_ID = "changes-pinned";
+
+// `clideck changes` (POST /api/changes/open -> changes.open): the request waits here, per session and tab kind
+// ("live" | "pinned"), until that tab's view exists; a view already mounted takes it at once. Agent opens never
+// write a preference: the repository pick and the base stay what the user last chose.
+const pending = new Map();   // `${sessionId}:${kind}` -> request
+const mounted = new Map();   // `${sessionId}:${kind}` -> root
+const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const text = (value, max) => (typeof value === "string" ? value.slice(0, max) : "");
+export function cleanRequest(raw) {
+  if (!raw || typeof raw !== "object" || !/^[0-9a-f]{16}$/.test(raw.repo || "")) return null;
+  const out = { repo: raw.repo, repoName: text(raw.repoName, 200), repoPath: text(raw.repoPath, 4096), file: text(raw.file, 4096), split: raw.split === true };
+  if (raw.mode === "pinned") {
+    if (!OID.test(raw.from || "") || !OID.test(raw.to || "") || raw.from.length !== raw.to.length) return null;
+    return { ...out, mode: "pinned", from: raw.from, to: raw.to, label: text(raw.label, 80), mergeFirstParent: raw.mergeFirstParent === true };
+  }
+  if (raw.mode !== "live") return null;
+  return { ...out, mode: "live", scope: SCOPES.some(([id]) => id === raw.scope) ? raw.scope : "", base: text(raw.base, 200) };
+}
 const baseKey = (repo) => "clideck.changesBase." + repo;
 const repoPickKey = (sessionId) => "clideck.changesRepo:" + sessionId;
 function readPick(sessionId) {
@@ -58,18 +78,30 @@ async function api(route, params) {
 const headSig = (m) => JSON.stringify([m.status, m.additions, m.deletions, m.flags, m.mode, m.oldPath]);
 const placeholderHeight = (meta) => Math.min(560, 70 + (meta.additions + meta.deletions) * 19);
 
-function buildChanges(session, { focus = false } = {}) {
+// `pinned`: true for the pinned tab (a fixed commit or range from `clideck changes --commit/--range`). It has no
+// repository, worktree, scope or base control, never polls, restores nothing after a reload and writes no preference.
+function buildChanges(session, { focus = false, pinned = false } = {}) {
   const sessionId = session.id;
+  const kind = pinned ? "pinned" : "live", key = sessionId + ":" + kind;
   const dom = createChangesDom();
   const { root, scroll, sectionsEl, list, scrim } = dom;
+  if (pinned) root.classList.add("pinned");
 
   const prefs = {
     mode: storageGet(MODE_KEY) === "split" ? "split" : "unified",
     wrap: storageGet(WRAP_KEY) === null ? null : storageGet(WRAP_KEY) === "1",
+    tree: storageGet(TREE_KEY) === "1",   // List is the default
   };
-  const pick = readPick(sessionId);
-  const st = { info: null, repo: pick.id, from: pick.from, pickPath: pick.path, repos: null, wt: "", scope: null, base: "", summary: null, revision: "", scopeByTree: new Map(), narrow: false, filter: "" };
+  const pick = pinned ? { id: "", from: "", path: "" } : readPick(sessionId);
+  // agentPick: the repository came from `clideck changes`, so it is not the user's pick and is never stored.
+  // request: an agent's scope / base, applied when the repository's info arrives. jump: a file to show after the
+  // first listing. pinned: { from, to, label, repoName, mergeFirstParent } of the pinned tab.
+  const st = { info: null, repo: pick.id, from: pick.from, pickPath: pick.path, repos: null, wt: "", scope: null, base: "", summary: null, revision: "", scopeByTree: new Map(), narrow: false, filter: "",
+    collapsed: new Set(), agentPick: false, request: null, jump: "", pinned: null };
   const sections = new Map();
+  // The one order of files for the active layout: the server's (List) or the tree's (Tree). The sections, the
+  // "first twelve open" rule and Alt+Up/Down all follow it, so the next file is the next row of the list.
+  const displayFiles = (files) => (prefs.tree ? treeOrder(files) : files);
   let disposed = false, timer = null, refreshing = false, again = false, failures = 0, seq = 0, io = null, checkedAt = null, inflight = "";
   let startSeq = 0, reposSeq = 0, pickerOpen = false, chooserHost = null;
 
@@ -93,6 +125,12 @@ function buildChanges(session, { focus = false } = {}) {
 
   function fail(section, error) {
     section.state = "error";
+    // A pinned tab's repository id is gone (the engine restarted): only a new `clideck changes` names it again, so a
+    // Retry here could never succeed.
+    if (pinned && error && error.code === "bad_repo") {
+      cardBody(section, noteCard("Couldn’t load this file", ["This pinned diff has expired; run `clideck changes` again."]));
+      return;
+    }
     const box = noteCard("Couldn’t load this file", [error && error.message ? error.message : "Try again."]);
     const retry = t("button", "chg-btn chg-retry", "Retry"); retry.type = "button";
     retry.addEventListener("click", () => { section.state = "idle"; ensure(section); });
@@ -126,7 +164,7 @@ function buildChanges(session, { focus = false } = {}) {
   async function load(section, isRefresh, force = "") {
     const id = ++section.seq;
     let data;
-    try { data = await call("file", { wt: st.wt, scope: st.scope, base: st.base, path: section.meta.path, ...(force ? { format: force } : {}) }); }
+    try { data = await call("file", { wt: st.wt, ...scopeParams(), path: section.meta.path, ...(force ? { format: force } : {}) }); }
     catch (error) { if (id === section.seq && !disposed) fail(section, error); return; }
     if (id !== section.seq || disposed) return;
     try { await show(section, data, isRefresh, id); }
@@ -175,14 +213,39 @@ function buildChanges(session, { focus = false } = {}) {
 
   const paintList = () => renderFileList(dom, st.summary, st.filter, nav.getActivePath(), (path) => {
     nav.goToFile(path); list.classList.remove("open"); scrim.classList.remove("open");
-  });
+  }, { tree: prefs.tree, collapsed: st.collapsed, onToggle: toggleDir });
+
+  // A folder opens or closes by its real path. The list is drawn again, so a keyboard user's focus goes back to the
+  // same folder's button (found by data-dir, never by a selector built from the path).
+  // While a filter is typed every folder is drawn open (renderFileList disables the toggles), so a toggle that got
+  // through anyway changes nothing.
+  function toggleDir(path) {
+    if (st.filter.trim()) return;
+    const active = document.activeElement;
+    const had = !!active && !!active.closest && active.closest(".chg-dir-row") && active.closest(".chg-dir-row").dataset.dir === path;
+    if (st.collapsed.has(path)) st.collapsed.delete(path); else st.collapsed.add(path);
+    paintList();
+    if (!had) return;
+    const row = [...dom.rows.children].find((el) => el.dataset.dir === path);
+    const button = row && row.querySelector(".chg-dir-btn");
+    if (button) button.focus({ preventScroll: true });
+  }
+
+  function paintView() {
+    for (const [b, on] of [[dom.listButton, !prefs.tree], [dom.treeButton, prefs.tree]]) { b.classList.toggle("on", on); b.setAttribute("aria-pressed", String(on)); }
+  }
+  function setTree(on) {
+    if (prefs.tree === on) return;
+    prefs.tree = on; storageSet(TREE_KEY, on ? "1" : "0"); paintView();
+    if (st.summary) reconcile(st.summary); else paintList();   // the sections take the new order too
+  }
 
   function reconcile(summary) {
     const anchor = nav.captureAnchor();
     st.summary = summary; st.revision = summary.revision;
     const keep = new Set(summary.files.map((f) => f.path));
     for (const section of [...sections.values()]) if (!keep.has(section.meta.path)) dropSection(section);
-    summary.files.forEach((meta, index) => {
+    displayFiles(summary.files).forEach((meta, index) => {
       let section = sections.get(meta.path);
       if (!section) section = makeSection(meta, index);
       else {
@@ -206,22 +269,30 @@ function buildChanges(session, { focus = false } = {}) {
     nav.markActive();
   }
 
+  // What every summary and file request names: a live scope and base, or the pinned pair of commit ids.
+  const scopeParams = () => (pinned
+    ? { scope: "pinned", from: st.pinned ? st.pinned.from : "", to: st.pinned ? st.pinned.to : "" }
+    : { scope: st.scope, base: st.base });
+
   async function refresh(manual) {
     if (disposed || !st.info) return;
-    const key = [st.repo, st.wt, st.scope, st.base].join("\0");
-    if (refreshing && key === inflight) { if (manual === "force") again = "force"; else if (!again) again = true; return; }
-    refreshing = true; inflight = key;
+    const params = scopeParams();
+    const flight = [st.repo, st.wt, params.scope, params.base, params.from, params.to].join("\0");
+    if (refreshing && flight === inflight) { if (manual === "force") again = "force"; else if (!again) again = true; return; }
+    refreshing = true; inflight = flight;
     const mine = ++seq;
     try {
-      const summary = await call("summary", { wt: st.wt, scope: st.scope, base: st.base });
+      const summary = await call("summary", { wt: st.wt, ...params });
       if (disposed || mine !== seq) return;
       checkedAt = Date.now(); failures = 0;
       if (summary.revision !== st.revision || manual === "force") reconcile(summary);
+      paintBranch();
       renderFooter(dom.foot, st.summary, st.scope, checkedAt, "");
+      takeJump();
     } catch (error) {
       if (disposed || mine !== seq) return;   // includes a dropped pick: call() has restarted the view
       failures++;
-      if (!st.summary) renderFatal(dom, error, () => refresh(), chooser);
+      if (!st.summary) renderFatal(dom, error, () => refresh(), pinned ? null : chooser, { pinned });
       else renderFooter(dom.foot, st.summary, st.scope, checkedAt, error.message);
     } finally {
       if (mine === seq) {
@@ -234,19 +305,33 @@ function buildChanges(session, { focus = false } = {}) {
   const visible = () => !disposed && root.isConnected && !root.hidden && !(root.parentNode && root.parentNode.hidden)
     && (typeof document.visibilityState !== "string" || document.visibilityState !== "hidden")
     && (typeof root.getClientRects !== "function" || root.getClientRects().length > 0);
+  // `clideck changes --file`: only once the sections exist (goToFile finds nothing before the first reconcile) and
+  // the view is on screen. A view in a background session or behind another tab has no layout, so a jump there
+  // scrolls nothing and would be lost: it waits for the view to show (measure(), a returning window, the next
+  // listing). The pinned tab never polls, so those are the only ways it is taken there.
+  function takeJump() {
+    if (!st.jump || !st.summary || !visible()) return;
+    const path = st.jump; st.jump = "";
+    nav.goToFile(path); nav.markActive();
+  }
+  // A pinned diff names object ids: it cannot change, so it is never polled.
   function schedule() {
     clearTimeout(timer);
-    if (disposed) return;
+    if (disposed || pinned) return;
     timer = setTimeout(() => { if (visible()) refresh(); schedule(); }, POLL_MS * Math.min(10, 1 + Math.floor(failures / 3)));
   }
-  const onVisible = () => { if (visible()) refresh(); };
+  const onVisible = () => { if (!visible()) return; takeJump(); if (!pinned) refresh(); };
   document.addEventListener("visibilitychange", onVisible);
   window.addEventListener("focus", onVisible);
 
   const paintControls = () => {
     for (const [value, b] of dom.scopeButtons) { b.classList.toggle("on", value === st.scope); b.setAttribute("aria-pressed", String(value === st.scope)); }
     dom.scopeSelect.value = st.scope;
-    dom.baseSelect.hidden = st.scope !== "branch";
+    dom.baseSelect.hidden = pinned || st.scope !== "branch";
+    dom.scopeGroup.hidden = dom.scopeSelect.hidden = dom.repoButton.hidden = dom.refreshButton.hidden = pinned;
+    if (pinned) dom.treeSelect.hidden = true;
+    paintPin(dom, pinned && st.pinned);
+    paintView();
     const mode = effectiveMode();
     dom.unifiedButton.classList.toggle("on", mode === "unified"); dom.splitButton.classList.toggle("on", mode === "split");
     dom.unifiedButton.setAttribute("aria-pressed", String(mode === "unified")); dom.splitButton.setAttribute("aria-pressed", String(mode === "split"));
@@ -258,6 +343,7 @@ function buildChanges(session, { focus = false } = {}) {
     for (const section of [...sections.values()]) dropSection(section);
     st.summary = null; st.revision = ""; dom.rows.replaceChildren(); dom.totals.textContent = "Reading changes…"; dom.empty.hidden = true;
     dom.notice.hidden = true;
+    st.collapsed.clear();   // folder state belongs to one repository and scope
     nav.reset();
   }
   function setScope(scope) {
@@ -298,19 +384,25 @@ function buildChanges(session, { focus = false } = {}) {
     try { info = await call("info", { wt: st.wt }); } catch (error) { if (!stale()) renderFatal(dom, error, () => refresh(), chooser); return; }
     if (stale()) return;
     st.info = info;
-    st.scope = st.scopeByTree.get(st.wt) || st.info.defaultScope; paintControls(); refresh("force");
+    st.scope = st.scopeByTree.get(st.wt) || st.info.defaultScope; paintControls(); paintBranch(); refresh("force");
   });
   dom.filter.addEventListener("input", () => { st.filter = dom.filter.value; paintList(); });
+  dom.listButton.addEventListener("click", () => setTree(false));
+  dom.treeButton.addEventListener("click", () => setTree(true));
   const toggleDrawer = () => { const on = !list.classList.contains("open"); list.classList.toggle("open", on); scrim.classList.toggle("open", on); };
   dom.filesButton.addEventListener("click", toggleDrawer);
   scrim.addEventListener("click", toggleDrawer);
 
+  // Also the moment a view comes on screen: the ResizeObserver fires when the root gets a layout size (its tab shown,
+  // its session selected), which is when a waiting --file jump can scroll.
   function measure() {
     const width = root.clientWidth || (typeof window !== "undefined" ? window.innerWidth : 1000);
     const narrow = width > 0 && width < NARROW;
-    if (narrow === st.narrow) return;
-    st.narrow = narrow; paintControls(); applyMode();
-    if (!narrow) { list.classList.remove("open"); scrim.classList.remove("open"); }
+    if (narrow !== st.narrow) {
+      st.narrow = narrow; paintControls(); applyMode();
+      if (!narrow) { list.classList.remove("open"); scrim.classList.remove("open"); }
+    }
+    takeJump();
   }
   let sizeObserver = null;
   if (typeof ResizeObserver === "function") { sizeObserver = new ResizeObserver(() => measure()); sizeObserver.observe(root); }
@@ -328,6 +420,7 @@ function buildChanges(session, { focus = false } = {}) {
   async function call(route, params) {
     const mine = st.repo;
     const send = () => api(route, { sessionId, ...params, repo: mine });
+    if (pinned) return send();   // its repository came with the request; there is no list to recover it from
     try { return await send(); }
     catch (error) {
       if (error.code !== "bad_repo" || !mine || st.repo !== mine) throw error;
@@ -342,14 +435,33 @@ function buildChanges(session, { focus = false } = {}) {
       }
     }
   }
-  const persistPick = () => storageSet(repoPickKey(sessionId), st.repo || st.from ? JSON.stringify({ id: st.repo, from: st.from, path: st.pickPath }) : "");
-  function dropPick() { st.repo = ""; st.from = ""; st.pickPath = ""; persistPick(); paintRepo(); }
+  // Only the user's own pick is stored: never the pinned tab's repository, nor one an agent opened.
+  const persistPick = () => { if (pinned || st.agentPick) return; storageSet(repoPickKey(sessionId), st.repo || st.from ? JSON.stringify({ id: st.repo, from: st.from, path: st.pickPath }) : ""); };
+  function dropPick() { st.repo = ""; st.from = ""; st.pickPath = ""; persistPick(); st.agentPick = false; paintRepo(); }
   function paintRepo() {
     const repo = st.info && st.info.repo;
     dom.repoText.textContent = repo ? repo.name : "Repository";
-    dom.repoButton.title = repo ? "Repository: " + repo.path + " (change)" : "Choose a repository";
-    dom.repoButton.setAttribute("aria-label", repo ? "Repository " + repo.name + ", change" : "Choose a repository");
+    paintBranch();
     picker.set({ current: st.repo || (repo && repo.id) || "", canReset: !!(st.repo || st.from) });
+  }
+  // The checked-out branch, from the latest listing (else the repository's info), on every poll: an agent can switch
+  // branches on a clean tree. One worktree: a dim span in the repository button. Two or more: the selected worktree's
+  // option names it, and the span stays hidden so the branch is never shown twice.
+  function paintBranch() {
+    const repo = st.info && st.info.repo;
+    const branch = shortBranch((st.summary && st.summary.branch) || (st.info && st.info.branch) || "");
+    const many = !!st.info && st.info.worktrees.length >= 2;
+    if (dom.repoBranch.textContent !== branch) dom.repoBranch.textContent = branch;
+    dom.repoBranch.hidden = pinned || many || !branch;
+    const onBranch = !dom.repoBranch.hidden ? " on " + branch : "";
+    dom.repoButton.title = repo ? "Repository: " + repo.path + (onBranch ? " ·" + onBranch : "") + " (change)" : "Choose a repository";
+    dom.repoButton.setAttribute("aria-label", repo ? "Repository " + repo.name + (onBranch ? "," + onBranch : "") + ", change" : "Choose a repository");
+    if (!many || pinned) return;
+    const tree = st.info.worktrees.find((each) => each.id === st.wt);
+    const option = [...dom.treeSelect.children].find((each) => each.value === st.wt);
+    if (!tree || !option) return;
+    const label = tree.name + (branch ? " · " + branch : "");
+    if (option.textContent !== label) option.textContent = label;
   }
 
   async function loadRepos({ fresh = false, from = st.from, quiet = false } = {}) {
@@ -413,6 +525,7 @@ function buildChanges(session, { focus = false } = {}) {
     closePicker();
     if (id && id === st.repo && st.info) return;
     if (!repo) st.from = "";
+    st.agentPick = false;   // the user chose: from here on it is theirs and is remembered
     st.repo = id; st.pickPath = repo ? repo.path : ""; persistPick();
     await restart();
   }
@@ -441,19 +554,24 @@ function buildChanges(session, { focus = false } = {}) {
 
   async function start(restoring) {
     const mine = ++startSeq, picked = st.repo;
+    if (pinned && !st.pinned) { renderFatal(dom, { message: "Nothing is pinned here. Run clideck changes --commit <rev> or --range <a>..<b>." }, () => start(false), null); return; }
     let info;
     try { info = await call("info", {}); }
     catch (error) {
       if (disposed || mine !== startSeq) return;
       // A remembered pick that is gone: fall back to the session's own folder instead of a dead end.
-      if (restoring && picked && (error.code === "bad_repo" || error.code === "not_a_repo")) { dropPick(); return start(false); }
+      if (!pinned && restoring && picked && (error.code === "bad_repo" || error.code === "not_a_repo")) { dropPick(); return start(false); }
       st.info = null; paintRepo();
-      renderFatal(dom, error, () => { dom.empty.hidden = true; start(false); }, chooser);
+      renderFatal(dom, error, () => { dom.empty.hidden = true; start(false); }, pinned ? null : chooser, { pinned });
       return;
     }
     if (disposed || mine !== startSeq) return;
     st.info = info;
-    st.wt = st.info.selected; st.scope = st.info.defaultScope; st.scopeByTree.set(st.wt, st.scope);
+    // An agent's scope and base apply once, to this start; the base only if it is one of this repository's branches.
+    const asked = st.request; st.request = null;
+    st.wt = st.info.selected;
+    st.scope = pinned ? "pinned" : (asked && asked.scope) || st.info.defaultScope;
+    st.scopeByTree.set(st.wt, st.scope);
     dom.empty.hidden = true;
     dom.treeSelect.hidden = st.info.worktrees.length < 2;
     dom.treeSelect.replaceChildren(...st.info.worktrees.map((tree) => {
@@ -464,11 +582,33 @@ function buildChanges(session, { focus = false } = {}) {
     const auto = t("option", "", "Auto base"); auto.value = "";
     dom.baseSelect.replaceChildren(auto, ...st.info.bases.map((name) => { const o = t("option", "", name); o.value = name; return o; }));
     const remembered = storageGet(baseKey(st.info.repoKey)) || "";
-    st.base = st.info.bases.includes(remembered) ? remembered : "";
+    const wanted = asked && asked.base ? asked.base : remembered;
+    st.base = !pinned && st.info.bases.includes(wanted) ? wanted : "";
     dom.baseSelect.value = st.base;
     measure(); paintControls(); paintRepo();
     await refresh("force"); schedule();
   }
+
+  // A `clideck changes` request for this tab. Live: the repository it names (not stored as the user's pick), its scope
+  // and base for the next start. Pinned: the commit or range. Either way the view starts again from there; the other
+  // tab (live or pinned) is a different view and is not touched.
+  function adopt(request) {
+    st.jump = request.file || "";
+    st.repo = request.repo; st.from = ""; st.pickPath = request.repoPath || "";
+    if (pinned) st.pinned = { from: request.from, to: request.to, label: request.label, repoName: request.repoName, mergeFirstParent: request.mergeFirstParent };
+    else { st.agentPick = true; st.request = { scope: request.scope || "", base: request.base || "" }; }
+  }
+  function apply(request) {
+    if (disposed || !request) return;
+    closePicker(false);
+    adopt(request);
+    restart();
+  }
+
+  const waiting = pending.get(key);
+  if (waiting) { pending.delete(key); adopt(waiting); }
+  mounted.set(key, root);
+  paintView();
   start(true);
   paintControls();
 
@@ -485,20 +625,44 @@ function buildChanges(session, { focus = false } = {}) {
 
   root._dispose = () => {
     disposed = true; clearTimeout(timer);
+    if (mounted.get(key) === root) mounted.delete(key);
     document.removeEventListener("visibilitychange", onVisible); window.removeEventListener("focus", onVisible);
     document.removeEventListener("pointerdown", onOutside, true);
     if (io) io.disconnect(); nav.dispose(); if (sizeObserver) sizeObserver.disconnect();
     for (const section of sections.values()) destroyBody(section);
   };
-  root._changes = { sections, refresh: () => refresh("force"), state: st, goHunk: nav.goHunk, goFile: nav.goFile, hunkTops: nav.hunkTops };
+  root._changes = { sections, refresh: () => refresh("force"), state: st, goHunk: nav.goHunk, goFile: nav.goFile, goToFile: nav.goToFile, hunkTops: nav.hunkTops, apply, kind };
   return root;
 }
 
-const open = (sessionId, options = {}) => {
+// The live tab ("Changes", restored after a reload) and the pinned one (no restorer: a reload does not bring it back).
+// `focus: false` (an agent's open) builds the view without taking the keyboard from the terminal.
+// A tab closed before its view was built takes its waiting request with it (beforeClose), so a later open of a new
+// tab starts from the user's own pick, not from an agent's request the user dismissed.
+const open = (sessionId, options = {}, kind = "live") => {
   const session = store.sessions.get(sessionId);
   if (!session) return false;
-  return openWorkspaceTab("$core", { id: "changes", title: "Changes", build: () => buildChanges(session, { focus: !options.background }) }, { sessionId, ...options });
+  const focus = !options.background && options.focus !== false;
+  const key = sessionId + ":" + kind;
+  const beforeClose = () => { pending.delete(key); return true; };
+  const definition = kind === "pinned"
+    ? { id: PINNED_ID, title: "Pinned changes", beforeClose, build: () => buildChanges(session, { focus, pinned: true }) }
+    : { id: "changes", title: "Changes", beforeClose, build: () => buildChanges(session, { focus }) };
+  return openWorkspaceTab("$core", definition, { sessionId, ...options });
 };
+
+// changes.open from the engine: hand the request to the tab's view (now, or when it is built), then show the tab,
+// beside the terminal if it is new and the agent asked for --split, without moving keyboard focus.
+function onChangesOpen(ev) {
+  const request = cleanRequest(ev && ev.request);
+  const sessionId = ev && typeof ev.sessionId === "string" ? ev.sessionId : "";
+  if (!request || !store.sessions.has(sessionId)) return;
+  const kind = request.mode === "pinned" ? "pinned" : "live", key = sessionId + ":" + kind;
+  const root = mounted.get(key);
+  if (root && root._changes) root._changes.apply(request);
+  else pending.set(key, request);
+  open(sessionId, { focus: false, ...(request.split && { split: true }) }, kind);
+}
 
 function buildDiffKind(item, report) {
   const host = t("div", "cd-render chg-diffkind"); host.append(t("div", "cd-loading", "Loading…"));
@@ -537,8 +701,16 @@ function buildDiffKind(item, report) {
 export function initChangesView() {
   setActionFilter((action, placement) => !(placement === "terminal.header" && action.pluginId === "git-diff" && action.id === "open"));
   registerAction("fork-changes", { id: "open", label: "Git changes", icon: "⑂", description: "See what has changed in this session’s folder.", placements: ["terminal.header"] },
-    async (kind, id, context) => { if (kind === "run-action") open(context && context.session && context.session.id); });
+    async (kind, id, context) => {
+      if (kind !== "run-action") return;
+      const sessionId = context && context.session && context.session.id;
+      // The user's own open: an agent's request still waiting for this tab is not theirs, and is dropped.
+      if (typeof sessionId === "string") pending.delete(sessionId + ":live");
+      open(sessionId);
+    });
   registerRestorer("workspace:$core/changes", (sessionId) => { open(sessionId, { background: true }); });
+  store.on("changes:open", onChangesOpen);
+  store.on("session:remove", (id) => { for (const kind of ["live", "pinned"]) pending.delete(id + ":" + kind); });
   const original = viewerFor("diff");
   if (original && typeof original.build === "function") registerCoreViewer({ kind: "diff", icon: original.icon, build: (item, report) => buildDiffKind(item, report) });
 }

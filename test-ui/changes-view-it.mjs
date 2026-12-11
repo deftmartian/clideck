@@ -635,6 +635,321 @@ root._dispose();
   ok("picker: arrows on an empty list leave nothing behind: the next list starts on its current row", activeIndex() === 2 && p.filter.getAttribute("aria-activedescendant") === list.id + "-2");
   p.el.remove();
 }
+
+// ── fork.20: the folder tree on its own (public/js/changes/tree.js) ──
+{
+  const { layoutTree, treeOrder } = await import("../public/js/changes/tree.js");
+  const lay = (files, options) => layoutTree(files.map((f) => (typeof f === "string" ? meta(f) : f)), options);
+  const shape = ({ rows }) => rows.map((r) => (r.kind === "dir" ? `D:${r.path}=${r.label}@${r.depth}#${r.count}${r.open ? "" : "-"}` : `F:${r.meta.path}@${r.depth}`)).join(" ");
+  ok("tree: folders before files, each level by name, counts per folder",
+    shape(lay(["top.js", "src/x/z.js", "src/fork/b.js", "src/x/deep/y.js", "src/fork/a.js"])) === "D:src=src@0#4 D:src/fork=fork@1#2 F:src/fork/a.js@2 F:src/fork/b.js@2 D:src/x=x@1#2 D:src/x/deep=deep@2#1 F:src/x/deep/y.js@3 F:src/x/z.js@2 F:top.js@0");
+  ok("tree: a chain of single-folder folders is one row, keyed by its deepest real path",
+    shape(lay(["src/fork/a.js", "src/fork/b.js", "top.js"])) === "D:src/fork=src/fork@0#2 F:src/fork/a.js@1 F:src/fork/b.js@1 F:top.js@0");
+  ok("tree: a deleted file `foo` and an added `foo/bar` are a file and a folder side by side",
+    shape(lay([meta("foo", { status: "D" }), meta("foo/bar", { status: "A" })])) === "D:foo=foo@0#1 F:foo/bar@1 F:foo@0");
+  const closed = lay(["src/fork/a.js", "src/fork/b.js", "top.js"], { collapsed: new Set(["src/fork"]) });
+  ok("tree: a closed folder hides its rows but keeps its files in the order", shape(closed) === "D:src/fork=src/fork@0#2- F:top.js@0" && closed.order.map((m) => m.path).join() === "src/fork/a.js,src/fork/b.js,top.js");
+  ok("tree: expandAll (a filter) ignores closed folders", shape(lay(["src/fork/a.js"], { collapsed: new Set(["src/fork"]), expandAll: true })) === "D:src/fork=src/fork@0#1 F:src/fork/a.js@1");
+  ok("tree: a label key never closes a folder (only its real path does)", shape(lay(["src/fork/a.js"], { collapsed: new Set(["src"]) })) === "D:src/fork=src/fork@0#1 F:src/fork/a.js@1");
+  const all = ["a/b/c.js", "a/b.js", "a.js", "a/b", "b", "b/a/x.js", "B.js", "a/c/d/e.js", "a-b/x.js", "a.b/y.js"].map((p) => meta(p));
+  const full = treeOrder(all).map((m) => m.path);
+  let subsequence = true;
+  for (let i = 0; i < all.length; i++) for (let j = 0; j < all.length; j++) {
+    if (i === j) continue;
+    const pair = treeOrder([all[i], all[j]]).map((m) => m.path);
+    if (full.indexOf(pair[0]) > full.indexOf(pair[1])) subsequence = false;
+  }
+  ok("tree: the order of any subset is a subsequence of the full order (a filtered list agrees with the sections)", subsequence && full.length === all.length);
+}
+
+// ── fork.20: List / Tree in the view ──
+const TREE_KEY = "clideck.changesFileTree";
+const fire = (el, type = "click", ev = {}) => (el._on[type] || []).forEach((fn) => fn({ target: el, ...ev }));
+const rowKeys = (v) => [...v.querySelector(".chg-rows").children].map((r) => (r.dataset.dir !== undefined ? "D:" + r.dataset.dir : r.dataset.path));
+const sectionOrder = (v) => [...v.querySelector(".chg-sections").children].map((el) => el.dataset.path);
+const dirRowOf = (v, path) => [...v.querySelector(".chg-rows").children].find((r) => r.dataset.dir === path);
+const fileRowOf = (v, path) => [...v.querySelector(".chg-rows").children].find((r) => r.dataset.path === path);
+{
+  const many = Array.from({ length: 12 }, (_, i) => meta(`z/m${String(i).padStart(2, "0")}.js`));
+  let files = [meta("foo", { status: "D" }), meta("foo/bar", { status: "A" }), meta("src/fork/a.js"), meta("src/fork/b.js", { status: "R", oldPath: "lib/b.js" }), meta("top.js"), ...many];
+  const sent = [];
+  globalThis.fetch = async (url) => {
+    const u = new URL(url, "http://x"); const route = u.pathname.split("/").pop(); sent.push(route + "?" + u.searchParams.toString());
+    if (route === "info") return { ok: true, status: 200, json: async () => baseInfo() };
+    if (route === "summary") return { ok: true, status: 200, json: async () => summaryOf(files, { scope: u.searchParams.get("scope") }) };
+    const path = u.searchParams.get("path"); return { ok: true, status: 200, json: async () => text(path, "a\n", "b\n", { sig: "s-" + path }) };
+  };
+  const treeOrderPaths = ["foo/bar", "src/fork/a.js", "src/fork/b.js", ...many.map((m) => m.path), "foo", "top.js"];
+  localStorage.removeItem(TREE_KEY);
+  const v = view.buildChanges({ id: "T1" }); document.body.appendChild(v); await tick(30);
+  const listButton = v.querySelector('[data-view="list"]'), treeButton = v.querySelector('[data-view="tree"]');
+  ok("List is the default: no folder rows, List pressed, nothing stored", !v.querySelector(".chg-dir-row") && listButton.classList.contains("on") && listButton.getAttribute("aria-pressed") === "true" && treeButton.getAttribute("aria-pressed") === "false" && localStorage.getItem(TREE_KEY) === null);
+  ok("(list) rows and sections follow the server's order", rowKeys(v).join() === files.map((m) => m.path).join() && sectionOrder(v).join() === files.map((m) => m.path).join());
+
+  fire(treeButton); await tick(10);
+  ok("Tree is remembered and pressed", localStorage.getItem(TREE_KEY) === "1" && treeButton.classList.contains("on") && treeButton.getAttribute("aria-pressed") === "true");
+  ok("the tree draws compacted folders before files", rowKeys(v).join() === ["D:foo", "foo/bar", "D:src/fork", "src/fork/a.js", "src/fork/b.js", "D:z", ...many.map((m) => m.path), "foo", "top.js"].join());
+  ok("the list keeps role=list, a folder row is a listitem with an aria-expanded button", v.querySelector(".chg-rows").getAttribute("role") === "list" && dirRowOf(v, "src/fork").getAttribute("role") === "listitem" && dirRowOf(v, "src/fork").querySelector(".chg-dir-btn").getAttribute("aria-expanded") === "true");
+  ok("a compacted folder shows its chain and its file count", dirRowOf(v, "src/fork").querySelector(".chg-dir-name").textContent === "src/fork" && dirRowOf(v, "src/fork").querySelector(".chg-dir-count").textContent === "2");
+  const a = fileRowOf(v, "src/fork/a.js"), b = fileRowOf(v, "src/fork/b.js");
+  ok("a tree row names the file only, with the full path in its tooltip", a.querySelector(".chg-name").textContent === "a.js" && a.title === "src/fork/a.js" && a.querySelector(".chg-name").title === "src/fork/a.js");
+  ok("a renamed file still says where it came from", /← lib\/b\.js/.test(b.querySelector(".chg-name").textContent) && b.querySelector(".chg-name b").textContent === "b.js");
+  ok("depth is a CSS variable on the row", a.style["--chg-depth"] === "1" && fileRowOf(v, "top.js").style["--chg-depth"] === "0" && dirRowOf(v, "src/fork").style["--chg-depth"] === "0");
+  ok("the sections take the tree's order (Alt+Up/Down follows the list)", sectionOrder(v).join() === treeOrderPaths.join());
+
+  // close a folder from the keyboard: focus goes back to the redrawn button
+  const oldButton = dirRowOf(v, "src/fork").querySelector(".chg-dir-btn");
+  oldButton.focus(); fire(oldButton);
+  const closedRow = dirRowOf(v, "src/fork");
+  ok("closing a folder hides its files and says so", !fileRowOf(v, "src/fork/a.js") && closedRow.dataset.collapsed === "1" && closedRow.querySelector(".chg-dir-btn").getAttribute("aria-expanded") === "false");
+  ok("focus returns to the same folder's new button", document.activeElement !== oldButton && document.activeElement === closedRow.querySelector(".chg-dir-btn"));
+  ok("closing a folder keeps its sections", sectionOrder(v).join() === treeOrderPaths.join());
+  const { paintActiveRows } = await import("../public/js/changes/navigation.js");
+  paintActiveRows(v.querySelector(".chg-rows"), "src/fork/a.js");
+  ok("the reader's file inside a closed folder marks that folder", closedRow.classList.contains("on") && !v.querySelector(".chg-row.on"));
+  paintActiveRows(v.querySelector(".chg-rows"), "top.js");
+  ok("a visible file marks its own row and no folder", fileRowOf(v, "top.js").classList.contains("on") && !closedRow.classList.contains("on"));
+  // clicking a folder with the focus elsewhere does not pull the focus into the list
+  document.activeElement = document.body;
+  const fooButton = () => dirRowOf(v, "foo").querySelector(".chg-dir-btn");
+  fire(fooButton());
+  const fooClosed = dirRowOf(v, "foo").dataset.collapsed === "1" && !fileRowOf(v, "foo/bar") && !!fileRowOf(v, "foo");
+  fire(fooButton());
+  ok("a pointer toggle leaves the focus where it was; the file `foo` stays when the folder `foo` closes", fooClosed && document.activeElement === document.body && dirRowOf(v, "foo").dataset.collapsed === "0");
+
+  // the folder state follows the real path when compaction changes
+  files = [...files, meta("src/new.js")];
+  await v._changes.refresh(); await tick(20);
+  ok("a new file splits the chain: `src` and `fork` rows, and `src/fork` is still closed", dirRowOf(v, "src").dataset.collapsed === "0" && dirRowOf(v, "src/fork").dataset.collapsed === "1" && dirRowOf(v, "src/fork").querySelector(".chg-dir-name").textContent === "fork");
+
+  // a filter opens every folder; clearing it closes them again
+  const filter = v.querySelector(".chg-filter");
+  filter.value = "a.js"; fire(filter, "input");
+  ok("a filter shows matches inside a closed folder", !!fileRowOf(v, "src/fork/a.js") && dirRowOf(v, "src/fork").querySelector(".chg-dir-btn").getAttribute("aria-expanded") === "true" && !fileRowOf(v, "top.js"));
+  filter.value = ""; fire(filter, "input");
+  ok("clearing the filter puts the closed folder back", !fileRowOf(v, "src/fork/a.js") && dirRowOf(v, "src/fork").dataset.collapsed === "1");
+
+  // a scope switch forgets the open/closed folders
+  fire(v.querySelector('[data-scope="staged"]')); await tick(20);
+  ok("a scope switch forgets closed folders", v._changes.state.collapsed.size === 0 && !!fileRowOf(v, "src/fork/a.js"));
+  fire(listButton); await tick(10);
+  ok("back to List: stored as 0, no folder rows, the server's order again", localStorage.getItem(TREE_KEY) === "0" && !v.querySelector(".chg-dir-row") && sectionOrder(v)[0] === "foo");
+  v._dispose();
+
+  // the "first twelve open" rule counts in the tree's order
+  files = files.filter((m) => m.path !== "src/new.js");
+  localStorage.setItem(TREE_KEY, "1");
+  const v2 = view.buildChanges({ id: "T2" }); document.body.appendChild(v2); await tick(30);
+  const openPaths = treeOrderPaths.filter((p) => v2._changes.sections.get(p).card.isOpen());
+  ok("a view that starts in Tree opens the first twelve files of the tree", openPaths.join() === treeOrderPaths.slice(0, 12).join());
+  v2._dispose();
+  localStorage.removeItem(TREE_KEY);
+}
+
+// ── fork.20: the pinned tab and `clideck changes` requests (the view's half; the dock's half is changes-open-it) ──
+{
+  const { cleanRequest } = view;
+  const FROM = "a".repeat(40), TO = "b".repeat(40), TO2 = "c".repeat(40);
+  const REPO = "0123456789abcdef";
+  ok("request: a repository id that is not 16 hex is refused", cleanRequest({ mode: "live", repo: "../x" }) === null && cleanRequest(null) === null);
+  ok("request: pinned ids must be full hex of one length", cleanRequest({ mode: "pinned", repo: REPO, from: "abc", to: TO }) === null && cleanRequest({ mode: "pinned", repo: REPO, from: FROM, to: "d".repeat(64) }) === null && cleanRequest({ mode: "pinned", repo: REPO, from: "A".repeat(40), to: TO }) === null);
+  ok("request: an unknown mode is refused, an unknown scope dropped, the label capped", cleanRequest({ mode: "x", repo: REPO }) === null && cleanRequest({ mode: "live", repo: REPO, scope: "pinned" }).scope === "" && cleanRequest({ mode: "pinned", repo: REPO, from: FROM, to: TO, label: "x".repeat(500) }).label.length === 80);
+  ok("request: split is true only when it is true", cleanRequest({ mode: "live", repo: REPO, split: "yes" }).split === false && cleanRequest({ mode: "live", repo: REPO, split: true }).split === true);
+
+  const many = Array.from({ length: 14 }, (_, i) => meta(`m${String(i).padStart(2, "0")}.js`));
+  const sent = [];
+  globalThis.fetch = async (url) => {
+    const u = new URL(url, "http://x"); const route = u.pathname.split("/").pop(); sent.push(route + "?" + u.searchParams.toString());
+    const p = Object.fromEntries(u.searchParams);
+    if (route === "info") return { ok: true, status: 200, json: async () => baseInfo({ repoKey: "key-demo", repo: { id: p.repo || "home", path: "/w/demo", name: "demo" } }) };
+    if (route === "summary") {
+      const files = p.scope === "pinned" ? many.map((m) => ({ ...m, sig: m.sig + p.to, flags: { committed: true } })) : many;
+      return { ok: true, status: 200, json: async () => summaryOf(files, { scope: p.scope, ...(p.scope === "pinned" && { pinned: { from: p.from, to: p.to } }) }) };
+    }
+    return { ok: true, status: 200, json: async () => text(p.path, "a\n", "b\n", { sig: "s-" + p.path + (p.to || "") }) };
+  };
+  const pinReq = { mode: "pinned", repo: REPO, repoName: "<b>demo</b>", repoPath: "/w/demo", from: FROM, to: TO, label: "Commit bbbbbbb (vs first parent)", mergeFirstParent: true, file: "m13.js" };
+  const storedBefore = JSON.stringify(localStorage._s);
+
+  sent.length = 0;
+  const empty = view.buildChanges({ id: "P0" }, { pinned: true }); document.body.appendChild(empty); await tick(20);
+  ok("a pinned tab with nothing pinned says how to pin, and asks nothing", /Nothing is pinned here/.test(empty.querySelector(".chg-empty").textContent) && sent.length === 0);
+  empty._dispose();
+
+  const p = view.buildChanges({ id: "P" }, { pinned: true }); document.body.appendChild(p); await tick(10);
+  sent.length = 0;
+  p._changes.apply(cleanRequest(pinReq)); await tick(40);
+  const summaries = sent.filter((r) => r.startsWith("summary"));
+  ok("pinned: the summary names the pinned ids and the repository, and no base", summaries.length >= 1 && summaries.every((r) => /scope=pinned/.test(r) && r.includes("from=" + FROM) && r.includes("to=" + TO) && r.includes("repo=" + REPO) && !/base=/.test(r)));
+  ok("pinned: every request carries only the session, repository, worktree, pinned scope, ids, path and format", sent.every((r) => [...new URLSearchParams(r.split("?")[1]).keys()].every((k) => ["sessionId", "repo", "wt", "scope", "from", "to", "path", "format"].includes(k))));
+  ok("pinned: the root is marked and the header pill names the repository and the label, as text", p.classList.contains("pinned") && !p.querySelector(".chg-pin").hidden && p.querySelector(".chg-pin-repo").textContent === "<b>demo</b>" && p.querySelector(".chg-pin-repo").children.length === 0 && p.querySelector(".chg-pin-label").textContent === "Commit bbbbbbb (vs first parent)");
+  ok("pinned: the pill's tooltip has the full ids and the first-parent note", p.querySelector(".chg-pin").title.includes(FROM) && p.querySelector(".chg-pin").title.includes(TO) && /first parent/.test(p.querySelector(".chg-pin").title));
+  ok("pinned: no scope, repository, base, worktree or refresh control", p.querySelector(".chg-scope-seg").hidden && p.querySelector(".chg-scope-select").hidden && p.querySelector(".chg-repo-btn").hidden && p.querySelector(".chg-base").hidden && p.querySelector(".chg-wt").hidden && p.querySelector(".chg-refresh").hidden);
+  ok("pinned: Unified/Split, Wrap, List/Tree and the filter stay", !p.querySelector(".chg-mode-seg").hidden && !!p.querySelector(".chg-wrap") && !!p.querySelector(".chg-view-seg") && !!p.querySelector(".chg-filter"));
+  ok("pinned: the footer says it does not refresh", p.querySelector(".chg-foot").textContent === "pinned · " + FROM.slice(0, 10) + " → " + TO.slice(0, 10) + " · does not refresh");
+  const jumped = p._changes.sections.get("m13.js");
+  ok("--file: a file past the first twelve is opened after the first listing", !p._changes.sections.get("m12.js").card.isOpen() && jumped.card.isOpen() && jumped.userOpen === true);
+  const quiet = sent.length;
+  fakeDom.docFire("visibilitychange", {}); (window._on.focus || []).forEach((fn) => fn({})); await tick(10);
+  ok("pinned: coming back to the window asks nothing (it never polls)", sent.length === quiet);
+  // a second pinned open replaces the content in place
+  sent.length = 0;
+  p._changes.apply(cleanRequest({ ...pinReq, to: TO2, label: "Range a..c", file: "" })); await tick(40);
+  ok("a second pinned open replaces the pair in the same view", sent.some((r) => /^summary\?/.test(r) && r.includes("to=" + TO2)) && !sent.some((r) => r.includes("to=" + TO + "&") || r.endsWith("to=" + TO)) && p.querySelector(".chg-pin-label").textContent === "Range a..c");
+  ok("pinned: nothing was written to localStorage", JSON.stringify(localStorage._s) === storedBefore);
+  p._dispose();
+
+  // the live tab: an agent's repository, scope and base are used but never stored as the user's
+  localStorage.setItem("clideck.changesRepo:L", JSON.stringify({ id: "userpickuserpick", path: "/w/mine" }));
+  localStorage.setItem("clideck.changesBase.key-demo", "main");
+  const liveBefore = JSON.stringify(localStorage._s);
+  const l = view.buildChanges({ id: "L" }); document.body.appendChild(l); await tick(30);
+  sent.length = 0;
+  l._changes.apply(cleanRequest({ mode: "live", repo: REPO, repoName: "demo", repoPath: "/w/demo", scope: "branch", base: "dev", file: "m13.js" })); await tick(40);
+  const liveSummary = sent.filter((r) => r.startsWith("summary")).at(-1) || "";
+  ok("live: the agent's repository, scope and base ride on the summary", liveSummary.includes("repo=" + REPO) && /scope=branch/.test(liveSummary) && /base=dev/.test(liveSummary));
+  ok("live: --file opens that file after the first listing", l._changes.sections.get("m13.js").card.isOpen());
+  ok("live: the user's stored pick and base are untouched", JSON.stringify(localStorage._s) === liveBefore);
+  sent.length = 0;
+  l._changes.apply(cleanRequest({ mode: "live", repo: REPO, scope: "branch", base: "--output=x" })); await tick(40);
+  const droppedBase = sent.filter((r) => r.startsWith("summary"));
+  ok("live: a base that is not one of the repository's branches is dropped", droppedBase.length >= 1 && droppedBase.every((r) => /scope=branch/.test(r) && r.includes("repo=" + REPO) && !/base=/.test(r)));
+  // the user choosing from here on is remembered again
+  const baseSelect = l.querySelector(".chg-base"); baseSelect.value = "dev"; fire(baseSelect, "change"); await tick(20);
+  ok("live: the user's own base choice after an agent open is remembered", localStorage.getItem("clideck.changesBase.key-demo") === "dev");
+  l._dispose();
+  localStorage.removeItem("clideck.changesRepo:L"); localStorage.removeItem("clideck.changesBase.key-demo");
+
+  // a pinned tab whose repository id the engine no longer knows (it restarted): no list to choose from, no Retry
+  globalThis.fetch = async (url) => {
+    const u = new URL(url, "http://x"); sent.push(u.pathname.split("/").pop() + "?" + u.searchParams.toString());
+    return { ok: false, status: 400, json: async () => ({ ok: false, error: "bad_repo", message: "Choose a repository from the list." }) };
+  };
+  const gone = view.buildChanges({ id: "PX" }, { pinned: true }); document.body.appendChild(gone); await tick(10);
+  sent.length = 0;
+  gone._changes.apply(cleanRequest(pinReq)); await tick(40);
+  const goneText = gone.querySelector(".chg-empty").textContent;
+  ok("pinned bad_repo: says the pinned diff expired and how to get it back", !gone.querySelector(".chg-empty").hidden && goneText.includes("This pinned diff has expired; run `clideck changes` again.") && !/Choose a repository/.test(goneText));
+  ok("pinned bad_repo: no repository list, no Retry, and no repository rescan", !gone.querySelector(".chg-empty .chg-repos") && !gone.querySelector(".chg-empty .chg-retry") && !sent.some((r) => r.startsWith("repos")));
+  gone._dispose();
+  // the live tab's own bad_repo still offers the list
+  const { renderFatal, renderNotices } = await import("../public/js/changes/chrome.js");
+  const fatalDom = { totals: document.createElement("div"), empty: document.createElement("div"), foot: document.createElement("div") };
+  let chose = 0;
+  renderFatal(fatalDom, { code: "bad_repo", message: "Choose a repository from the list." }, () => {}, () => { chose++; });
+  ok("live bad_repo: still the chooser", chose === 1 && /Choose one to look at/.test(fatalDom.empty.textContent));
+  renderFatal(fatalDom, { code: "git_failed", message: "boom" }, () => {}, null, { pinned: true });
+  ok("pinned: any other failure keeps its message and its Retry", /boom/.test(fatalDom.empty.textContent) && !!fatalDom.empty.querySelector(".chg-retry"));
+
+  // counts missing for a timeout are not blamed on a partial clone
+  const notice = document.createElement("div");
+  renderNotices(notice, { countsUnknown: true, countsReason: "timeout", timeoutSeconds: 15 });
+  ok("notice: a timed-out count says so, with git's limit", !notice.hidden && /counting them took longer than 15 s/.test(notice.textContent) && !/partial clone/.test(notice.textContent));
+  renderNotices(notice, { countsUnknown: true, countsReason: "partial" });
+  ok("notice: a partial clone is still named as one", /partial clone/.test(notice.textContent) && !/took longer/.test(notice.textContent));
+}
+
+// ── fork.20 pass 2: a folder toggle while a filter is typed does nothing, and says so ──
+{
+  const files = [meta("src/fork/a.js"), meta("src/fork/b.js"), meta("top.js")];
+  globalThis.fetch = async (url) => {
+    const u = new URL(url, "http://x"); const route = u.pathname.split("/").pop();
+    if (route === "info") return { ok: true, status: 200, json: async () => baseInfo() };
+    if (route === "summary") return { ok: true, status: 200, json: async () => summaryOf(files) };
+    const path = u.searchParams.get("path"); return { ok: true, status: 200, json: async () => text(path, "a\n", "b\n", { sig: "s-" + path }) };
+  };
+  localStorage.setItem(TREE_KEY, "1");
+  const v = view.buildChanges({ id: "F1" }); document.body.appendChild(v); await tick(30);
+  const filter = v.querySelector(".chg-filter");
+  filter.value = "a.js"; fire(filter, "input");
+  const button = dirRowOf(v, "src/fork").querySelector(".chg-dir-btn");
+  ok("filtering: folder toggles are disabled and say why", button.disabled === true && /Clear the filter/.test(button.title) && button.getAttribute("aria-expanded") === "true");
+  fire(button);
+  ok("filtering: a click on a folder changes no folder state", v._changes.state.collapsed.size === 0 && !!fileRowOf(v, "src/fork/a.js"));
+  filter.value = ""; fire(filter, "input");
+  const after = dirRowOf(v, "src/fork").querySelector(".chg-dir-btn");
+  ok("filtering: once cleared the folder is still open and its toggle works again", !after.disabled && dirRowOf(v, "src/fork").dataset.collapsed === "0" && !!fileRowOf(v, "src/fork/a.js"));
+  fire(after);
+  ok("filtering: …and closes it", v._changes.state.collapsed.has("src/fork") && !fileRowOf(v, "src/fork/a.js"));
+  v._dispose();
+  localStorage.removeItem(TREE_KEY);
+}
+
+// ── fork.20 pass 2: the list marks the closed folder that hides the reader's file, and only that one ──
+{
+  const { paintActiveRows } = await import("../public/js/changes/navigation.js");
+  const rows = document.createElement("div");
+  const dir = (path, collapsed) => { const el = document.createElement("div"); el.dataset.dir = path; el.dataset.collapsed = collapsed ? "1" : "0"; rows.appendChild(el); return el; };
+  const file = (path) => { const el = document.createElement("button"); el.dataset.path = path; rows.appendChild(el); return el; };
+  const src = dir("src", true), old = dir("src-old", false), oldFile = file("src-old/a.js"), open = dir("lib", false), libFile = file("lib/x.js");
+  const on = () => [src, old, oldFile, open, libFile].map((el) => (el.classList.contains("on") ? 1 : 0)).join("");
+  paintActiveRows(rows, "src/deep/a.js");
+  ok("active: a file inside a closed folder marks that folder", on() === "10000");
+  paintActiveRows(rows, "src-old/a.js");
+  ok("active: a sibling folder whose name starts the same is not an ancestor", on() === "00100");
+  paintActiveRows(rows, "lib/y.js");
+  ok("active: a file under an open folder marks no folder (its own row is drawn)", on() === "00000");
+  paintActiveRows(rows, "src/deep/a.js"); paintActiveRows(rows, "");
+  ok("active: no reader's file clears every mark", on() === "00000");
+  paintActiveRows(rows, "lib/x.js");
+  ok("active: a drawn file marks itself and no folder", on() === "00001");
+  paintActiveRows(rows, "src");
+  ok("active: the folder's own path is not inside it", on() === "00000");
+  // A drawn row for the file always wins over any folder above it, closed or not.
+  const drawn = file("src/drawn.js");
+  paintActiveRows(rows, "src/drawn.js");
+  ok("active: a file whose own row is drawn marks only that row, never a closed folder above it", on() === "00000" && drawn.classList.contains("on") && !src.classList.contains("on"));
+}
+
+// ── fork.20 pass 3: Changes toolbar branch span (<2 vs >=2 worktrees) & pinned per-file bad_repo ──
+{
+  let curBranch = "main", rev = "rev-1";
+  let wts = [{ id: "wt0", name: "proj", branch: "main", detached: false }];
+  globalThis.fetch = async (url) => {
+    const u = new URL(url, "http://x"); const route = u.pathname.split("/").pop();
+    if (route === "info") return { ok: true, status: 200, json: async () => baseInfo({ branch: curBranch, worktrees: wts }) };
+    if (route === "summary") return { ok: true, status: 200, json: async () => summaryOf([], { branch: curBranch, revision: rev }) };
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const v1 = view.buildChanges({ id: "BR1" }); document.body.appendChild(v1); await tick(30);
+  const rb1 = v1.querySelector(".chg-repo-btn .chg-repo-branch");
+  ok("toolbar branch: single worktree shows branch inside repo button", !rb1.hidden && rb1.textContent === "main");
+  curBranch = "feat/clean-switch"; rev = "rev-2";
+  fire(v1.querySelector(".chg-refresh")); await tick(25);
+  ok("toolbar branch: clean-tree branch switch updates repo button and footer", rb1.textContent === "feat/clean-switch" && v1.querySelector(".chg-foot").textContent.includes("feat/clean-switch"));
+  curBranch = "detached at 1a2b3c4"; rev = "rev-3";
+  fire(v1.querySelector(".chg-refresh")); await tick(25);
+  ok("toolbar branch: detached HEAD shows compact @sha", rb1.textContent === "@1a2b3c4");
+  v1._dispose();
+
+  // Two worktrees: branch lives in worktree select, NOT duplicated in repo button, and updates on poll.
+  curBranch = "main"; rev = "rev-4";
+  wts = [{ id: "wt1", name: "proj", branch: "main", detached: false }, { id: "wt2", name: "proj-wt", branch: "side", detached: false }];
+  const v2 = view.buildChanges({ id: "BR2" }); document.body.appendChild(v2); await tick(30);
+  const rb2 = v2.querySelector(".chg-repo-btn .chg-repo-branch");
+  const wtOpt = () => [...v2.querySelector(".chg-wt").children].find((o) => o.value === "wt1");
+  ok("toolbar branch: >=2 worktrees hides repo button branch span", rb2.hidden === true && wtOpt().textContent === "proj · main");
+  curBranch = "feat/wt-moved"; rev = "rev-5";
+  fire(v2.querySelector(".chg-refresh")); await tick(25);
+  ok("toolbar branch: >=2 worktrees updates selected worktree option on branch switch", rb2.hidden === true && wtOpt().textContent === "proj · feat/wt-moved");
+  v2._dispose();
+
+  // Pinned per-file bad_repo shows expired notice with no dead Retry button.
+  const files = [meta("a.js")];
+  globalThis.fetch = async (url) => {
+    const u = new URL(url, "http://x"); const route = u.pathname.split("/").pop();
+    if (route === "info") return { ok: true, status: 200, json: async () => baseInfo() };
+    if (route === "summary") return { ok: true, status: 200, json: async () => summaryOf(files, { scope: "pinned", pinned: { from: "a".repeat(40), to: "b".repeat(40), label: "Commit bbbbbbb" } }) };
+    if (route === "file") return { ok: false, status: 400, json: async () => ({ error: "bad_repo", message: "Choose a repository from the list." }) };
+    return { ok: true, status: 200, json: async () => ({}) };
+  };
+  const vp = view.buildChanges({ id: "BRP" }, { pinned: true }); document.body.appendChild(vp);
+  vp._changes.apply(view.cleanRequest({ mode: "pinned", repo: "0123456789abcdef", repoName: "proj", from: "a".repeat(40), to: "b".repeat(40), label: "Commit bbbbbbb" }));
+  await tick(40);
+  const card = vp.querySelector(".chg-fbody");
+  ok("pinned per-file bad_repo: shows expired notice without Retry", /This pinned diff has expired/.test(card.textContent) && !card.querySelector(".chg-retry") && vp.querySelector(".chg-repo-btn .chg-repo-branch").hidden === true);
+  vp._dispose();
+}
 const failed = checks.filter(([, pass]) => !pass);
 console.log(failed.length ? `✗ ${failed.length} failed` : `✓ ${checks.length} passed, 0 failed`);
 process.exit(failed.length ? 1 : 0);

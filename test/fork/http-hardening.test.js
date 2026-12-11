@@ -55,6 +55,7 @@ test('Sec-Fetch-Site: only same-origin, none or absent pass; same-site is refuse
       ['GET', `/api/files/download?sessionId=${session.id}&path=/nonexistent`],
       ['GET', `/api/changes/repos?sessionId=${session.id}`],
       ['GET', `/api/files/search?sessionId=${session.id}&root=/nonexistent&q=a`],
+      ['POST', '/api/files/git', { body: { sessionId: session.id, dirs: ['/nonexistent'] } }],
       ['GET', `/api/session/agents?callerSessionId=${session.id}`],
       ['POST', '/api/session/restore/preview', { body: {} }],
       ['POST', '/ask', { body: { target: 'x', text: 'y' } }],
@@ -70,6 +71,27 @@ test('Sec-Fetch-Site: only same-origin, none or absent pass; same-site is refuse
         assert.notEqual(result.status, 403, `${method} ${path} ${site}`);
       }
     }
+  });
+});
+
+// The Changes view's open route takes free paths and revision names, so it is the CLI's alone: the app's own page
+// (same origin, which requireLocal admits) is refused too, whichever browser header gives it away.
+test('POST /api/changes/open refuses a same-origin browser page; the CLI shape reaches validation', async () => {
+  await withServer(async ({ call, session, cwd, httpUrl, server }) => {
+    const sent = []; server.broadcast = (event) => sent.push(event);
+    const body = { sessionId: session.id, cwd };
+    for (const headers of [{ Origin: httpUrl }, { 'Sec-Fetch-Site': 'same-origin' }, { Origin: httpUrl, 'Sec-Fetch-Site': 'same-origin' }, { 'Sec-Fetch-Site': 'none' }]) {
+      const result = await call('POST', '/api/changes/open', { body, headers });
+      assert.equal(result.status, 403, JSON.stringify(headers));
+      assert.equal(result.json?.error, 'cli_only', JSON.stringify(headers));
+    }
+    // A form post (no preflight) is refused before its body is read, even without browser headers.
+    const form = await call('POST', '/api/changes/open', { raw: Buffer.from('sessionId=x'), headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
+    assert.equal(form.status, 415);
+    const cli = await call('POST', '/api/changes/open', { body });
+    assert.equal(cli.status, 409, 'a plain local JSON request passes the guard (the folder is simply not a repository)');
+    assert.equal(cli.json.error, 'not_a_repo');
+    assert.deepEqual(sent, [], 'nothing was broadcast');
   });
 });
 

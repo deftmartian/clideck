@@ -51,6 +51,34 @@
 .chg-row .chg-dir { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; font-size:11px; }
 .chg-row .chg-counts { font-size:11px; }
 .chg-scrim { display:none; }
+/* List / Tree (public/js/changes/tree.js). Rows stay flat children of .chg-rows; depth is a variable, and the
+   indentation stops at six levels (chrome.js caps it) so a deep tree still fits the 300 px list. */
+.chg-list-tools { display:flex; align-items:center; gap:6px; }
+.chg-list-tools .chg-filter { flex:1 1 auto; min-width:0; }
+.chg-view-seg { flex:0 0 auto; }
+.chg-view-seg .chg-seg-btn { padding:4px 8px; }
+.chg-row, .chg-dir-row { --chg-indent:calc(var(--chg-depth, 0) * 12px); }
+.chg-rows .chg-row { padding-left:calc(8px + var(--chg-indent)); }
+.chg-dir-row { display:block; border-radius:7px; }
+.chg-dir-row.on { background:var(--accent-soft); }
+.chg-dir-btn { display:flex; align-items:center; gap:6px; width:100%; min-height:inherit; padding:5px 8px 5px calc(4px + var(--chg-indent)); border:0; border-radius:7px; background:transparent; color:var(--dim); font:600 12px var(--mono); text-align:left; cursor:pointer; }
+.chg-dir-btn:hover { background:var(--surface-2); color:var(--text); }
+.chg-dir-btn:disabled { cursor:default; background:transparent; color:var(--dim); }   /* a filter is typed: every folder shows open */
+.chg-dir-btn:disabled svg { opacity:.45; }
+.chg-dir-btn:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+.chg-dir-btn svg { flex:0 0 auto; transition:transform .12s; }
+.chg-dir-btn[aria-expanded="true"] svg { transform:rotate(90deg); }
+.chg-dir-name { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.chg-dir-count { flex:0 0 auto; padding:0 6px; border:1px solid var(--border); border-radius:9px; color:var(--faint); font:500 10.5px var(--sans); }
+/* the pinned tab (`clideck changes --commit/--range`): a header pill in place of the repository, worktree, scope and
+   base controls, which it does not have */
+.chg-pin { display:inline-flex; align-items:center; gap:7px; min-width:0; max-width:min(560px, 60%); padding:4px 10px; border:1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); border-radius:999px; background:var(--accent-soft); color:var(--text); font:550 12px var(--sans); }
+.chg-pin[hidden] { display:none; }
+.chg-pin-icon { display:inline-flex; color:var(--accent); flex:0 0 auto; }
+.chg-pin-repo { flex:0 0 auto; font-weight:650; }
+.chg-pin-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:var(--mono); color:var(--dim); }
+.chg-root.pinned .chg-bar .chg-repo-btn, .chg-root.pinned .chg-bar .chg-wt, .chg-root.pinned .chg-bar .chg-scope-seg,
+.chg-root.pinned .chg-bar .chg-scope-select, .chg-root.pinned .chg-bar .chg-base, .chg-root.pinned .chg-bar .chg-refresh { display:none; }
 
 .chg-scroll { flex:1 1 auto; min-width:0; min-height:0; overflow:auto; overflow-anchor:none; background:var(--code-bg); }
 .chg-sections { display:flex; flex-direction:column; gap:14px; padding:14px 16px 72px; }
@@ -152,6 +180,8 @@
 /* phones and narrow panes: unified only, the file list becomes a drawer */
 .chg-root.narrow .chg-files-btn { display:inline-flex; }
 .chg-root.narrow .chg-nav .chg-prev-file, .chg-root.narrow .chg-nav .chg-next-file { display:none; }
+/* the closed drawer sits left of the view: clip it, or it paints over whatever is beside the view (a split group) */
+.chg-root.narrow .chg-main { overflow:hidden; }
 .chg-root.narrow .chg-list { position:absolute; z-index:20; left:0; top:0; bottom:0; width:min(86vw,340px); transform:translateX(-102%); transition:transform .16s ease; box-shadow:0 0 30px var(--shadow); }
 .chg-root.narrow .chg-list.open { transform:none; }
 .chg-root.narrow .chg-scrim.open { display:block; position:absolute; inset:0; z-index:15; background:var(--tour-dim); }
@@ -165,7 +195,7 @@
 .chg-root.narrow .chg-files-btn .chg-btn-text { display:none; }   /* the count is in the drawer's header; the icon keeps the bar to one row */
 .chg-root.narrow .chg-nav .chg-btn { border-color:var(--border); }
 .chg-root.narrow .chg-scope-select { display:inline-block; max-width:150px; }
-.chg-root.narrow .chg-seg:not(.chg-mode-seg) { display:none; }
+.chg-root.narrow .chg-scope-seg { display:none; }   /* the select stands in; List / Tree (in the drawer) stays */
 .chg-root.narrow .chg-base { max-width:120px; min-width:0; flex:0 1 auto; }
 .chg-root.narrow .chg-wt { max-width:110px; }
 .chg-root.narrow .chg-fhead { padding:7px 8px; gap:7px; }
@@ -173,12 +203,21 @@
 /* the staged / unstaged / new chips shrink to dots in a section header on a phone, as in the list */
 .chg-root.narrow .chg-fright .chg-mark { font-size:0; width:8px; height:8px; padding:0; border:0; border-radius:50%; background:currentColor; }
 .chg-root.narrow .chg-spacer { display:none; }
-@media (prefers-reduced-motion: reduce) { .chg-list, .chg-toggle { transition:none; } }
+/* finger-sized file and folder rows in the drawer */
+.chg-root.narrow .chg-row, .chg-root.narrow .chg-dir-row, .chg-root.narrow .chg-dir-btn { min-height:44px; }
+.chg-root.narrow .chg-view-seg .chg-seg-btn { min-height:44px; }
+.chg-root.narrow .chg-pin { max-width:200px; }
+@media (prefers-reduced-motion: reduce) { .chg-list, .chg-toggle, .chg-dir-btn svg { transition:none; } }
 
 /* repository chooser (public/js/changes/repos.js): a popover under the bar, a full-width sheet on phones, or the body of
    the "not a repository" message */
 .chg-repo-btn { max-width:220px; }
 .chg-repo-text { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+/* the checked-out branch inside the repository button: dim, and the repository name gives way first */
+.chg-repo-btn .chg-repo-text { flex:0 1000 auto; }
+.chg-repo-btn .chg-repo-branch { flex:0 1 auto; max-width:120px; color:var(--faint); font:500 11px var(--mono); }
+.chg-repo-btn .chg-repo-branch[hidden] { display:none; }
+.chg-root.narrow .chg-repo-btn .chg-repo-branch { max-width:56px; }
 .chg-repos { display:flex; flex-direction:column; gap:8px; box-sizing:border-box; padding:10px; border:1px solid var(--border); border-radius:10px; background:var(--bg-side); color:var(--text); text-align:left; }
 .chg-repos[hidden] { display:none; }
 .chg-repos.pop { position:absolute; z-index:30; left:12px; width:min(480px, calc(100% - 24px)); max-height:min(72%, 520px); box-shadow:0 12px 36px var(--shadow); }
