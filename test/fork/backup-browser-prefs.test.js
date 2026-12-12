@@ -18,7 +18,7 @@ function fixture(t) {
 const select = (settings) => ({ settings, projects: [], sessions: [] });
 const PREFS = {
   'clideck.previewPlacement': 'beside', 'clideck.codeWrap': '1', 'clideck.changesMode': 'split',
-  'clideck.changesWrap': '0', 'clideck.filesDock.hidden': '1',
+  'clideck.changesWrap': '0', 'clideck.changesFileTree': '1', 'clideck.filesDock.hidden': '1',
   'clideck.readAlong': 'off', 'clideck.tasks.sort': '{"key":"name","dir":"desc"}',
 };
 
@@ -27,7 +27,8 @@ test('fork browser preferences are saved and restored by section', (t) => {
   const backup = createBackup(server, { ...PREFS, 'clideck.groups.s1': '{"x":1}' });
   assert.equal(JSON.stringify(backup).includes('clideck.groups'), false);
   const appearance = restoreBackup(server, backup, select(['appearance'])).browser;
-  assert.deepEqual(Object.keys(appearance).sort(), ['clideck.changesMode', 'clideck.changesWrap', 'clideck.codeWrap', 'clideck.filesDock.hidden', 'clideck.previewPlacement']);
+  assert.deepEqual(Object.keys(appearance).sort(), ['clideck.changesFileTree', 'clideck.changesMode', 'clideck.changesWrap', 'clideck.codeWrap', 'clideck.filesDock.hidden', 'clideck.previewPlacement']);
+  assert.equal(appearance['clideck.changesFileTree'], '1', 'the Changes file list layout (Tree) is restored');
   const behavior = restoreBackup(server, backup, select(['behavior'])).browser;
   assert.deepEqual(Object.keys(behavior).sort(), ['clideck.readAlong', 'clideck.tasks.sort']);
   assert.equal(behavior['clideck.tasks.sort'], PREFS['clideck.tasks.sort']);
@@ -35,7 +36,7 @@ test('fork browser preferences are saved and restored by section', (t) => {
 
 test('fork browser preferences are validated', (t) => {
   const server = fixture(t);
-  for (const [key, bad] of [['clideck.previewPlacement', 'agent'], ['clideck.codeWrap', 'yes'], ['clideck.changesMode', 'wide'],
+  for (const [key, bad] of [['clideck.previewPlacement', 'agent'], ['clideck.codeWrap', 'yes'], ['clideck.changesMode', 'wide'], ['clideck.changesFileTree', 'tree'],
     ['clideck.readAlong', 'on'], ['clideck.tasks.sort', '{"key":"x","dir":"sideways"}'], ['clideck.tasks.sort', 'nope']]) {
     assert.throws(() => createBackup(server, { [key]: bad }), /Invalid browser preference|Invalid/, key);
   }

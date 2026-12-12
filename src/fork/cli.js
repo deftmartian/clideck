@@ -1,9 +1,69 @@
 'use strict';
-// Fork CLI commands (spawn, worker, config). src/cli.js dispatches here and passes its own helpers,
+// Fork CLI commands (spawn, worker, config, changes). src/cli.js dispatches here and passes its own helpers,
 // so upstream's cli.js carries one fork line instead of these commands.
+const { resolve } = require('path');
+
+const CHANGES_USAGE = 'Usage: clideck changes [--scope uncommitted|staged|unstaged|branch] [--base <ref>] [--commit <rev>] [--range <a>..<b> | <a>...<b>] [--repo <path>] [--file <path>] [--split] [--url <url>]';
+const CHANGES_HELP = [
+  CHANGES_USAGE,
+  '',
+  'Opens the Changes view of this session in the browser. Without --commit or --range it is the live view',
+  '(--scope picks what to compare, --base the branch for the branch scope). --commit <rev> shows one commit',
+  '(a merge against its first parent); --range a..b compares two commits, a...b what b adds since their merge',
+  'base. Those open in a separate pinned tab that does not refresh. --repo picks the repository (default: the',
+  'current folder); --file jumps to a file; --split asks to open it beside the terminal.',
+  'Fails when no CliDeck browser window is connected.',
+  '',
+].join('\n');
+const CHANGES_OPTIONS = { '--repo': 'repo', '--scope': 'scope', '--base': 'base', '--commit': 'commit', '--range': 'range', '--file': 'file' };
+const CHANGES_SCOPES = ['uncommitted', 'staged', 'unstaged', 'branch'];
 
 function create({ DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseOptions,
   readStdin, requestJson, requireCaller, usage }) {
+  // `clideck changes`: the arguments are checked here for a quick answer and again by the engine, which alone resolves
+  // revisions and folders. Paths are made absolute against this process's folder, as `clideck show` does.
+  async function runChanges(args, env, io) {
+    const request = {};
+    let url = defaultUrl(env);
+    // A value is the next argument, unless that is an option (`--file --split` is a missing file name, not a file
+    // called --split); `--file=--odd-name` passes such a value on purpose.
+    const valueOf = (name, inline, i) => {
+      if (inline !== undefined) { if (!inline) throw new Error(`${name} requires a value.`); return [inline, i]; }
+      const next = args[i + 1];
+      if (!next || next.startsWith('--') || next === '-h') throw new Error(`${name} requires a value.`);
+      return [next, i + 1];
+    };
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === '--help' || arg === '-h') return io.stdout.write(CHANGES_HELP);
+      if (arg === '--split') { request.split = true; continue; }
+      const eq = arg.startsWith('--') ? arg.indexOf('=') : -1;
+      const name = eq > 0 ? arg.slice(0, eq) : arg, inline = eq > 0 ? arg.slice(eq + 1) : undefined;
+      if (name === '--url') { [url, i] = valueOf(name, inline, i); continue; }
+      // Own keys only: `constructor` or `__proto__` must not find Object.prototype's members.
+      const key = Object.hasOwn(CHANGES_OPTIONS, name) ? CHANGES_OPTIONS[name] : undefined;
+      if (!key) throw new Error(`Unknown changes argument: ${oneLine(arg, 60)}\n${CHANGES_USAGE}`);
+      let value;
+      [value, i] = valueOf(name, inline, i);
+      if (key in request) throw new Error(`${name} was given twice.`);
+      request[key] = value;
+    }
+    if (request.commit && request.range) throw new Error('Use either --commit or --range, not both.');
+    if ((request.commit || request.range) && (request.scope || request.base)) throw new Error('--scope and --base choose the live view; --commit and --range open a fixed diff. Use one or the other.');
+    if (request.scope && !CHANGES_SCOPES.includes(request.scope)) throw new Error(`--scope must be one of ${CHANGES_SCOPES.join(', ')}.`);
+    if (request.base && request.scope && request.scope !== 'branch') throw new Error('--base applies to --scope branch only.');
+    if (request.range && !/^(.+?)(\.{2,3})(.+)$/.test(request.range)) throw new Error('--range takes <a>..<b> or <a>...<b>.');
+    const cwd = process.cwd();
+    for (const key of ['repo', 'file']) if (request[key]) request[key] = resolve(cwd, request[key]);
+    const body = await requestJson(url, '/api/changes/open', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      // Longer than the engine's worst case: the discovery ceiling, then several git calls of up to 15 s each.
+      body: JSON.stringify({ sessionId: requireCaller(env), cwd, ...request }), timeoutMs: 60_000,
+    });
+    const what = body.request?.label || (body.request?.scope ? `${body.request.scope} changes` : 'changes');
+    if (!body.delivered) throw new Error('No CliDeck browser window is connected, so the Changes view was not opened.\nHint: open CliDeck in a browser, then run this again.');
+    io.stdout.write(`Opened ${oneLine(what, 120)} of ${oneLine(body.request?.repoName || 'the repository', 80)} in the Changes view.\n`);
+  }
   async function runSpawn(args, env, io) {
     const request = {};
     let url = defaultUrl(env);
@@ -157,7 +217,7 @@ function create({ DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseO
     io.stdout.write(action === 'wait' ? `${String(body.answer || '').trimEnd()}\n` : `${JSON.stringify(body)}\n`);
   }
 
-  return { spawn: runSpawn, worker: runWorker, config: runConfig };
+  return { spawn: runSpawn, worker: runWorker, config: runConfig, changes: runChanges };
 }
 
 function run(command, args, env, io, helpers) {

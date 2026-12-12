@@ -11,13 +11,15 @@ import { beginDraftAttachment, finishDraftAttachment, openTerminalDraft } from '
 import { toast } from './ui/toast.js';
 import { stageFiles } from './ui/attachments.js';
 import { registerHotkey } from './ui/hotkeys.js';
-import { FIXED_CHORDS, withChord } from './fork-keys.js';
+import { FIXED_CHORDS, chordLabel, withChord } from './fork-keys.js';
 import { closeDocumentsUnder, dirtyDocumentUnder, onQuietFailure, openFile } from './fork-doc-tabs.js';
 import { el } from './ui/files.js';
 import { storageGet, storageSet } from './fork-util.js';
 import { ICONS, icon, formatSize, join, parentOf, baseName, signature, ensureTitle } from './files-dock/icons.js';
 import { openNameForm, openConfirmForm, openRowContextMenu } from './files-dock/forms.js';
 import { flattenTree, renderVirtualTree, handleTreeKey } from './files-dock/tree.js';
+import { createSearch, newSearchState, isSearching } from './files-dock/search.js';
+import { syncGit, contextFor, firstVisibleRow, knowsAnyRepo, createGitStrip, paintGitStrip, resetGitAvailability } from './files-dock/git.js';
 
 const PREVIEW_MAX = 5 * 1024 * 1024;
 export const DOCK_DEFAULT = 280, DOCK_MIN = 200, DOCK_MAX = 560;
@@ -55,7 +57,8 @@ export const dockShowing = () => !!dock && (isMobile() ? drawerOpen : !isCollaps
 function stateFor(session) {
   let state = states.get(session.id);
   if (!state) {
-    state = { sid: session.id, cwd: session.cwd, root: session.cwd, dirs: new Map(), expanded: new Set(), selected: null, scroll: 0, status: '', busy: false, rows: new Map(), refreshing: false };
+    state = { sid: session.id, cwd: session.cwd, root: session.cwd, dirs: new Map(), expanded: new Set(), selected: null, scroll: 0, status: '', busy: false, rows: new Map(), refreshing: false, search: newSearchState(),
+      git: new Map(), gitSelf: undefined };   // git context (files-dock/git.js), never part of a folder's listing
     states.set(session.id, state);
   }
   return state;
@@ -82,8 +85,14 @@ async function reroot(state, target, { from } = {}) {
       if (oldRoot && !state.dirs.has(from)) state.dirs.set(from, oldRoot);
     }
     state.root = target; state.selected = from || null; state.status = ''; state.cursor = 0;
+    state.gitSelf = undefined;   // it named the old root's repository; the refresh below asks again
+    if (state.git) {
+      const rootPrefix = result.path === '/' ? '/' : result.path + '/';
+      for (const key of [...state.git.keys()]) if (key !== result.path && !key.startsWith(rootPrefix)) state.git.delete(key);
+    }
     const hadFocus = !!dock && dock.tree.contains(document.activeElement);
     settle(state);
+    if (current === state) dock.search.rootChanged(state);
     const row = from && state.rows.get(from);
     if (current === state && dock) {
       if (row && hadFocus) select(state, from, { focus: true }); else if (row) reveal(state, row); else dock.tree.scrollTop = 0;
@@ -165,11 +174,37 @@ function refreshState(state, { force = false } = {}) {
     return changed;
   })();
   state.refreshing = task;
-  const done = () => { if (state.refreshing === task) state.refreshing = null; };
+  const done = () => { if (state.refreshing === task) state.refreshing = null; refreshGit(state); };
   task.then(done, done);
   return task;
 }
 export function refreshDock() { return current ? refreshState(current, { force: true }) : Promise.resolve(false); }
+
+// ── git context (files-dock/git.js) ────────────────────────────────────────────────────────────────
+// Asked after every refresh, expansion and first listing; a repaint follows only when an answer changed something.
+function refreshGit(state) {
+  if (states.get(state.sid) !== state || !state.dirs.get(state.root)?.entries) return;
+  const firstIndex = () => {
+    const first = current === state && dock ? firstVisibleRow(state, dock.tree.scrollTop, rowHeight()) : null;
+    return first ? first.i : 0;
+  };
+  void syncGit(state, {
+    rootBase, firstIndex,
+    isLive: (s) => states.get(s.sid) === s,
+    changed: (s) => { if (current === s && dock) renderTree(); },
+  });
+}
+function paintStrip() {
+  if (!dock?.gitStrip) return;
+  const state = current;
+  const shown = !!state && !dock.tree.hidden && knowsAnyRepo(state);
+  const info = shown ? contextFor(state, firstVisibleRow(state, dock.tree.scrollTop, rowHeight())) : null;
+  paintGitStrip(dock.gitStrip, { shown, info, canReveal: !!info && state.rows.has(info.root) });
+}
+function revealRepo(info) {
+  const state = current;
+  if (state && state.rows.has(info.root)) select(state, info.root, { focus: true });
+}
 
 // ── tree coordination ──────────────────────────────────────────────────────────────────────────────
 function settle(state) {
@@ -183,7 +218,7 @@ function settle(state) {
   }
   if (current === state) paint();
 }
-function renderTree() { if (dock && current) renderVirtualTree(dock, current, rowHeight()); }
+function renderTree() { if (dock && current) { renderVirtualTree(dock, current, rowHeight()); paintStrip(); } }
 function paint() {
   if (!dock || !current) return;
   const state = current;
@@ -239,9 +274,36 @@ async function setExpanded(state, path, on) {
     if (!had) state.dirs.set(path, { entries: null, base: path, sig: '', loading: true, error: '', truncated: false, seq: 0 });
     settle(state);
     if (!had) await loadDir(state, path);
+    refreshGit(state);
   } else {
     state.expanded.delete(path); settle(state);
   }
+}
+
+// Show `path` in the tree for a search result: climb to the folder the search ran in when the path is outside the view,
+// open every ancestor (loading each one), then select and focus it. `base` is the folder the search ran in.
+const under = (path, dir) => path.startsWith(dir.endsWith('/') ? dir : dir + '/');
+async function revealPath(state, path, base) {
+  if (!under(path, rootBase(state))) await reroot(state, base && under(path, base) ? base : parentOf(path));
+  const root = rootBase(state);
+  if (states.get(state.sid) !== state || !under(path, root)) { setStatus(state, `${baseName(path)} is outside the folder shown.`); return; }
+  let dir = root;
+  for (const name of path.slice((root.endsWith('/') ? root : root + '/').length).split('/').slice(0, -1)) {
+    dir = join(dir, name);
+    state.expanded.add(dir);
+    if (!state.dirs.get(dir)?.entries) {
+      state.dirs.set(dir, { entries: null, base: dir, sig: '', loading: true, error: '', truncated: false, seq: 0 });
+      settle(state);
+      await loadDir(state, dir);
+      if (states.get(state.sid) !== state) return;
+    }
+  }
+  settle(state);
+  if (!state.rows.has(path)) { setStatus(state, `${baseName(path)} is not listed in its folder (the tree shows the first 5,000 entries, and hidden files only when enabled).`); return; }
+  select(state, path, { focus: true });
+}
+function searchOpen(state, item, pin) {
+  if (!state.busy) openFile(state.sid, item.path, { pin, name: item.target || item.name });
 }
 
 // ── toolbar & actions ──────────────────────────────────────────────────────────────────────────────
@@ -314,6 +376,9 @@ function forget(state, from, to) {
     state.expanded.delete(key); state.dirs.delete(key);
     if (to) state.expanded.add(to + key.slice(from.length));
   }
+  if (state.git) {
+    for (const key of [...state.git.keys()]) if (key === from || key.startsWith(prefix)) state.git.delete(key);
+  }
 }
 function rename(state, path) {
   const row = state.rows.get(path);
@@ -375,6 +440,7 @@ async function uploadFiles(state, files, destination) {
 function contextMenu(state, event, path) {
   openRowContextMenu(dock, state, event, path, {
     open, create, download, insertPath, rename, move, remove,
+    searchIn: (s, path) => dock.search.searchIn(s, path),
     refresh: (s) => void refreshState(s, { force: true }),
   });
 }
@@ -385,8 +451,8 @@ function show(session) {
   if (current && dock.tree) current.scroll = dock.tree.scrollTop || 0;
   dock.slot.replaceChildren();
   if (!session) {
-    current = null; dock.panel.classList.add('is-empty'); for (const node of dock.nodes.values()) node.remove(); dock.nodes.clear(); dock.status.textContent = '';
-    dock.title.textContent = 'Files'; dock.title.title = ''; paintToolbar(); return;
+    current = null; dock.search.show(null); dock.panel.classList.add('is-empty'); for (const node of dock.nodes.values()) node.remove(); dock.nodes.clear(); dock.status.textContent = '';
+    dock.title.textContent = 'Files'; dock.title.title = ''; paintToolbar(); paintStrip(); return;
   }
   dock.panel.classList.remove('is-empty');
   const state = stateFor(session);
@@ -394,8 +460,9 @@ function show(session) {
   const first = !state.dirs.has(state.root);
   if (!state.list) { state.rows = new Map(); state.list = []; state.items = flattenTree(state).items; }
   paint();
+  dock.search.show(state);
   if (dock.tree.scrollTop !== undefined) { dock.tree.scrollTop = state.scroll; renderTree(); }
-  if (dockShowing()) { if (first) void loadDir(state, state.root); else void refreshState(state); }
+  if (dockShowing()) { if (first) void loadDir(state, state.root).then(() => refreshGit(state)); else void refreshState(state); }
   schedule();
 }
 
@@ -410,7 +477,7 @@ function schedule() {
 async function tick() {
   timer = null;
   const state = current;
-  if (state && dockShowing() && visible() && !state.busy) quiet = (await refreshState(state)) ? 0 : quiet + 1;
+  if (state && dockShowing() && visible() && !state.busy && !isSearching(state)) quiet = (await refreshState(state)) ? 0 : quiet + 1;
   schedule();
 }
 function poke() {
@@ -449,6 +516,9 @@ function applyChrome() {
   dock.root.classList.toggle('is-drawer-open', mobile && drawerOpen);
   document.body.classList.toggle('files-drawer-open', mobile && drawerOpen);
   dock.root.style.setProperty('--files-dock-w', clampWidth(width) + 'px');
+  // Below 240 px a repository marker folds to its glyph, so folder names keep the room (down to the 200 px minimum).
+  const shownWidth = mobile ? Math.min(360, (window.innerWidth || 360) * 0.92) : clampWidth(width);
+  dock.root.classList.toggle('fdock-narrow-git', shownWidth < 240);
   const showing = dockShowing();
   dock.expandStrip.setAttribute('aria-expanded', String(showing)); dock.toggle.setAttribute('aria-expanded', String(showing));
   dock.panel.hidden = !mobile && shut;
@@ -477,8 +547,8 @@ export function setCollapsed(next) {
 }
 function setWidth(px, { persist = true } = {}) { width = clampWidth(px); if (persist) storageSet(PREF_WIDTH, width); applyChrome(); }
 function onVisibility() {
-  if (dockShowing()) { if (current) { void refreshState(current); schedule(); } else show(store.active()); }
-  else { clearTimeout(timer); timer = null; }
+  if (dockShowing()) { if (current) { void refreshState(current); schedule(); dock.search.show(current); } else show(store.active()); }
+  else { clearTimeout(timer); timer = null; dock?.search.pause(); }
 }
 export function closeDrawer() {
   if (!drawerOpen) return;
@@ -504,8 +574,15 @@ export function toggleFilesDock({ focus = false } = {}) {
   lastFocus = document.activeElement && !dock.root.contains(document.activeElement) ? document.activeElement : null;
   if (focus) focusTree();
 }
+// Ctrl+Alt+P: open the dock if it is shut and put the cursor in the search field.
+export function openFilesSearch() {
+  if (!dock) return;
+  if (!dockShowing()) toggleFilesDock();
+  if (dockShowing() && current) dock.search.focus();
+}
 export function focusTree() {
   if (!dock || !dockShowing()) return;
+  if (current && isSearching(current)) { dock.search.focus({ select: false }); return; }
   const node = (current && dock.nodes.get(current.selected)) || [...dock.nodes.values()].find((n) => n.tabIndex === 0) || dock.tree;
   node.focus(); node.scrollIntoView?.({ block: 'nearest' });
 }
@@ -550,8 +627,13 @@ function toolButton(name, label, iconName, action, extra) {
 const selectedPath = () => current?.selected || null;
 function toggleHidden() {
   prefHidden = !prefHidden; storageSet(PREF_HIDDEN, prefHidden ? '1' : '0');
-  for (const state of states.values()) if (state !== current) for (const dir of state.dirs.values()) { dir.sig = ''; dir.seq++; }
-  if (current) void refreshState(current, { force: true });
+  for (const state of states.values()) {
+    if (state === current) continue;
+    for (const dir of state.dirs.values()) { dir.sig = ''; dir.seq++; }
+    // Its search answer was for the other setting: showing the session again asks anew (search.show runs it).
+    state.search.data = null;
+  }
+  if (current) { void refreshState(current, { force: true }); dock.search.refilter(current); }
   paintToolbar();
 }
 
@@ -600,8 +682,18 @@ function build(main) {
   const bar = el('div', undefined, 'fdock-bar'); bar.setAttribute('role', 'toolbar'); bar.setAttribute('aria-label', 'Files actions');
   const bar2 = el('div', undefined, 'fdock-bar fdock-bar-sel'); bar2.setAttribute('role', 'toolbar'); bar2.setAttribute('aria-label', 'Selected item');
   const slot = el('div', undefined, 'fdock-slot');
+  dock.search = createSearch({
+    current: () => current, showing: () => dockShowing(), connected: () => store.connected, rootOf: rootBase, hidden: () => prefHidden,
+    reveal: revealPath, open: searchOpen, focusTree, refresh: (state) => void refreshState(state),
+    pickFolder: (start, done) => openFolderPicker(start, done),
+    selectedFolder: (state) => { const row = state.selected && state.rows.get(state.selected); return row && row.entry.kind === 'directory' ? row.path : null; },
+    treeHidden: (on) => { if (dock.tree.hidden !== on) { dock.tree.hidden = on; if (!on) renderTree(); else paintStrip(); } },
+  }, { chord: chordLabel(FIXED_CHORDS.fileSearch) });
   const tree = el('div', undefined, 'fdock-tree'); tree.setAttribute('role', 'tree'); tree.setAttribute('aria-label', 'Files');
   const sizer = el('div', undefined, 'fdock-sizer'); sizer.setAttribute('role', 'none'); tree.append(sizer);
+  // The repository and branch of the first row on screen (sticky-scroll style), between the forms slot and the tree.
+  const gitStrip = createGitStrip((info) => revealRepo(info));
+  dock.gitStrip = gitStrip;
   const status = el('div', '', 'fdock-status'); status.setAttribute('role', 'status');
   const empty = el('div', undefined, 'fdock-empty'); empty.append(el('strong', 'No session selected'), el('span', 'Select a session to browse its files.'));
   const upload = el('input'); upload.type = 'file'; upload.multiple = true; upload.hidden = true; upload.setAttribute('aria-label', 'Upload files');
@@ -625,7 +717,7 @@ function build(main) {
     toolButton('delete', 'Delete', 'trash', () => selectedPath() && remove(current, selectedPath()), 'fdock-danger-btn'));
   tree.addEventListener('keydown', (event) => handleTreeKey(event, {
     state: current, dock, rowHeight,
-    actions: { goUp, select, setExpanded, open, rename, remove, contextMenu },
+    actions: { goUp, select, setExpanded, open, rename, remove, contextMenu, focusSearch: () => dock.search.focus() },
   }));
   tree.addEventListener('click', onTreeClick); tree.addEventListener('dblclick', onTreeDblClick); tree.addEventListener('contextmenu', onTreeContext);
   for (const type of ['pointerover', 'focusin']) tree.addEventListener(type, (event) => ensureTitle(event.target?.closest?.('.fdock-row')));
@@ -634,7 +726,7 @@ function build(main) {
   tree.addEventListener('scroll', () => { if (scrollQueued) return; scrollQueued = true; requestAnimationFrame(() => { scrollQueued = false; renderTree(); }); });
   upload.onchange = () => { const files = [...upload.files]; upload.value = ''; if (current) void uploadFiles(current, files, targetDir(current)); };
   dropTarget(root);
-  panel.append(head, bar, bar2, slot, tree, status, empty);
+  panel.append(head, bar, bar2, dock.search.node, slot, gitStrip, tree, dock.search.results, status, empty);
   const backdrop = el('button', undefined, 'fdock-backdrop'); backdrop.type = 'button'; backdrop.setAttribute('aria-label', 'Close Files'); backdrop.onclick = () => closeDrawer();
   dock.backdrop = backdrop;
   root.append(handle, strip, panel, upload);
@@ -659,9 +751,12 @@ export function initFilesDock() {
   }
   applyChrome();
   registerHotkey('clideck-fork', FIXED_CHORDS.files, (event) => { if (!event?.repeat) toggleFilesDock({ focus: true }); });
+  registerHotkey('clideck-fork', FIXED_CHORDS.fileSearch, (event) => { if (!event?.repeat) openFilesSearch(); });
   document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && isMobile() && drawerOpen && !event.defaultPrevented) closeDrawer(); });
   store.on('active', () => { show(store.active()); applyChrome(); });
   store.on('session:remove', (id) => { states.delete(id); if (current?.sid === id) show(store.active()); });
+  // A new connection may be a newer engine: ask for git context again.
+  store.on('connection', (on) => { if (on) resetGitAvailability(); });
   let lastStatus = null;
   store.on('session:update', (id) => {
     if (id !== current?.sid) return;

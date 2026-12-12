@@ -1,6 +1,7 @@
 // Fork: tree flattening, virtualised row rendering and keyboard navigation for the Files dock.
 import { el } from '../ui/files.js';
 import { icon, join, rowKind } from './icons.js';
+import { branchLabel, describeGit } from './git.js';
 
 const MAX_DEPTH = 32;
 const OVERSCAN = 30;
@@ -51,11 +52,36 @@ function makeRow() {
   return node;
 }
 
+// A repository root folder's quiet marker: a branch glyph and the branch (`@sha` detached, `· wt` for a linked
+// worktree). Made only for rows that have one, so every other row keeps exactly its usual three children.
+function paintGit(node, git) {
+  if (!git) {
+    if (node._git) { node._git.remove(); node._git = null; node.removeAttribute('aria-description'); }
+    return;
+  }
+  if (!node._git) {
+    node._git = el('span', undefined, 'fdock-git');
+    node._git.setAttribute('aria-hidden', 'true');
+    node._git._label = el('span', undefined, 'fdock-git-text');
+    node._git.append(icon(git.kind === 'worktree' ? 'worktree' : 'branch', 'fdock-git-ic'), node._git._label);
+    node.append(node._git);
+  } else if (node._git._kind !== git.kind) {
+    node._git.firstChild.replaceWith(icon(git.kind === 'worktree' ? 'worktree' : 'branch', 'fdock-git-ic'));
+  }
+  node._git._kind = git.kind;
+  const label = branchLabel(git), wt = git.kind === 'worktree' ? 'wt' : git.kind === 'submodule' ? 'sub' : '';
+  node._git._label.textContent = [label, wt].filter(Boolean).join(' · ');
+  node._git.title = describeGit(git);
+  node.setAttribute('aria-description', describeGit(git).split('\n')[0]);
+}
+
 function updateRow(state, node, row, top, focusable) {
   const entry = row.entry, isDir = entry.kind === 'directory', selected = state.selected === row.path;
+  const git = isDir && state.git ? state.git.get(row.path) : null;
   node._row = row;
-  const sig = `${row.level}|${row.size}|${row.pos}|${row.open}|${entry.name}|${entry.kind}|${entry.symlink ? 1 : 0}|${entry.size}|${entry.modified}`;
+  const sig = `${row.level}|${row.size}|${row.pos}|${row.open}|${entry.name}|${entry.kind}|${entry.symlink ? 1 : 0}|${entry.size}|${entry.modified}|${git ? `${git.kind}:${git.branch}:${git.detached ? 1 : 0}:${git.of || ''}` : ''}`;
   if (node._sig !== sig) {
+    paintGit(node, git);
     node._sig = sig; node.title = '';
     node.setAttribute('aria-level', String(row.level)); node.setAttribute('aria-label', entry.name);
     node.setAttribute('aria-setsize', String(row.size)); node.setAttribute('aria-posinset', String(row.pos));
@@ -109,6 +135,9 @@ export function renderVirtualTree(dock, state, height) {
 }
 
 export function handleTreeKey(event, { state, dock, rowHeight, actions }) {
+  // `/` and Ctrl+F (Cmd+F) search the file names, before the Ctrl/Meta early return below.
+  if (state && !event.altKey && !event.shiftKey && ((event.key === '/' && !event.ctrlKey && !event.metaKey)
+    || ((event.ctrlKey || event.metaKey) && String(event.key).toLowerCase() === 'f'))) { event.preventDefault(); actions.focusSearch(); return; }
   if (!state || event.ctrlKey || event.metaKey) return;
   if (event.altKey) {
     if (event.key === 'ArrowUp' && !event.shiftKey) { event.preventDefault(); void actions.goUp(state); }

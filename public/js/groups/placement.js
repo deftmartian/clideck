@@ -98,11 +98,16 @@ function consumeDropTarget(entry, item) {
 }
 
 // A live agent show that asks for a group beside the terminal, on a pane that can show two, unless this browser
-// chose tabs. `split` comes only from /show; the "beside" setting applies to agent shows only.
+// chose tabs. `split` comes from /show, or (a workspace tab: `clideck changes --split`) from the tab's own options;
+// the "beside" setting applies to agent shows only. A workspace tab is asked only while it has no group yet: one the
+// user already placed stays where they put it. Only CliDeck's own workspaces (`$core/`) may ask: a plugin's
+// workspace goes where the user's workspaces go.
 function splitRequested(item, replay, ev, cap) {
-  if (replay || item.workspace || cap < 2) return false;
+  if (replay || cap < 2) return false;
+  if (item.workspace && (item.pluginId !== "$core" || item.options?.split !== true)) return false;
   const mode = previewPlacement();
   if (mode === "tab") return false;
+  if (item.workspace) return true;
   return (!!ev && ev.split === true) || (item.reportErrors === true && mode === "beside");
 }
 
@@ -137,7 +142,7 @@ function ruleGroup(entry, item, replay, ev, cap) {
       ? groupBesideTerminal(entry)
       : 0;
   }
-  if (item.workspace && !besideShell) return validGroup(entry, entry.focus) ? entry.focus : 0;
+  if (item.workspace && !besideShell && !splitRequested(item, replay, ev, cap)) return validGroup(entry, entry.focus) ? entry.focus : 0;
   let best = -1;
   entry.groups.forEach((g, i) => {
     if (i !== entry.termGroup && g.docAt > 0 && (best < 0 || g.docAt > entry.groups[best].docAt)) best = i;
@@ -180,8 +185,9 @@ export function placeItem(entry, item, replay, ev, cap) {
 export function placeTab(entry, item, ev, cap) {
   const replay = !!(ev && ev.replay === true);
   if (validGroup(entry, item.group)) {
-    // Replaced in place: it keeps its group — unless the agent now asks for it beside the terminal.
-    if (entry.groups.length === 1 && splitRequested(item, replay, ev, cap)) {
+    // Replaced in place: it keeps its group — unless the agent now asks for it beside the terminal. A workspace tab
+    // that is already placed always keeps its group.
+    if (!item.workspace && entry.groups.length === 1 && splitRequested(item, replay, ev, cap)) {
       const term = entry.groups[entry.termGroup];
       if (term.activeId === item.id || term.activeId === ev.replaces) term.activeId = TERMINAL_TAB;
       item.group = groupBesideTerminal(entry);

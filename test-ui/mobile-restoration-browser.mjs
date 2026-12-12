@@ -61,6 +61,7 @@ try {
   await page.locator('.chg-files-btn').tap();await page.locator('.chg-row').filter({hasText:'sample.txt'}).first().waitFor();
   await page.locator('.chg-row').filter({hasText:'sample.txt'}).first().tap();
   assert.equal(await page.locator('.chg-mode-seg').isVisible(),false);
+  await page.locator('.chg-repo-btn').tap();await page.locator('.chg-repos.pop .chg-repo-row').first().waitFor();assert.ok(await page.locator('.chg-repos.pop .chg-repo-row').first().evaluate(el=>el.getBoundingClientRect().height>=44),'repository rows are touch sized');assert.equal(await page.locator('.chg-bar').evaluate(el=>el.inert),true,'the bar is inert behind the sheet');await page.locator('.chg-repos-close').tap();assert.equal(await page.locator('.chg-repo-btn').evaluate(el=>document.activeElement===el),true,'focus returns to the repository button');
   assert.ok(await page.locator('.chg-root').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'no horizontal overflow in the view');
   if(evidence)await page.screenshot({path:join(evidence,`${name}-git-phone.png`)});
   assert.equal(git('diff','--cached').toString(),beforeIndex);assert.equal(git('diff').toString(),beforeWork);
@@ -74,6 +75,13 @@ try {
   await page.locator('.fdock-row',{hasText:'sample.txt'}).waitFor();assert.equal(await drawerOpen(),true);
   await page.waitForTimeout(350);const box=await dock.boundingBox();assert.ok(box.x>0&&box.x+box.width<=391&&box.width<=360,'the drawer fits the phone');
   assert.ok(await page.locator('.fdock-row').first().evaluate(el=>el.getBoundingClientRect().height>=44),'rows are touch sized');
+  const finder=page.locator('.fdock-search-input');
+  assert.ok(await finder.evaluate(el=>parseFloat(getComputedStyle(el).fontSize)>=16),'the search field is 16 px so a phone does not zoom');
+  await finder.fill('sample');await page.locator('.fdock-res').first().waitFor();
+  assert.ok(await page.locator('.fdock-res').first().evaluate(el=>el.getBoundingClientRect().height>=44),'result rows are touch sized');
+  assert.ok(await page.locator('.fdock-tree').isHidden(),'the results replace the tree in the drawer');
+  await finder.press('Escape');assert.equal(await drawerOpen(),true,'Escape in the field clears the search first, the drawer stays');
+  assert.ok(await page.locator('.fdock-tree').isVisible());assert.equal(await finder.inputValue(),'');
   if(evidence)await page.screenshot({path:join(evidence,`${name}-files-drawer.png`)});
   if(evidence){await page.emulateMedia({colorScheme:'light'});await page.waitForTimeout(300);await page.screenshot({path:join(evidence,`${name}-files-drawer-light.png`)});await page.emulateMedia({colorScheme:'dark'});await page.waitForTimeout(300);}
   await page.locator('.fdock-backdrop').tap({position:{x:10,y:400}});assert.equal(await drawerOpen(),false);

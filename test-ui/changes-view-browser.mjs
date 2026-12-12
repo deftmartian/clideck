@@ -53,19 +53,19 @@ try {
     createLaunch: () => ({ command: process.execPath, args: ['-e', fixture] }) }, cwd: repo, name: 'Changes fixture', cols: 80, rows: 24, port: server.port }, true);
   browser = await launchBrowser({ args: ['--disable-features=LocalNetworkAccessChecks'] });
 
-  const open = async (context, phone) => {
+  const open = async (context, phone, target = session) => {
     const page = await context.newPage();
     page.errors = []; page.on('pageerror', (error) => page.errors.push(error.message));
     page.writes = []; page.on('request', (request) => { if (request.url().includes('/api/changes') && request.method() !== 'GET') page.writes.push(request.method() + ' ' + request.url()); });
     page.csp = []; page.on('console', (message) => { if (/content security policy|refused to/i.test(message.text())) page.csp.push(message.text()); });
     await page.goto(httpUrl);
     await page.locator('#conn-text').filter({ hasText: 'live' }).waitFor({ state: 'attached' });
-    if (phone) { await page.getByRole('button', { name: 'Sessions', exact: true }).tap(); await page.locator(`.row[data-id="${session.id}"]`).evaluate((el) => el.click()); await settle(500); }
-    else await page.locator(`.row[data-id="${session.id}"]`).click();
+    if (phone) { await page.getByRole('button', { name: 'Sessions', exact: true }).tap(); await page.locator(`.row[data-id="${target.id}"]`).evaluate((el) => el.click()); await settle(500); }
+    else await page.locator(`.row[data-id="${target.id}"]`).click();
     await page.waitForFunction(() => document.querySelector('.xterm-screen'));
     if (phone) await page.locator('.mobile-git').evaluate((el) => el.click());
     else { await page.locator('#plugin-actions').click(); await page.getByText('Git changes').first().click(); }
-    await page.locator('.chg-root .chg-file').first().waitFor({ timeout: 20000 });
+    await page.locator(target === session ? '.chg-root .chg-file' : '.chg-root .chg-repos .chg-repo-row, .chg-root .chg-file').first().waitFor({ timeout: 20000 });
     return page;
   };
 
@@ -303,12 +303,112 @@ try {
   assert.equal(await page.locator('.chg-file[data-path="web/Toolbar.tsx"] .cm-mergeViewEditor').first().locator('.cm-gutters').evaluate((el) => getComputedStyle(el).visibility), 'hidden', 'the empty old side of a new file shows no numbered line');
   await page.locator('.chg-seg-btn[data-mode="unified"]').click(); await settle(500);
 
+  // ── fork.20: List / Tree with the real styles and real focus ──
+  const live = '.chg-root:not(.pinned)';
+  await page.locator(`${live} .chg-view-seg [data-view="tree"]`).click();
+  await page.locator(`${live} .chg-dir-row`).first().waitFor();
+  assert.equal(await page.evaluate(() => localStorage.getItem('clideck.changesFileTree')), '1', 'Tree is remembered');
+  const indent = await page.evaluate((sel) => {
+    const rows = [...document.querySelectorAll(`${sel} .chg-rows > .chg-row`)];
+    const at = (depth) => rows.find((r) => r.style.getPropertyValue('--chg-depth') === depth);
+    const pad = (el) => el && parseFloat(getComputedStyle(el).paddingLeft);
+    const nested = at('1');
+    return { top: pad(at('0')), nested: pad(nested), name: nested && nested.querySelector('.chg-name b').textContent, title: nested && nested.title };
+  }, live);
+  assert.ok(indent.nested >= indent.top + 10 && !indent.name.includes('/') && indent.title.endsWith('/' + indent.name), 'a nested row is indented and names the file only, the path in its tooltip ' + JSON.stringify(indent));
+  const firstDir = page.locator(`${live} .chg-dir-row`).first();
+  const dirPath = await firstDir.getAttribute('data-dir');
+  await firstDir.locator('.chg-dir-btn').focus();
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(([sel, d]) => [...document.querySelectorAll(`${sel} .chg-dir-row`)].some((r) => r.dataset.dir === d && r.dataset.collapsed === '1'), [live, dirPath]);
+  assert.equal(await page.evaluate((d) => { const a = document.activeElement; return !!a && a.classList.contains('chg-dir-btn') && a.closest('.chg-dir-row').dataset.dir === d && a.getAttribute('aria-expanded') === 'false'; }, dirPath), true, 'Enter closes the folder and the focus stays on its button');
+  assert.equal(await page.locator(`${live} .chg-row[data-path^="${dirPath}/"]`).count(), 0, 'the closed folder hides its files');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(([sel, d]) => [...document.querySelectorAll(`${sel} .chg-dir-row`)].some((r) => r.dataset.dir === d && r.dataset.collapsed === '0'), [live, dirPath]);
+  await page.locator(`${live} .chg-view-seg [data-view="list"]`).click();
+  await page.waitForFunction((sel) => !document.querySelector(`${sel} .chg-dir-row`), live);
+
+  // ── fork.20: `clideck changes` (the real CLI, POST /api/changes/open) opens a pinned tab in this page ──
+  const { execFile } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const bin = fileURLToPath(new URL('../bin/clideck.js', import.meta.url));
+  const cli = (args) => new Promise((resolve) => execFile(process.execPath, [bin, 'changes', ...args], { cwd: join(repo, 'src'), env: { PATH: process.env.PATH, HOME: dir, CLIDECK_URL: httpUrl, CLIDECK_SESSION_ID: session.id } },
+    (error, stdout, stderr) => resolve({ code: error ? error.code : 0, stdout, stderr })));
+  await page.locator(`${live} .chg-scroll`).click({ position: { x: 5, y: 5 } });   // the reader is in the live view
+  const storedBefore = await page.evaluate(() => JSON.stringify(Object.keys(localStorage).sort().filter((k) => !k.startsWith('clideck.groups')).map((k) => [k, localStorage.getItem(k)])));
+  const opened = await cli(['--range', 'main...HEAD', '--file', '../README.md', '--split']);
+  assert.equal(opened.code, 0, 'the CLI succeeds: ' + opened.stderr);
+  assert.match(opened.stdout, /Opened main\.\.\.HEAD .* of repo in the Changes view\./);
+  await page.locator('.chg-root.pinned .chg-row').first().waitFor({ timeout: 20000 });
+  assert.deepEqual((await page.locator('.chg-root.pinned .chg-row').evaluateAll((rows) => rows.map((r) => r.dataset.path))).sort(), ['README.md', 'config/app.yaml'], 'the pinned tab lists the range');
+  assert.match(await page.locator('.chg-root.pinned .chg-pin').innerText(), /repo[\s\S]*main\.\.\.HEAD/, 'the header pill names the repository and the range');
+  assert.equal(await page.locator('.chg-root.pinned .chg-scope-seg').isVisible(), false, 'no scope control on the pinned tab');
+  assert.equal(await page.locator('.chg-root.pinned .chg-repo-btn').isVisible(), false, 'no repository control on the pinned tab');
+  await page.locator('.chg-root.pinned .chg-file[data-path="README.md"] .cm-line').first().waitFor({ timeout: 15000 });
+  assert.equal(await page.locator('.chg-group-strip, .cd-group-strip').count() >= 2, true, '--split put the new pinned tab beside the terminal');
+  assert.equal(await page.locator(live).isVisible(), true, 'the live tab is still on screen');
+  // two narrow views side by side: a closed file drawer stays inside its own view
+  const leak = await page.evaluate(() => {
+    const r = document.querySelector('.chg-root.pinned').getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left - 30, r.top + r.height / 2);
+    return { narrow: document.querySelector('.chg-root.pinned').classList.contains('narrow'), inPinned: !!hit && !!hit.closest('.chg-root.pinned') };
+  });
+  assert.equal(leak.inPinned, false, 'the pinned view\'s closed drawer does not cover its neighbour ' + JSON.stringify(leak));
+  assert.equal(await page.evaluate((sel) => !!document.activeElement && !!document.activeElement.closest(sel), live), true, 'the keyboard stayed in the live view');
+  const storedAfter = await page.evaluate(() => JSON.stringify(Object.keys(localStorage).sort().filter((k) => !k.startsWith('clideck.groups')).map((k) => [k, localStorage.getItem(k)])));
+  assert.equal(storedAfter, storedBefore, 'opening for the agent wrote no preference');
+  // a pinned diff does not change when the worktree does
+  const pinnedRows = await page.locator('.chg-root.pinned .chg-row').count();
+  writeFileSync(join(repo, 'README.md'), readFileSync(join(repo, 'README.md'), 'utf8') + '\nworktree only\n');
+  await settle(4000);
+  assert.equal(await page.locator('.chg-root.pinned .chg-row').count(), pinnedRows, 'the pinned tab does not follow the worktree');
+  assert.doesNotMatch(await page.locator('.chg-root.pinned .chg-file[data-path="README.md"]').innerText(), /worktree only/);
+  // the engine refuses what a page could send
+  const forged = await page.evaluate(async (id) => (await fetch('/api/changes/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: id, commit: 'HEAD' }) })).status, session.id);
+  assert.equal(forged, 403, 'a page cannot open the Changes view through the CLI route');
+  page.writes = page.writes.filter((w) => !w.startsWith('POST ') || !w.includes('/api/changes/open'));   // the forged one above, refused
+
   assert.deepEqual(page.errors, [], 'no page errors'); assert.deepEqual(page.csp, [], 'no CSP problems'); assert.deepEqual(page.writes, [], 'no write request');
+
+  // ── repositories: a session in a folder that holds two repositories gets a chooser, a pick, a switch and a restore ──
+  const multi = join(dir, 'multi'); mkdirSync(multi);
+  for (const name of ['alpha', 'beta']) { const r = join(multi, name); mkdirSync(r); sh(r, 'init', '-q', '-b', 'main'); sh(r, 'config', 'user.name', 'T'); sh(r, 'config', 'user.email', 't@e.invalid'); writeFileSync(join(r, `${name}.txt`), 'one\ntwo\n'); sh(r, 'add', '.'); sh(r, 'commit', '-qm', 'init'); writeFileSync(join(r, `${name}.txt`), `one\n${name} changed\n`); }
+  sh(join(multi, 'beta'), 'branch', 'feature/beta');
+  const second = server.startSession({ provider: { id: 'shell', supportsAsk: false, statusFromActivity: true, activityIdleMs: 30,
+    createLaunch: () => ({ command: process.execPath, args: ['-e', fixture] }) }, cwd: multi, name: 'Two repos', cols: 80, rows: 24, port: server.port }, true);
+  const rcontext = await browser.newContext({ viewport: { width: 1500, height: 850 } });
+  const rpage = await open(rcontext, false, second);
+  assert.equal(await rpage.locator('.chg-root .chg-empty .chg-repo-row').count(), 2, 'a folder that is not a repository offers its two repositories');
+  assert.match(await rpage.locator('.chg-root .chg-empty').innerText(), /not a Git repository/);
+  await rpage.locator('.chg-repos-filter').fill('bet');
+  assert.equal(await rpage.locator('.chg-root .chg-empty .chg-repo-row').count(), 1, 'the filter narrows the list');
+  await rpage.locator('.chg-root .chg-empty .chg-repo-row').click();
+  await rpage.locator('.chg-root .chg-file[data-path="beta.txt"] .cm-line').first().waitFor({ timeout: 20000 });
+  assert.equal(await rpage.locator('.chg-repo-text').innerText(), 'beta', 'the button names the repository');
+  assert.equal(await rpage.locator('.chg-root .chg-row').count(), 1);
+  await rpage.locator('.chg-repo-btn').click();
+  await rpage.locator('.chg-repos.pop .chg-repo-row').first().waitFor();
+  assert.equal(await rpage.locator('.chg-repos.pop .chg-repo-row.current').count(), 1, 'the popover marks the current repository');
+  await rpage.keyboard.press('Escape');
+  assert.equal(await rpage.locator('.chg-repos.pop').isVisible(), false, 'Escape closes the popover');
+  assert.equal(await rpage.evaluate(() => document.activeElement && document.activeElement.classList.contains('chg-repo-btn')), true, 'focus returns to the button');
+  await rpage.locator('.chg-repo-btn').click();
+  await rpage.locator('.chg-repos.pop .chg-repo-row', { hasText: 'alpha' }).click();
+  await rpage.locator('.chg-root .chg-file[data-path="alpha.txt"] .cm-line').first().waitFor({ timeout: 20000 });
+  assert.equal(await rpage.locator('.chg-root .chg-file[data-path="beta.txt"]').count(), 0, 'the other repository\'s sections are gone');
+  await rpage.reload(); await rpage.locator('#conn-text').filter({ hasText: 'live' }).waitFor({ state: 'attached' });
+  await rpage.locator(`.row[data-id="${second.id}"]`).click();
+  await rpage.waitForFunction(() => document.querySelector('.xterm-screen'));
+  await rpage.locator('#plugin-actions').click(); await rpage.getByText('Git changes').first().click();
+  await rpage.locator('.chg-root .chg-file[data-path="alpha.txt"]').waitFor({ timeout: 20000 });
+  assert.equal(await rpage.locator('.chg-repo-text').innerText(), 'alpha', 'the pick is restored after a reload');
+  assert.deepEqual(rpage.errors, [], 'no page errors'); assert.deepEqual(rpage.writes, [], 'no write request');
+  await rcontext.close();
   await context.close();
 
   // ── phone ──
   const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, ...(browserType === chromium ? { isMobile: true } : {}) });
-  await phone.addInitScript(() => { try { localStorage.setItem('clideck.changesMode', 'split'); } catch {} });
+  await phone.addInitScript(() => { try { localStorage.setItem('clideck.changesMode', 'split'); localStorage.setItem('clideck.changesFileTree', '1'); } catch {} });
   const small = await open(phone, true);
   await small.locator('.chg-cm .cm-line').first().waitFor({ timeout: 20000 });
   assert.equal(await small.locator('.chg-mode-seg').isVisible(), false, 'no layout toggle on a phone');
@@ -319,6 +419,11 @@ try {
   await small.locator('.chg-files-btn').evaluate((el) => el.click());
   await small.waitForFunction(() => document.querySelector('.chg-list').getBoundingClientRect().left >= 0);
   assert.equal(await small.locator('.chg-list').evaluate((el) => el.getBoundingClientRect().left >= 0), true, 'the drawer opens');
+  const fingers = await small.evaluate(() => [...document.querySelectorAll('.chg-rows > .chg-dir-row, .chg-rows > .chg-row')].map((r) => ({ dir: r.classList.contains('chg-dir-row'), h: Math.round(r.getBoundingClientRect().height) })));
+  assert.ok(fingers.some((r) => r.dir) && fingers.every((r) => r.h >= 44), 'in the drawer, folder and file rows of the tree are 44 px: ' + JSON.stringify(fingers.slice(0, 6)));
+  assert.equal(await small.locator('.chg-list .chg-view-seg').isVisible(), true, 'the drawer offers List / Tree');
+  const segHeights = await small.evaluate(() => [...document.querySelectorAll('.chg-list .chg-view-seg .chg-seg-btn')].map((b) => Math.round(b.getBoundingClientRect().height)));
+  assert.ok(segHeights.length === 2 && segHeights.every((h) => h >= 44), 'List / Tree are finger-sized like the rows: ' + JSON.stringify(segHeights));
   await small.locator('.chg-row', { hasText: 'schema.sql' }).evaluate((el) => el.click());
   await small.waitForFunction(() => document.querySelector('.chg-list').getBoundingClientRect().right <= 1);
   assert.equal(await small.locator('.chg-list').evaluate((el) => el.getBoundingClientRect().right <= 1), true, 'choosing a file closes the drawer');
@@ -331,6 +436,14 @@ try {
   assert.equal(bar.rows, 1, 'the phone toolbar is a single row (' + JSON.stringify(bar) + ')');
   assert.ok(bar.height <= 60, 'the toolbar is no taller than one row (' + bar.height + ')');
   assert.ok(bar.controls.every((c) => c.h >= 40 && c.w >= 40), 'every toolbar control is at least 40 px: ' + JSON.stringify(bar.controls));
+  // the repository chooser is a full-width sheet with finger-sized rows, and focus comes back
+  await small.locator('.chg-repo-btn').evaluate((el) => el.click());
+  await small.locator('.chg-repos.pop .chg-repo-row').first().waitFor();
+  const sheet = await small.evaluate(() => { const s = document.querySelector('.chg-repos.pop').getBoundingClientRect(), r = document.querySelector('.chg-root').getBoundingClientRect(), row = document.querySelector('.chg-repos.pop .chg-repo-row').getBoundingClientRect(); return { full: s.width >= r.width - 1, row: row.height, inert: document.querySelector('.chg-bar').inert }; });
+  assert.deepEqual([sheet.full, sheet.row >= 44, sheet.inert], [true, true, true], 'the phone sheet is full width, 44 px rows, with the bar inert: ' + JSON.stringify(sheet));
+  await small.locator('.chg-repos-close').evaluate((el) => el.click());
+  assert.equal(await small.locator('.chg-repos.pop').isVisible(), false, 'Close dismisses the sheet');
+  assert.equal(await small.evaluate(() => document.activeElement && document.activeElement.classList.contains('chg-repo-btn') && !document.querySelector('.chg-bar').inert), true, 'focus returns to the button and the bar is live again');
   assert.equal(await small.locator('.chg-cm .cm-content[contenteditable="true"]').count(), 0, 'the diff text is not editable on a phone');
   await small.locator('.chg-cm .cm-line').nth(2).tap(); await settle(300);
   assert.equal(await small.evaluate(() => { const a = document.activeElement; return !!a && (a.isContentEditable || a.tagName === 'TEXTAREA' || (a.tagName === 'INPUT' && a.type !== 'button')); }), false, 'tapping code focuses nothing that raises a keyboard');

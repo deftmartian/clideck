@@ -7,22 +7,23 @@
 // off, and the module offers no way to edit a document.
 import { EditorState, Compartment, ChangeSet, RangeSetBuilder } from "@codemirror/state";
 import { EditorView, ViewPlugin, Decoration, lineNumbers, drawSelection, highlightSpecialChars } from "@codemirror/view";
-import { LanguageDescription, syntaxHighlighting } from "@codemirror/language";
+import { syntaxHighlighting } from "@codemirror/language";
 import { MergeView, unifiedMergeView, getChunks, getOriginalDoc, originalDocChangeEffect } from "@codemirror/merge";
 import { highlightTree } from "@lezer/highlight";
 import { StyleModule } from "style-mod";
-import { languages } from "./code-languages.js";
+import { resolveLanguage, usesYaml } from "./code-languages.js";
 import { yamlConstants } from "./code-yaml.js";
 import { codeHighlight, codeTheme } from "./code-highlight.js";
 
 // Cheap and synchronous: filename metadata only, no language pack is fetched.
-export function matchLanguage(name) {
-  const description = LanguageDescription.matchFilename(languages, String(name || ""));
+export function matchLanguage(name, hints) {
+  const description = resolveLanguage(name, hints);
   return description ? description.name : null;
 }
 
-const loadSupport = async (name) => {
-  const description = LanguageDescription.matchFilename(languages, String(name || ""));
+// `text` is only for whole files (a first-line sniff); a diff hunk has no first line, so snippets pass none.
+const loadSupport = async (name, text) => {
+  const description = resolveLanguage(name, { path: name, text });
   if (!description) return null;
   try { return { description, support: await description.load() }; } catch { return null; }
 };
@@ -83,13 +84,13 @@ const EMPTY_SIDE = EditorView.editorAttributes.of({ class: "chg-empty-doc" });
 //   mode      "unified" | "split"
 //   onHeight  called when the content height may have changed (a collapsed region was expanded)
 export async function openDiff({ parent, name, oldText, newText, mode = "unified", wrap = false, onHeight }) {
-  const loaded = await loadSupport(name);
+  const loaded = await loadSupport(name, newText || oldText);
   const wrapping = new Compartment();
   let wrapOn = !!wrap, current = { old: oldText, new: newText }, view = null, unified = null, split = null, kind = null;
   const common = () => [
     lineNumbers({ formatNumber: lastEmptyLine }), highlightSpecialChars(), drawSelection(), EditorState.readOnly.of(true), EditorView.editable.of(false),
     syntaxHighlighting(codeHighlight), codeTheme, PHRASES,
-    ...(loaded ? [loaded.support, ...(loaded.description.name === "YAML" ? [yamlConstants] : [])] : []),
+    ...(loaded ? [loaded.support, ...(usesYaml(loaded.description) ? [yamlConstants] : [])] : []),
     wrapping.of(wrapOn ? EditorView.lineWrapping : []),
     EditorView.contentAttributes.of({ "aria-label": String(name || "Changes"), "aria-readonly": "true" }),
     pureLines,

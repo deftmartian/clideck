@@ -39,7 +39,7 @@ function safeJson(value) {
 }
 // Fork preferences that are plain flags or short enums, each checked below. Per-session tab-group layouts are
 // not here on purpose: they name documents, and documents are not restored.
-const FLAG_PREFS = ['clideck.codeWrap', 'clideck.changesWrap', 'clideck.filesDock.hidden'];
+const FLAG_PREFS = ['clideck.codeWrap', 'clideck.changesWrap', 'clideck.changesFileTree', 'clideck.filesDock.hidden'];
 // The Trim & Copy chord: empty means cleared; otherwise the shape the shortcut recorder can produce (the client's
 // isValidChord): a function key, or a key with Ctrl or Alt.
 function validChord(combo) {

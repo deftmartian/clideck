@@ -88,6 +88,8 @@ async function handle(server, req, res, pathname, { sendJson, readJson }) {
     await handleFileDownload(server, req, res, sendJson);
     return true;
   }
+  if (req.method === 'GET' && pathname === '/api/files/search') { await require('./file-search').handle(server, req, res, { sendJson }); return true; }
+  if (req.method === 'POST' && pathname === '/api/files/git') { await require('./git-context').handle(server, req, res, { sendJson, readJson }); return true; }
   if (pathname.startsWith('/api/changes/') && await require('./changes').handle(server, req, res, pathname, { sendJson, readJson })) return true;
   if (pathname.startsWith('/api/content/') && await require('./content-edit').handle(server, req, res, pathname, { sendJson, readJson })) return true;
   if (req.method === 'POST' && pathname === '/api/files') {

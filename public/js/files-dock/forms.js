@@ -53,6 +53,7 @@ export function openRowContextMenu(dock, state, event, path, actions) {
     { label: isDir ? 'New folder here' : 'New folder beside it', onSelect: later(() => actions.create(state, 'directory')) },
     { label: 'Upload here…', onSelect: later(() => dock.upload.click()) },
   );
+  if (row && isDir) items.push({ label: 'Search in this folder', onSelect: later(() => actions.searchIn(state, path)) });
   if (row) {
     items.push({ separator: true });
     if (!isDir) items.push({ label: 'Download', onSelect: later(() => actions.download(state, path)) });

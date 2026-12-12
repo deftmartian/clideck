@@ -1,14 +1,27 @@
 'use strict';
 // Fork: the read-only Changes view's server half (public/js/fork-changes-view.js).
 //
-//   GET /api/changes/info?sessionId=&wt=                     -> worktrees, bases, default scope
-//   GET /api/changes/summary?sessionId=&wt=&scope=&base=     -> the complete changed-file list with counts
-//   GET /api/changes/file?sessionId=&wt=&scope=&base=&path=  -> one file's two sides (or its patch / a card)
+//   GET /api/changes/repos?sessionId=&from=&fresh=                    -> repositories to choose from (src/fork/repo-discovery.js)
+//   GET /api/changes/info?sessionId=&repo=&wt=                        -> worktrees, bases, default scope
+//   GET /api/changes/summary?sessionId=&repo=&wt=&scope=&base=        -> the complete changed-file list with counts
+//   GET /api/changes/file?sessionId=&repo=&wt=&scope=&base=&path=     -> one file's two sides (or its patch / a card)
+//   ...&scope=pinned&from=<oid>&to=<oid> on summary / file            -> a fixed commit or range (no worktree, no status)
+//   POST /api/changes/open  (CLI only: `clideck changes`)              -> resolve a scope / commit / range, broadcast changes.open
+//
+// Pinned diffs: the browser sends only full hex object ids (40 or 64), each checked again with
+// `rev-parse --verify --quiet <oid>^{commit}` (or equal to the empty tree of that hash length) before `git diff`
+// sees it. Symbolic revisions (`HEAD~2`, `main...feature`) are resolved only by POST /open, whose caller is the CLI:
+// it must be loopback, carry no Origin and no Sec-Fetch-Site (so no page, not even this app's own, can reach it),
+// send JSON, name a live session, and its revisions pass an allowlist before `rev-parse` sees them.
 //
 // Nothing here writes: every git call is read-only and goes through the Git Changes plugin's hardened
 // runner (plugins/git-diff/git.js: allowlisted environment, BASE_ARGS, the folder's filter drivers switched
 // off by name, --ignore-submodules=dirty). The browser never names a free path or revision:
-//   - sessionId must be a known session; it fixes the repository (its cwd's top level);
+//   - sessionId must be a known session; it fixes the repository (its cwd's top level), unless `repo` picks another;
+//   - `repo` is an opaque id from this module's own `repos` answer for that session (a scan of folders below the
+//     session folder, or of a folder chosen with `from`); `from` is the only free path in the whole API and is only
+//     listed (readdir, lstat, a few bytes of HEAD), never handed to git. A repository's folder is lstat'ed for its
+//     `.git` again before git runs in it, and the filter-driver probe covers every selected tree as before;
 //   - `wt` is an opaque id from this module's own `git worktree list` of that repository;
 //   - `base` is a ref name that must appear in this repository's own branch list, and is resolved to a
 //     merge-base commit id before it reaches git;
@@ -22,14 +35,35 @@
 const crypto = require('crypto');
 const { promises: fsp, constants } = require('fs');
 const { spawn } = require('child_process');
-const { join, sep, isAbsolute, dirname, basename } = require('path');
+const { join, sep, isAbsolute, dirname, basename, relative } = require('path');
 const git = require('../../plugins/git-diff/git');
 const { requireLocal } = require('./request-guard');
+const { pathValue } = require('../files');
+const { discover, LIMITS: DISCOVERY_LIMITS } = require('./repo-discovery');
+const { resolveLiveCaller } = require('../session-agents');
+const { showOwner } = require('./side-shells');
+const DISCOVERY_GRACE_MS = 2000;
 
 const LISTING_REUSE_MS = 2000;   // how long a file request may reuse the listing a summary just made
+const PINNED_REUSE_MS = 5 * 60 * 1000;   // a pinned listing names object ids only: it cannot go stale
+// The live scopes the browser may ask for. `pinned` (a fixed commit or range) is separate on purpose: it is not a
+// scope of the worktree, and every predicate below names the scopes that read the worktree rather than the one
+// that does not, so a new scope can never inherit worktree reads by accident.
 const SCOPES = ['uncommitted', 'staged', 'unstaged', 'branch'];
+const WORKTREE_SCOPES = new Set(['uncommitted', 'unstaged', 'branch']);   // the new side is the worktree
 const ZERO_OID = /^0+$/;
 const OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+const HEX_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+// The empty tree of each object format (`git hash-object -t tree /dev/null` under sha1 / sha256): a root commit's
+// "parent". Picked by the length of the commit id it pairs with, so a SHA-256 repository never gets the SHA-1 one.
+const EMPTY_TREES = { 40: git.EMPTY_TREE, 64: '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321' };
+const emptyTreeFor = (oid) => EMPTY_TREES[String(oid).length] || '';
+// git's own time limit, as people read it ("15 s"): messages follow plugins/git-diff/git.js rather than repeat it.
+const gitSeconds = () => Math.round(git.GIT_TIMEOUT / 1000) + ' s';
+const MAX_OPEN_BYTES = 4096;
+const OPEN_KEYS = new Set(['sessionId', 'cwd', 'repo', 'scope', 'base', 'commit', 'range', 'file', 'split']);
+const RANGE = /^(.+?)(\.{2,3})(.+)$/;
+const MAX_LABEL = 80;
 // Same numbers as LIMITS / heavyReason in public/js/fork-code-view.js (a test keeps them equal).
 const LIMITS = { chars: 5 * 1024 * 1024, line: 10000 };
 const MAX_TEXT_BYTES = LIMITS.chars;             // either side over this: a card, no body
@@ -42,12 +76,16 @@ const SNIFF = 8000;
 const MAX_UNTRACKED = 2000;                      // untracked files listed (the plugin's cap): a repository with an un-ignored node_modules must still open
 const MAX_RUNNING = 6;
 const CONTEXT_TTL_MS = 5000;
+const REPOS_TTL_MS = 30000;
+const MAX_REPO_IDS = 400, MAX_REPO_SESSIONS = 64;
+const REPO_ID = /^[0-9a-f]{16}$/;
 
 class ChangesError extends Error {
   constructor(code, message, status = 400) { super(message); this.code = code; this.status = status; }
 }
 
 const hash = (...parts) => crypto.createHash('sha1').update(parts.join('\0')).digest('hex').slice(0, 16);
+const repoIdOf = (real) => hash('repo', real);
 
 // ── parsers (pure; exported for the tests) ─────────────────────────────────────────────────────────────
 // `git status --porcelain=v2 -z`: "1 XY sub mH mI mW hH hI path", "2 XY sub mH mI mW hH hI Xscore path" + NUL +
@@ -105,7 +143,9 @@ function parseRaw(out) {
 const BADGE = { M: 'M', A: 'A', D: 'D', R: 'R', C: 'C', T: 'T', U: 'U' };
 
 // ── git plumbing ───────────────────────────────────────────────────────────────────────────────────────
-function diffSpec(scope, baseSha, committed) {
+// `pinned` ({ from, to }, verified object ids) is the whole spec of a pinned diff: two trees, no worktree, no index.
+function diffSpec(scope, baseSha, committed, pinned) {
+  if (scope === 'pinned') return pinned && pinned.from && pinned.to ? [pinned.from, pinned.to] : null;
   const tree = committed ? 'HEAD' : git.EMPTY_TREE;
   if (scope === 'staged') return ['--cached', tree];
   if (scope === 'unstaged') return [];
@@ -113,6 +153,8 @@ function diffSpec(scope, baseSha, committed) {
   return [tree];
 }
 const DIFF_FLAGS = ['--no-color', '--no-ext-diff', '--no-textconv', git.SUBMODULE_ARG, '--find-renames'];
+const NO_RENAME_FLAGS = DIFF_FLAGS.map((flag) => (flag === '--find-renames' ? '--no-renames' : flag));
+const listKey = (ctx, p) => [ctx.root, p.scope, p.base || '', p.from || '', p.to || ''].join('\0');
 
 // `cat-file --batch[-check]` with object ids on stdin. Specs are validated object ids, so nothing a path or
 // a ref name says reaches stdin. Returns Map(oid -> { missing } | { size } | { size, data }).
@@ -240,8 +282,11 @@ function countLines(data) {
 
 // ── the service ────────────────────────────────────────────────────────────────────────────────────────
 class Changes {
-  constructor(server) {
+  constructor(server, options = {}) {
     this.server = server;
+    this.discovery = options.discovery || {};   // test seam: limits for repo-discovery
+    this.repoLists = new Map();  // session id + from -> { at, value }: the chooser's list (30 s)
+    this.repoIds = new Map();    // session id -> Map(repo id -> real path): what this session may name
     this.contexts = new Map();   // cwd -> { at, value }: the worktree list and filter drivers change rarely
     this.inflight = new Map();
     this.listings = new Map();
@@ -267,13 +312,110 @@ class Changes {
     return entry;
   }
 
-  // The repository the session is in, its worktrees (each with an opaque id) and the selected one.
-  async context(entry, wantedId) {
-    const cacheKey = entry.cwd;
+  // The folder git runs in: the session folder, or a repository this session's own `repos` answer listed.
+  async anchor(entry, repoId) {
+    if (!repoId) return entry.cwd;
+    const path = REPO_ID.test(repoId) ? this.repoIds.get(entry.id)?.get(repoId) : null;
+    if (!path) throw new ChangesError('bad_repo', 'Choose a repository from the list.', 400);
+    let info;
+    try { info = await fsp.lstat(join(path, '.git')); } catch { info = null; }
+    // As in discovery: a `.git` directory or `gitdir:` file, never a link, socket or other special file.
+    if (!info || (!info.isDirectory() && !info.isFile())) throw new ChangesError('not_a_repo', 'That folder is no longer a Git repository.', 409);
+    return path;
+  }
+
+  rememberRepos(entry, list) {
+    let ids = this.repoIds.get(entry.id);
+    if (!ids) {
+      ids = new Map(); this.repoIds.set(entry.id, ids);
+      if (this.repoIds.size > MAX_REPO_SESSIONS) this.repoIds.delete(this.repoIds.keys().next().value);
+    }
+    for (const repo of list) {
+      ids.delete(repo.id); ids.set(repo.id, repo.path);   // re-insert: the oldest ids fall out first
+      if (ids.size > MAX_REPO_IDS) ids.delete(ids.keys().next().value);
+    }
+  }
+
+  // The live folder of the session's process (Linux /proc), else the folder a plain shell last reported.
+  // A deadline shared by every call of one /repos request: the walk's budget plus a grace period.
+  // Reaching it also aborts `signal`, so the discovery the request gave up on stops instead of running on unseen.
+  ceiling() {
+    const at = Date.now() + (this.discovery.budgetMs ?? DISCOVERY_LIMITS.budgetMs) + (this.discovery.graceMs ?? DISCOVERY_GRACE_MS);
+    const controller = new AbortController();
+    return {
+      signal: controller.signal,
+      bound(promise) {
+        let timer;
+        return Promise.race([promise, new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new ChangesError('slow_disk', 'Looking for repositories took too long: a folder may be on a disk or mount that is not answering.', 503));
+          }, Math.max(0, at - Date.now()));
+          timer.unref?.();
+        })]).finally(() => clearTimeout(timer));
+      },
+    };
+  }
+
+  async liveFolder(entry) {
+    const pid = this.server.sessions?.get?.(entry.id)?.terminal?.pid;
+    if (pid && process.platform === 'linux') {
+      try { return await fsp.readlink(`/proc/${pid}/cwd`); } catch {}
+    }
+    return entry.shellCwd || null;
+  }
+
+  // Repositories to choose from. `from` (an absolute path) only picks where to scan; nothing here runs git.
+  async repos(query) {
+    const entry = this.session(query.get('sessionId'));
+    const rawFrom = query.get('from') || '';
+    let from = '';
+    if (rawFrom) {
+      try { from = pathValue(rawFrom); } catch { throw new ChangesError('bad_from', 'Choose an absolute folder path.', 400); }
+    }
+    const scanFrom = from || entry.cwd;
+    // Every filesystem call on this route can meet a mount that stopped answering (NFS, sshfs, autofs): all of it,
+    // the folder check included, runs under one ceiling that frees the request's slot and says why.
+    const ceiling = this.ceiling();
+    let root = null;
+    try {
+      root = await ceiling.bound(fsp.realpath(scanFrom));
+      if (!(await ceiling.bound(fsp.stat(root))).isDirectory()) root = null;
+    } catch (error) { if (error.code === 'slow_disk') throw error; root = null; }
+    if (from && !root) throw new ChangesError('bad_from', 'That folder is not available.', 400);
+    const key = [entry.id, entry.cwd, rawFrom].join('\0');
+    const cached = this.repoLists.get(key);
+    if (cached && query.get('fresh') !== '1' && Date.now() - cached.at <= REPOS_TTL_MS) {
+      this.rememberRepos(entry, cached.value.repos);
+      return cached.value;
+    }
+    return this.run('repos|' + key, async () => {
+      // The walk ends at its own budget; a call outside it (the session's or live folder's repository, a sibling, an
+      // ancestor) is held to the same ceiling.
+      const found = await ceiling.bound((async () => discover({ root, home: entry.cwd, live: await this.liveFolder(entry), siblings: !from, limits: this.discovery, signal: ceiling.signal }))());
+      const idOf = (path) => (path ? repoIdOf(path) : null);
+      const repos = found.repos.map((repo) => ({
+        id: idOf(repo.path), path: repo.path, name: basename(repo.path) || repo.path,
+        rel: root ? relative(root, repo.path) || '.' : repo.path,
+        kind: repo.kind, branch: repo.branch, active: repo.active, where: repo.where,
+      }));
+      const value = { ok: true, root: root || scanFrom, home: idOf(found.home), live: idOf(found.live), partial: found.partial, scanned: found.scanned, repos };
+      this.rememberRepos(entry, repos);
+      this.repoLists.set(key, { at: Date.now(), value });
+      if (this.repoLists.size > 64) this.repoLists.delete(this.repoLists.keys().next().value);
+      return value;
+    });
+  }
+
+  // The repository the session (or the chosen repository) is in, its worktrees (each with an opaque id) and the
+  // selected one.
+  async context(entry, wantedId, repoId = '') {
+    const anchor = await this.anchor(entry, repoId);
+    const cacheKey = anchor;
     let cached = this.contexts.get(cacheKey);
     if (!cached || Date.now() - cached.at > CONTEXT_TTL_MS) {
       const plain = git.makeGit();
-      const home = await git.resolveRepo(plain, entry.cwd);
+      const home = await git.resolveRepo(plain, anchor);
       if (!home.ok) throw new ChangesError(home.code === 'no-git' ? 'no_git' : 'not_a_repo', home.message, 409);
       const listed = (await git.listWorktrees(plain, home.repoRoot).catch(() => [{ path: home.repoRoot, branch: '', detached: false }])).slice(0, 100);
       const trees = [];
@@ -316,7 +458,27 @@ class Changes {
     return listed.stdout.split('\n').map((name) => name.trim()).filter((name) => name && !name.endsWith('/HEAD') && git.isValidRefName(name));
   }
 
-  async scopeInfo(ctx, scope, baseName) {
+  // A commit id this repository really has, as `rev-parse` prints it, or ''. Never throws for "no such commit";
+  // a git timeout is an error of its own.
+  async commitOid(ctx, rev) {
+    const out = await ctx.run(['rev-parse', '--verify', '--quiet', `${rev}^{commit}`], ctx.root);
+    if (out.timedOut) throw new ChangesError('timeout', 'Git took too long to resolve a revision.', 504);
+    const oid = out.ok ? out.stdout.trim() : '';
+    return HEX_OID.test(oid) ? oid : '';
+  }
+
+  // The browser's pinned ids, checked against this repository before any diff runs: `to` a commit, `from` a commit
+  // or the empty tree of `to`'s object format (a root commit's diff).
+  async verifyPinned(ctx, { from, to }) {
+    if (await this.commitOid(ctx, to) !== to) throw new ChangesError('bad_revision', 'That commit is not in this repository.', 404);
+    if (from !== emptyTreeFor(to) && await this.commitOid(ctx, from) !== from) throw new ChangesError('bad_revision', 'That commit is not in this repository.', 404);
+  }
+
+  async scopeInfo(ctx, scope, baseName, pinned) {
+    if (scope === 'pinned') {
+      await this.verifyPinned(ctx, pinned);
+      return { committed: true, head: pinned.to, baseSha: pinned.from, base: { sha: pinned.from, label: pinned.from.slice(0, 10), fallback: false }, pinned: { from: pinned.from, to: pinned.to } };
+    }
     const head = await ctx.run(['rev-parse', '--verify', '--quiet', 'HEAD'], ctx.root);
     const committed = head.ok && !!head.stdout.trim();
     let base = { sha: '', label: committed ? 'HEAD' : 'empty repository', fallback: false };
@@ -335,16 +497,18 @@ class Changes {
   // it (one per section, a few per refresh) reuse it, so a 4,000-file diff is listed once per refresh, not once per
   // file. A file read from a listing a moment old still reads the worktree live, and its signature then disagrees
   // with the next summary's, which the client already treats as "reload this file".
-  cachedListing(ctx, scope, baseName, maxAge) {
-    const recent = this.recentListings.get([ctx.root, scope, baseName || ''].join('\0'));
+  // `p` is { scope, base, from, to } (scopeParam). Every key below carries all four, so two commits or ranges in one
+  // worktree never share a listing.
+  cachedListing(ctx, p, maxAge) {
+    const recent = this.recentListings.get(listKey(ctx, p));
     return recent && Date.now() - recent.at <= maxAge ? recent.promise : null;
   }
 
-  list(ctx, scope, baseName) {
-    const key = [ctx.root, scope, baseName || ''].join('\0');
+  list(ctx, p) {
+    const key = listKey(ctx, p);
     let pending = this.listings.get(key);
     if (!pending) {
-      pending = this.listNow(ctx, scope, baseName).finally(() => this.listings.delete(key));
+      pending = this.listNow(ctx, p).finally(() => this.listings.delete(key));
       this.listings.set(key, pending);
       const entry = { at: Date.now(), promise: pending };
       this.recentListings.set(key, entry);
@@ -354,8 +518,10 @@ class Changes {
     return pending;
   }
 
-  async listNow(ctx, scope, baseName) {
-    const info = await this.scopeInfo(ctx, scope, baseName);
+  async listNow(ctx, p) {
+    const { scope } = p;
+    const info = await this.scopeInfo(ctx, scope, p.base, p);
+    if (scope === 'pinned') return this.listPinned(ctx, info);
     const spec = diffSpec(scope, info.baseSha, info.committed);
     const statusWith = (mode) => ctx.run(['status', '--porcelain=v2', '-z', `--untracked-files=${mode}`, git.SUBMODULE_ARG], ctx.root);
     let [raw, status] = await Promise.all([
@@ -388,9 +554,10 @@ class Changes {
     for (const record of records) {
       const mark = marks.get(record.path);
       const count = counts.get(record.path);
-      // Every scope but Staged has the worktree on its new side. (The raw record's new object id is not a reliable
-      // "differs from the worktree" signal: a renamed file reports the index blob even when the worktree has moved on.)
-      const worktreeSide = scope !== 'staged' && record.letter !== 'D';
+      // Uncommitted, Unstaged and Branch have the worktree on their new side. (The raw record's new object id is not a
+      // reliable "differs from the worktree" signal: a renamed file reports the index blob even when the worktree has
+      // moved on.)
+      const worktreeSide = WORKTREE_SCOPES.has(scope) && record.letter !== 'D';
       files.push({
         path: record.path, oldPath: record.oldPath, status: BADGE[record.letter] || 'M',
         additions: count ? count.additions : 0, deletions: count ? count.deletions : 0, binary: !!(count && count.isBinary),
@@ -405,7 +572,7 @@ class Changes {
       });
     }
     let untrackedMore = 0;
-    if (scope !== 'staged') {
+    if (WORKTREE_SCOPES.has(scope)) {
       const known = new Set(files.map((file) => file.path));
       let shown = 0;
       for (const [path, mark] of marks) {
@@ -423,8 +590,41 @@ class Changes {
     const truncated = Math.max(0, files.length - MAX_FILES);
     if (truncated) files.length = MAX_FILES;
     await this.signatures(ctx, files);
-    const untrackedDirs = scope !== 'staged' ? marks.dirs.length : 0;
-    return { ...info, scope, files, truncated, untracked: { more: untrackedMore, directories: untrackedDirs, unknown: untrackedMode === 'none' && scope !== 'staged' } };
+    const untrackedDirs = WORKTREE_SCOPES.has(scope) ? marks.dirs.length : 0;
+    return { ...info, scope, files, truncated, untracked: { more: untrackedMore, directories: untrackedDirs, unknown: untrackedMode === 'none' && WORKTREE_SCOPES.has(scope) } };
+  }
+
+  // A fixed commit or range: two trees and nothing else. No `git status`, no lstat, no worktree read: both sides come
+  // from `cat-file --batch` by object id. A partial (blobless) clone has trees but not every blob, and git.js forbids
+  // fetching them (GIT_NO_LAZY_FETCH), so --numstat may fail where --raw succeeds: the list still opens, without
+  // line counts. Rename detection reads blobs too; a raw listing that fails with it is retried without it.
+  async listPinned(ctx, info) {
+    const spec = diffSpec('pinned', '', true, info.pinned);
+    const rawWith = (flags) => ctx.run(['diff', ...flags, '-z', '--raw', '--no-abbrev', ...spec], ctx.root);
+    const timedOut = () => new ChangesError('timeout', `The range diff timed out: git took longer than ${gitSeconds()}. Try a smaller range or a single commit.`, 504);
+    let [raw, numstat] = await Promise.all([rawWith(DIFF_FLAGS), ctx.run(['diff', ...DIFF_FLAGS, '-z', '--numstat', ...spec], ctx.root)]);
+    if (!raw.ok && !raw.timedOut) raw = await rawWith(NO_RENAME_FLAGS);
+    if (!raw.ok) throw raw.timedOut ? timedOut() : new ChangesError('git_failed', 'The changes could not be read.', 500);
+    const countsKnown = numstat.ok;
+    // Why the counts are missing: a numstat that ran out of time is not a partial clone, and the notice says which.
+    const countsUnknown = countsKnown ? false : numstat.timedOut ? 'timeout' : 'partial';
+    const counts = new Map(countsKnown ? git.parseNumstat(numstat.stdout).map((entry) => [entry.path, entry]) : []);
+    const files = parseRaw(raw.stdout).map((record) => {
+      const count = counts.get(record.path);
+      return {
+        path: record.path, oldPath: record.oldPath, status: BADGE[record.letter] || 'M',
+        additions: count ? count.additions : 0, deletions: count ? count.deletions : 0, binary: !!(count && count.isBinary),
+        countsUnknown: !countsKnown || undefined,
+        oldMode: record.oldMode, newMode: record.newMode, oldOid: record.oldOid, newOid: record.newOid, score: record.score,
+        flags: { staged: false, unstaged: false, untracked: false, conflict: false, committed: true },
+        worktreeSide: false,
+      };
+    });
+    files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    const truncated = Math.max(0, files.length - MAX_FILES);
+    if (truncated) files.length = MAX_FILES;
+    await this.signatures(ctx, files);
+    return { ...info, scope: 'pinned', files, truncated, countsUnknown, untracked: { more: 0, directories: 0, unknown: false } };
   }
 
   async numstatFor(ctx, spec, raw, status) {
@@ -482,29 +682,39 @@ class Changes {
   publicFile(file) {
     return {
       path: file.path, oldPath: file.oldPath || undefined, status: file.status, additions: file.additions, deletions: file.deletions,
-      binary: file.binary || undefined, large: file.large || undefined, flags: file.flags, sig: file.sig,
+      binary: file.binary || undefined, large: file.large || undefined, countsUnknown: file.countsUnknown || undefined, flags: file.flags, sig: file.sig,
       mode: file.oldMode !== file.newMode && !ZERO_OID.test(file.oldMode) && !ZERO_OID.test(file.newMode) ? [file.oldMode, file.newMode] : undefined,
       symlink: file.newMode === '120000' || file.oldMode === '120000' || undefined,
       submodule: file.newMode === '160000' || file.oldMode === '160000' || undefined,
     };
   }
 
+  // -> { scope, base, from, to }. A pinned diff is named by two full hex object ids of one length and nothing else;
+  // they are checked against the repository (verifyPinned) before git diffs them.
   scopeParam(query) {
     const scope = query.get('scope') || 'uncommitted';
+    if (scope === 'pinned') {
+      const from = query.get('from') || '', to = query.get('to') || '';
+      if (!HEX_OID.test(from) || !HEX_OID.test(to) || from.length !== to.length) throw new ChangesError('bad_revision', 'A pinned diff needs two full commit ids.', 400);
+      if (query.get('base')) throw new ChangesError('bad_base', 'A pinned diff has no base.', 400);
+      return { scope, base: '', from, to };
+    }
     if (!SCOPES.includes(scope)) throw new ChangesError('bad_scope', 'Invalid scope.', 400);
     const base = query.get('base') || '';
     if (base && (base.length > 200 || !git.isValidRefName(base))) throw new ChangesError('bad_base', 'Invalid base.', 400);
-    return { scope, base };
+    return { scope, base, from: '', to: '' };
   }
 
   async info(query) {
     const entry = this.session(query.get('sessionId'));
-    return this.run('info|' + entry.id + '|' + (query.get('wt') || ''), async () => {
-      const ctx = await this.context(entry, query.get('wt') || '');
+    const repoId = query.get('repo') || '';
+    return this.run('info|' + entry.id + '|' + repoId + '|' + (query.get('wt') || ''), async () => {
+      const ctx = await this.context(entry, query.get('wt') || '', repoId);
       const worker = !!entry.workerWorktree && await fsp.realpath(entry.workerWorktree).then((real) => real === ctx.selected.real, () => false);
       const isWorker = worker || /^clideck\/worker-/.test(ctx.selected.branch || '');
       return {
         ok: true, repoKey: ctx.repoKey, root: ctx.root, branch: ctx.branch, selected: ctx.selected.id,
+        repo: { id: repoIdOf(ctx.homeReal), path: ctx.homeReal, name: basename(ctx.homeReal) },
         worktrees: ctx.trees.map((tree) => ({ id: tree.id, path: tree.real, name: basename(tree.real), branch: tree.branch, detached: tree.detached, main: tree.real === ctx.trees[0].real, home: tree.real === ctx.homeReal })),
         defaultScope: isWorker ? 'branch' : 'uncommitted', bases: await this.bases(ctx),
       };
@@ -513,17 +723,22 @@ class Changes {
 
   async summary(query) {
     const entry = this.session(query.get('sessionId'));
-    const { scope, base } = this.scopeParam(query);
-    return this.run(['summary', entry.id, query.get('wt'), scope, base].join('|'), async () => {
-      const ctx = await this.context(entry, query.get('wt') || '');
-      const listing = await this.list(ctx, scope, base);
+    const p = this.scopeParam(query);
+    const repoId = query.get('repo') || '';
+    return this.run(['summary', entry.id, repoId, query.get('wt'), p.scope, p.base, p.from, p.to].join('|'), async () => {
+      const ctx = await this.context(entry, query.get('wt') || '', repoId);
+      const listing = await this.list(ctx, p);
       const files = listing.files.map((file) => this.publicFile(file));
       const additions = files.reduce((sum, file) => sum + file.additions, 0), deletions = files.reduce((sum, file) => sum + file.deletions, 0);
       return {
-        ok: true, scope, branch: ctx.branch, head: listing.head, base: listing.base, files, truncated: listing.truncated,
+        ok: true, scope: p.scope, branch: ctx.branch, head: listing.head, base: listing.base, files, truncated: listing.truncated,
         untracked: listing.untracked,
+        ...(listing.pinned && { pinned: listing.pinned }),
+        ...(listing.countsUnknown && { countsUnknown: true, countsReason: listing.countsUnknown === 'timeout' ? 'timeout' : 'partial', ...(listing.countsUnknown === 'timeout' && { timeoutSeconds: Math.round(git.GIT_TIMEOUT / 1000) }) }),
         totals: { files: files.length, additions, deletions },
-        revision: hash(scope, listing.base.sha, JSON.stringify(files), JSON.stringify(listing.untracked)),
+        // The branch and HEAD too: `git switch -c next` on a clean tree changes neither file, yet the toolbar and the
+        // footer name the branch, so the view must repaint.
+        revision: hash(p.scope, listing.base.sha, p.from, p.to, ctx.branch || '', listing.head || '', JSON.stringify(files), JSON.stringify(listing.untracked)),
       };
     });
   }
@@ -531,16 +746,17 @@ class Changes {
   // One file. Never throws for "too big" or "binary": those are cards, and the list stays complete.
   async file(query) {
     const entry = this.session(query.get('sessionId'));
-    const { scope, base } = this.scopeParam(query);
+    const p = this.scopeParam(query);
     const path = query.get('path') || '';
-    return this.run(['file', entry.id, query.get('wt'), scope, base, path, query.get('format')].join('|'), async () => {
-      const ctx = await this.context(entry, query.get('wt') || '');
-      const cached = this.cachedListing(ctx, scope, base, LISTING_REUSE_MS);
-      let listing = await (cached || this.list(ctx, scope, base));
+    const repoId = query.get('repo') || '';
+    return this.run(['file', entry.id, repoId, query.get('wt'), p.scope, p.base, p.from, p.to, path, query.get('format')].join('|'), async () => {
+      const ctx = await this.context(entry, query.get('wt') || '', repoId);
+      const cached = this.cachedListing(ctx, p, p.scope === 'pinned' ? PINNED_REUSE_MS : LISTING_REUSE_MS);
+      let listing = await (cached || this.list(ctx, p));
       let file = listing.files.find((item) => item.path === path);   // the only way a path is accepted
       // A listing reused from a moment ago must still describe this file: if the file is not in it, or its stat
       // moved since, list again before answering.
-      if (cached && (!file || await this.moved(ctx, file))) { listing = await this.list(ctx, scope, base); file = listing.files.find((item) => item.path === path); }
+      if (cached && (!file || await this.moved(ctx, file))) { listing = await this.list(ctx, p); file = listing.files.find((item) => item.path === path); }
       if (!file) throw new ChangesError('not_changed', 'That file is not in the changed list.', 404);
       return { ok: true, ...await this.content(ctx, listing, file, query.get('format') === 'patch') };
     });
@@ -602,20 +818,194 @@ class Changes {
       const text = `diff --git a/${file.path} b/${file.path}\nnew file mode 100644\n--- /dev/null\n+++ b/${file.path}\n@@ -0,0 +1,${lines.length} @@\n` + lines.map((line) => '+' + line).join('\n') + '\n';
       return Buffer.byteLength(text) > MAX_PATCH_BYTES ? { kind: 'card', reason: 'large' } : { kind: 'patch', patch: text };
     }
-    const spec = diffSpec(listing.scope, listing.baseSha, listing.committed);
+    const spec = diffSpec(listing.scope, listing.baseSha, listing.committed, listing.pinned);
+    if (!spec) return { kind: 'card', reason: 'unreadable', note: 'This file could not be read.' };
     const paths = [...new Set([file.oldPath, file.path].filter(Boolean))];
     const out = await ctx.run(['--literal-pathspecs', 'diff', ...DIFF_FLAGS, '-U3', ...spec, '--', ...paths], ctx.root);
     if (!out.ok || Buffer.byteLength(out.stdout) > MAX_PATCH_BYTES) return { kind: 'card', reason: 'large' };
     return { kind: 'patch', patch: out.stdout };
   }
+
+  // ── POST /api/changes/open (`clideck changes`) ──
+  // The caller's session (a side shell's parent, as for `clideck show`) gets one changes.open event: its live
+  // Changes tab moved to a repository / scope / base, or its pinned tab showing a commit or range as object ids.
+  async open(body) {
+    const o = parseOpen(body);
+    const caller = resolveLiveCaller(this.server.persistence.list(), this.server.sessions, o.sessionId);
+    if (!caller) throw new ChangesError('unknown_session', 'Caller session is not active.', 404);
+    const owner = showOwner(this.server, caller).entry;
+    // The repository is found exactly as the chooser finds one (classify: a `.git` folder or `gitdir:` file, never a
+    // link; bare repositories are not repositories), under the same ceiling, and registered as an opaque id of the
+    // owning session. git itself only ever runs in it through context() (anchor + filter-driver probe) below.
+    const target = o.repo || o.cwd;
+    const ceiling = this.ceiling();
+    const found = await ceiling.bound(discover({ root: null, home: target, live: null, siblings: false, limits: this.discovery, signal: ceiling.signal }));
+    const repo = found.home ? found.repos.find((item) => item.path === found.home) : null;
+    if (!repo) throw new ChangesError('not_a_repo', o.repo ? 'That folder is not inside a Git repository.' : 'This folder is not inside a Git repository. Use --repo <path>.', 409);
+    const repoId = repoIdOf(repo.path);
+    this.rememberRepos(owner, [{ id: repoId, path: repo.path }]);
+    const request = await this.run(['open', owner.id, repoId, JSON.stringify(o)].join('|'), async () => {
+      const ctx = await this.context(owner, '', repoId);
+      const out = { repo: repoId, repoName: basename(repo.path) || repo.path, repoPath: repo.path };
+      if (o.mode === 'live') {
+        if (o.base && !(await this.bases(ctx)).includes(o.base)) throw new ChangesError('bad_base', `"${o.base}" is not a branch of this repository.`, 400);
+        Object.assign(out, { mode: 'live', ...(o.scope && { scope: o.scope }), ...(o.base && { base: o.base }) });
+      } else if (o.mode === 'commit') {
+        const to = await this.commitOid(ctx, o.commit);
+        if (!to) throw new ChangesError('bad_revision', `Not a commit in this repository: ${o.commit}`, 400);
+        // `<commit> [parent...]`. A git failure is an error, never "no parents": that would diff against nothing.
+        const listed = await ctx.run(['rev-list', '--parents', '-n', '1', to, '--'], ctx.root);
+        if (listed.timedOut) throw new ChangesError('timeout', 'Git took too long to read that commit.', 504);
+        const ids = listed.ok ? listed.stdout.trim().split(/\s+/) : [];
+        if (ids[0] !== to || !ids.every((id) => HEX_OID.test(id) && id.length === to.length)) throw new ChangesError('git_failed', 'That commit’s parents could not be read.', 500);
+        const parents = ids.slice(1);
+        const from = parents.length ? parents[0] : emptyTreeFor(to);
+        // No parent listed is a root commit, or the boundary of a shallow clone (`clone --depth 1`), whose parent is
+        // grafted away. The raw commit object tells them apart: only the boundary still names a parent.
+        const orphan = parents.length ? '' : await this.parentless(ctx, to);
+        const note = parents.length > 1 ? ' (vs first parent)' : parents.length ? '' : orphan === 'shallow' ? ' (shallow clone: parent not fetched)' : ' (root)';
+        Object.assign(out, { mode: 'pinned', from, to, label: `Commit ${to.slice(0, 7)}${note}`, ...(parents.length > 1 && { mergeFirstParent: true }) });
+      } else {
+        const left = await this.commitOid(ctx, o.left), right = await this.commitOid(ctx, o.right);
+        if (!left) throw new ChangesError('bad_revision', `Not a commit in this repository: ${o.left}`, 400);
+        if (!right) throw new ChangesError('bad_revision', `Not a commit in this repository: ${o.right}`, 400);
+        let from = left;
+        if (o.dots === '...') {
+          const base = await ctx.run(['merge-base', left, right], ctx.root);
+          if (base.timedOut) throw new ChangesError('timeout', 'Git took too long to find the merge base.', 504);
+          from = base.ok ? base.stdout.trim() : '';
+          if (!HEX_OID.test(from)) throw new ChangesError('no_merge_base', `${o.left} and ${o.right} have no common ancestor.`, 400);
+        }
+        const symbolic = cap(`${o.left}${o.dots}${o.right}`, 56);
+        Object.assign(out, { mode: 'pinned', from, to: right, label: `${symbolic} (${from.slice(0, 7)}..${right.slice(0, 7)})` });
+      }
+      if (out.label) out.label = cap(out.label, MAX_LABEL);
+      if (o.file) out.file = await this.repoRelative(ctx, o.file, o.fileTyped);
+      if (o.split) out.split = true;
+      return out;
+    });
+    const delivered = deliveries(this.server);
+    this.server.broadcast({ type: 'changes.open', sessionId: owner.id, request });
+    return { ok: true, delivered, sessionId: owner.id, request };
+  }
+
+  // 'shallow' when a commit that `rev-list --parents` shows without parents still has a `parent` header in its own
+  // object (a shallow clone's boundary), else 'root'. A failed read is a root: the diff is the same either way.
+  async parentless(ctx, oid) {
+    const out = await ctx.run(['cat-file', 'commit', oid], ctx.root);
+    if (out.timedOut) throw new ChangesError('timeout', 'Git took too long to read that commit.', 504);
+    if (!out.ok) return 'root';
+    const header = out.stdout.split('\n\n')[0];
+    return /^parent [0-9a-f]{40,64}$/m.test(header) ? 'shallow' : 'root';
+  }
+
+  // A file named on the command line, as a POSIX path relative to the repository root. Only its folder is resolved
+  // (a link inside the repository stays itself); a path that leaves the root is refused. The answer is only a hint
+  // the browser matches against its own changed-file list: nothing is read here.
+  // `file` is the CLI's absolute path; `typed` what was typed. A relative path that names nothing from the CLI's folder
+  // (or lands outside the repository) is tried once more from the repository root: `sub/x.txt` typed inside `sub/`.
+  // Every filesystem call is held to one ceiling, so a dead mount cannot keep a run() slot.
+  async repoRelative(ctx, file, typed = '') {
+    const ceiling = this.ceiling();
+    const bounded = (promise) => ceiling.bound(promise).catch((error) => { if (error && error.code === 'slow_disk') throw error; return null; });
+    const root = (await bounded(fsp.realpath(ctx.root))) || ctx.root;
+    const inside = async (abs) => {
+      const parent = await bounded(fsp.realpath(dirname(abs)));
+      const rel = relative(root, parent ? join(parent, basename(abs)) : abs);
+      return !rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel) ? null : rel;
+    };
+    const exists = async (abs) => !!(await bounded(fsp.lstat(abs)));
+    let rel = await inside(file);
+    if (typed && !isAbsolute(typed) && cleanRelative(typed.split(sep).join('/')) && (!rel || !(await exists(file)))) {
+      const fromRoot = join(root, typed);
+      const alt = await exists(fromRoot) ? await inside(fromRoot) : null;
+      if (alt) rel = alt;
+    }
+    if (!rel) throw new ChangesError('bad_file', 'That file is not inside the repository.', 400);
+    return rel.split(sep).join('/');
+  }
+}
+
+const cap = (text, max) => (text.length > max ? text.slice(0, max - 1) + '…' : text);
+// How many browsers the broadcast reaches: the same test as server.broadcast's.
+const deliveries = (server) => [...(server.clients || [])].filter((client) => client.forkTransport || client.readyState === 1).length;
+
+function badOpen(message, code = 'invalid_request') { return new ChangesError(code, message, 400); }
+function absolutePath(value, name) {
+  if (typeof value !== 'string' || !value || value.length > 4096 || value.includes('\0') || !isAbsolute(value)) throw badOpen(`${name} must be an absolute path.`);
+  return value;
+}
+// A revision from the command line: a ref name, an abbreviated or full id, `HEAD~2`, `v1.0^`. Not an option, not a
+// path (`:`), not a message search (`^{/`), not a reflog entry (`@{`), not a range, no whitespace or control bytes.
+function revisionArg(value, name) {
+  // eslint-disable-next-line no-control-regex
+  if (typeof value !== 'string' || !value || value.length > 200 || value.startsWith('-') || value.includes(':') || value.includes('^{/') || value.includes('@{') || value.includes('..') || /[\s\x00-\x1f\x7f]/.test(value)) {
+    throw badOpen(`Invalid ${name}: use a branch, tag or commit id.`, 'bad_revision');
+  }
+  return value;
+}
+// The body of POST /open: known keys only, one mode (live, --commit or --range), every value typed and bounded.
+function parseOpen(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw badOpen('Send a JSON object.');
+  for (const key of Object.keys(body)) if (!OPEN_KEYS.has(key)) throw badOpen(`Unknown field: ${key.slice(0, 40)}.`, 'unknown_key');
+  const { sessionId } = body;
+  if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 200 || sessionId.includes('\0')) throw badOpen('A sessionId is required.');
+  const o = { sessionId, cwd: absolutePath(body.cwd, 'cwd'), repo: '', file: '', split: false, mode: 'live', scope: '', base: '' };
+  if (body.repo !== undefined) o.repo = absolutePath(body.repo, 'repo');
+  if (body.file !== undefined) {
+    o.file = absolutePath(body.file, 'file');
+    // The CLI makes --file absolute against its own folder; below that folder, this is what was typed.
+    if (o.file.startsWith(o.cwd.endsWith(sep) ? o.cwd : o.cwd + sep)) o.fileTyped = relative(o.cwd, o.file);
+  }
+  if (body.split !== undefined && typeof body.split !== 'boolean') throw badOpen('split must be true or false.');
+  o.split = body.split === true;
+  const live = body.scope !== undefined || body.base !== undefined;
+  if ([live, body.commit !== undefined, body.range !== undefined].filter(Boolean).length > 1) throw badOpen('Use one of --scope/--base, --commit or --range.', 'conflicting_options');
+  if (body.commit !== undefined) { o.mode = 'commit'; o.commit = revisionArg(body.commit, 'commit'); }
+  else if (body.range !== undefined) {
+    const match = typeof body.range === 'string' && body.range.length <= 403 ? RANGE.exec(body.range) : null;
+    if (!match) throw badOpen('A range is <a>..<b> or <a>...<b>.', 'bad_revision');
+    o.mode = 'range'; o.left = revisionArg(match[1], 'range start'); o.dots = match[2]; o.right = revisionArg(match[3], 'range end');
+  } else {
+    if (body.scope !== undefined && !SCOPES.includes(body.scope)) throw badOpen(`scope must be one of ${SCOPES.join(', ')}.`, 'bad_scope');
+    o.scope = body.scope || (body.base !== undefined ? 'branch' : '');
+    if (body.base !== undefined) {
+      if (o.scope !== 'branch') throw badOpen('--base applies to the branch scope only.', 'conflicting_options');
+      if (typeof body.base !== 'string' || !body.base || body.base.length > 200 || !git.isValidRefName(body.base)) throw badOpen('Invalid base.', 'bad_base');
+      o.base = body.base;
+    }
+  }
+  return o;
 }
 const ctx_key = (root, path, sig) => root + '\0' + path + '\0' + sig;
 
 const services = new WeakMap();
 const serviceFor = (server) => { if (!services.has(server)) services.set(server, new Changes(server)); return services.get(server); };
 
-const ROUTE = /^\/api\/changes\/(info|summary|file)$/;
-async function handle(server, req, res, pathname, { sendJson }) {
+const ROUTE = /^\/api\/changes\/(repos|info|summary|file)$/;
+function sendError(res, sendJson, error) {
+  if (!(error instanceof ChangesError)) console.error('[changes]', error && error.message);
+  sendJson(res, error.status || 500, { ok: false, error: error.code || 'changes_failed', message: error instanceof ChangesError ? error.message : 'The changes could not be read.', ...(error.code === 'busy' ? { retry: true } : {}) });
+}
+
+// POST /api/changes/open is for the clideck command only. requireLocal admits this app's own page (same origin);
+// this route also refuses anything a browser sends: an Origin header (every browser POST carries one) or any
+// Sec-Fetch-Site value, `none` included. Then JSON only, 4 KiB at most.
+async function handleOpen(server, req, res, { sendJson, readJson }) {
+  if (!requireLocal(server, req, res)) return true;
+  res.setHeader('Cache-Control', 'no-store');
+  const refuse = (status, error, message) => { req.resume?.(); sendJson(res, status, { ok: false, error, message }); return true; };
+  if (req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) return refuse(403, 'cli_only', 'Only the clideck command can open the Changes view this way.');
+  if (!/^application\/json\s*(?:;|$)/i.test(String(req.headers['content-type'] || ''))) return refuse(415, 'unsupported_media_type', 'Send application/json.');
+  let body;
+  try { body = await readJson(req, MAX_OPEN_BYTES); }
+  catch (error) { return refuse(error && error.code === 'too_large' ? 413 : 400, error && error.code === 'too_large' ? 'too_large' : 'invalid_json', 'Send one small JSON object.'); }
+  try { sendJson(res, 200, await serviceFor(server).open(body)); } catch (error) { sendError(res, sendJson, error); }
+  return true;
+}
+
+async function handle(server, req, res, pathname, { sendJson, readJson }) {
+  if (pathname === '/api/changes/open') return req.method === 'POST' ? handleOpen(server, req, res, { sendJson, readJson }) : false;
   const match = ROUTE.exec(pathname);
   if (!match || req.method !== 'GET') return false;
   if (!requireLocal(server, req, res)) return true;
@@ -623,11 +1013,8 @@ async function handle(server, req, res, pathname, { sendJson }) {
   try {
     const query = new URL(req.url, 'http://localhost').searchParams;
     sendJson(res, 200, await serviceFor(server)[match[1]](query));
-  } catch (error) {
-    if (!(error instanceof ChangesError)) console.error('[changes]', error && error.message);
-    sendJson(res, error.status || 500, { ok: false, error: error.code || 'changes_failed', message: error instanceof ChangesError ? error.message : 'The changes could not be read.', ...(error.code === 'busy' ? { retry: true } : {}) });
-  }
+  } catch (error) { sendError(res, sendJson, error); }
   return true;
 }
 
-module.exports = { handleInside, handle, Changes, ChangesError, parseStatus, parseRaw, parseCatFile, diffSpec, readWorktree, statWorktree, cleanRelative, LIMITS, SCOPES };
+module.exports = { handleInside, handle, Changes, ChangesError, parseStatus, parseRaw, parseCatFile, parseOpen, diffSpec, emptyTreeFor, readWorktree, statWorktree, cleanRelative, LIMITS, SCOPES };

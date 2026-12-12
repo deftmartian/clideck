@@ -13,6 +13,7 @@ import { initUnloadGuard } from "./fork-unload-guard.js";
 import { initChangesView } from "./fork-changes-view.js";
 import { initMarkdownEdit } from "./fork-markdown-edit.js";
 import { initDocTabs } from "./fork-doc-tabs.js";
+import { initGitTabs } from "./fork-git-tabs.js";
 
 // The engine banner (upstream markup, shown by sidebar.js) has no sibling before it that CSS can style, and a
 // body:has() selector is re-checked on every DOM mutation (Firefox timed out refreshing 2000 rows with it). One
@@ -33,6 +34,7 @@ export function initFork() {
   initAttachmentDrop();
   initHistoryRetention();
   initConfigRecovery();
+  initGitTabs();   // before side shells: its tab-menu caption leads the extra rows
   initSideShells();
   initCodeView();
   initUnloadGuard();

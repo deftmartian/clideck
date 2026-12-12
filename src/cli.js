@@ -30,6 +30,7 @@ function usage(pluginCommands = []) {
     '  cat message.txt | clideck ask <target> [--timeout 10m]',
     '  clideck show <path> [--kind <kind>] [--split] [--url <url>]',
     '  clideck show --template > report.html',
+    '  clideck changes [--scope <scope> | --base <ref> | --commit <rev> | --range <a>..<b>] [--repo <path>] [--file <path>] [--split]',
     '  cat output | clideck show --stdin --kind <kind> --name <name> [--split]',
     '  clideck prompt "<question>" [--options "a,b,c"] [--timeout 10m]',
     '  clideck annotate <image-file> [--timeout 10m]',
@@ -695,8 +696,8 @@ async function run(args, env = process.env, io = process) {
   const [command, ...rest] = commandArgs;
   if (command === 'agents') return runAgents(rest, commandEnv, io);
   if (command === 'ask') return runAsk(rest, commandEnv, io);
-  // Fork: spawn, worker and config live in src/fork/cli.js and borrow this module's helpers.
-  if (['spawn', 'worker', 'config'].includes(command)) return require('./fork/cli').run(command, rest, commandEnv, io, { DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseOptions, readStdin, requestJson, requireCaller, usage });
+  // Fork: spawn, worker, config and changes live in src/fork/cli.js and borrow this module's helpers.
+  if (['spawn', 'worker', 'config', 'changes'].includes(command)) return require('./fork/cli').run(command, rest, commandEnv, io, { DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseOptions, readStdin, requestJson, requireCaller, usage });
   if (command === 'monitor') return require('./monitor-cli').runMonitorCli(rest, commandEnv, io, requestJson);
   if (command === 'errors') return runErrors(rest, commandEnv, io);
   if (command === 'notify') return runNotify(rest, commandEnv, io);

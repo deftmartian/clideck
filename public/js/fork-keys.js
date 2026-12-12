@@ -14,6 +14,7 @@ export const FIXED_CHORDS = Object.freeze({
   sideShell: "Ctrl+Alt+Backquote",
   search: "Ctrl+KeyF",
   files: "Ctrl+Alt+KeyE",
+  fileSearch: "Ctrl+Alt+KeyP",
 });
 
 // Defaults for the remappable core bindings. They sit on the Ctrl+Alt layer, off bare function keys, which

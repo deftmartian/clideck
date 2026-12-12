@@ -38,6 +38,9 @@
 .cd-code { display:flex; flex-direction:column; height:100%; min-height:0; overflow:hidden; background:var(--code-bg); }
 .cv-meta { flex:0 0 auto; display:flex; align-items:center; gap:10px; padding:7px 16px; border-bottom:1px solid var(--border);
   color:var(--faint); background:var(--bg-side); font:600 9.5px/1.2 var(--mono); letter-spacing:.075em; text-transform:uppercase; }
+/* the file's repository and branch (public/js/fork-git-tabs.js): quiet, and the first thing to give way */
+.cv-meta .cv-git { min-width:0; flex:0 1000 auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-transform:none; letter-spacing:0; font:500 11px var(--mono); color:var(--faint); }
+.cv-meta .cv-git[hidden] { display:none; }
 .cv-meta .cv-note { margin-left:auto; text-transform:none; letter-spacing:0; font:500 11.5px var(--sans); color:var(--dim); }
 .cv-editor { flex:1 1 auto; min-height:0; }
 .cv-editor .cm-editor { height:100%; }

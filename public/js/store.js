@@ -249,6 +249,7 @@ function applyEvent(ev) {
       }
       return;
     case "session.dispatch": emit("session:dispatch", ev); return;   // {fromId,fromName,toId,toName}
+    case "changes.open": emit("changes:open", ev); return;   // fork: `clideck changes` {sessionId, request}; fork-changes-view.js opens the tab
     case "content.show": emit("content:show", ev); return;   // {sessionId,contentId,kind,name,url} — re-emit only; the engine holds the asset and replays it on connect
     case "content.closed": emit("content:closed", ev); return;   // {sessionId,contentId} — the engine dropped an asset; every client retires that tab, and NONE answers back
     case "content.resolve.result": emit("content:resolved", ev); return;   // requester-only {sessionId, resolved:{candidate: absPath|null}}
