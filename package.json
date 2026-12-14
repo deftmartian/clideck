@@ -67,7 +67,7 @@
     "@xterm/addon-webgl": "0.20.0-beta.300",
     "@xterm/xterm": "6.1.0-beta.304",
     "esbuild": "0.28.2",
-    "mermaid": "^11.16.0",
+    "mermaid": "^12.0.0",
     "playwright-core": "1.61.1",
     "style-mod": "4.1.5"
   },
