@@ -1,7 +1,18 @@
 const {
+  constants,
+  copyFileSync,
+  chmodSync,
+  closeSync,
   existsSync,
+  fsyncSync,
+  linkSync,
+  lstatSync,
+  openSync,
   readFileSync,
+  realpathSync,
   renameSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
 } = require('fs');
 const { join, isAbsolute } = require('path');
@@ -128,6 +139,17 @@ function isValidProviderArgs(value) {
       && !/[\0\r\n]/.test(args));
 }
 
+function recoveryMessage(reason) {
+  const why = {
+    malformed_json: 'config.json is not valid JSON',
+    invalid_entries: 'config.json has entries that fail validation',
+    too_large: 'config.json is larger than the 256 KiB settings limit',
+    unreadable: 'config.json could not be read',
+    not_a_file: 'config.json is not a regular file',
+  }[reason] || 'config.json could not be loaded';
+  return `${why}. The original file was left unchanged. Settings changes are blocked so a later save cannot replace it. Recover archives those original bytes as config.json.rejected-<time> and writes a new default config. Run \`clideck config recover\` in a terminal.`;
+}
+
 function isValidConfigPatch(value) {
   if (!isObject(value)
     || Object.keys(value).length > MAX_CONFIG_KEYS
@@ -174,24 +196,65 @@ class ConfigStore {
     this.dataDir = options.dataDir;
     if (!this.dataDir) throw new Error('ConfigStore requires a dataDir.');
     this.path = join(this.dataDir, 'config.json');
+    this.recovery = null;
+    this.chmod = options.chmod || chmodSync;   // seams for tests
+    this.link = options.link || linkSync;
     const freshInstall = options.freshInstall ?? !existsSync(this.dataDir);
     ensurePrivateDataDir(this.dataDir);
     this.document = this.load();
-    if (freshInstall && !existsSync(this.path)) {
+    if (freshInstall && !this.recovery && !existsSync(this.path)) {
       this.update({ onboarding: { completed: false, seenTips: [] } });
     }
   }
 
+  holdRecovery(reason, byteLength) {
+    this.recovery = Object.freeze({
+      reason,
+      byteLength: Number(byteLength) || 0,
+      message: recoveryMessage(reason),
+    });
+    return clone(EMPTY_CONFIG);
+  }
+
   load() {
-    if (!existsSync(this.path)) return clone(DEFAULT_CONFIG);
+    this.recovery = null;
+    let stat;
     try {
-      const value = JSON.parse(readFileSync(this.path, 'utf8'));
-      if (!isValidConfigPatch(value)) return clone(EMPTY_CONFIG);
-      const document = { ...clone(EMPTY_CONFIG), ...value };
-      return jsonSize(document) <= MAX_CONFIG_BYTES ? document : clone(EMPTY_CONFIG);
-    } catch {
-      return clone(EMPTY_CONFIG);
+      stat = lstatSync(this.path);
+    } catch (error) {
+      if (error.code === 'ENOENT') return clone(DEFAULT_CONFIG);
+      return this.holdRecovery('unreadable', 0);
     }
+    if (stat.isSymbolicLink()) {
+      try {
+        stat = statSync(this.path);
+      } catch {
+        return this.holdRecovery('not_a_file', 0);
+      }
+    }
+    if (!stat.isFile()) return this.holdRecovery('not_a_file', stat.size);
+    if (stat.size > MAX_CONFIG_BYTES) return this.holdRecovery('too_large', stat.size);
+    let bytes;
+    try {
+      bytes = readFileSync(this.path);
+    } catch {
+      return this.holdRecovery('unreadable', stat.size);
+    }
+    let value;
+    try {
+      value = JSON.parse(bytes.toString('utf8'));
+    } catch {
+      return this.holdRecovery('malformed_json', bytes.length);
+    }
+    if (!isValidConfigPatch(value)) return this.holdRecovery('invalid_entries', bytes.length);
+    const document = { ...clone(EMPTY_CONFIG), ...value };
+    if (jsonSize(document) > MAX_CONFIG_BYTES) return this.holdRecovery('too_large', bytes.length);
+    return document;
+  }
+
+  recoveryStatus() {
+    if (!this.recovery) return null;
+    return { ...this.recovery };
   }
 
   get() {
@@ -199,6 +262,7 @@ class ConfigStore {
   }
 
   update(patch) {
+    this.assertWritable();
     if (!isValidConfigPatch(patch)) {
       const error = new Error('Invalid config update.');
       error.code = 'invalid_config';
@@ -212,15 +276,106 @@ class ConfigStore {
     return this.replace(document);
   }
 
+  assertWritable() {
+    if (!this.recovery) return;
+    const error = new Error(this.recovery.message);
+    error.code = 'config_recovery_required';
+    throw error;
+  }
+
+  // Keep the original in place until the replacement succeeds, including on disk errors.
+  recover() {
+    if (!this.recovery) return { recovered: false, preserved: null, config: this.get() };
+    let stat = null;
+    try {
+      stat = statSync(this.path);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      let linkStat = null;
+      try { linkStat = lstatSync(this.path); } catch (linkError) {
+        if (linkError.code !== 'ENOENT') throw linkError;
+      }
+      if (linkStat) {
+        const notFile = new Error('config.json is not a regular file, so it was not moved.');
+        notFile.code = 'config_recovery_required';
+        throw notFile;
+      }
+    }
+    let preserved = null;
+    if (stat) {
+      if (!stat.isFile()) {
+        const error = new Error('config.json is not a regular file, so it was not moved.');
+        error.code = 'config_recovery_required';
+        throw error;
+      }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      preserved = join(this.dataDir, `config.json.rejected-${stamp}`);
+      let suffix = 0;
+      while (existsSync(preserved)) {
+        suffix += 1;
+        preserved = join(this.dataDir, `config.json.rejected-${stamp}-${suffix}`);
+      }
+      // config.json is never moved: it stays in place until the atomic replace below, so any failure leaves it
+      // there. Copy it; a file recovery exists for because it cannot be read cannot be copied, so link it (a second
+      // name for the same bytes, needing only directory permission), which the replace then leaves behind.
+      try {
+        copyFileSync(this.path, preserved, constants.COPYFILE_EXCL);
+        try { this.chmod(preserved, 0o600); } catch {}   // best effort: the archive is already complete
+      } catch (error) {
+        try { unlinkSync(preserved); } catch {}
+        if (!['EACCES', 'EPERM'].includes(error.code)) throw error;
+        // link(2) does not follow a symlink, so link the real file or the archive would be a second symlink to
+        // the target that the replace is about to overwrite.
+        try {
+          this.link(realpathSync(this.path), preserved);
+        } catch (linkError) {
+          const refused = new Error('config.json cannot be read or archived by this user (it may belong to another user, for example after running clideck with sudo). Nothing was changed. Fix its owner or permissions, for example sudo chown $USER config.json in the data folder, then run clideck config recover again.');
+          refused.code = 'config_recovery_required';
+          refused.cause = linkError;
+          throw refused;
+        }
+      }
+    }
+    const recovery = this.recovery;
+    this.recovery = null;
+    try {
+      this.replace(clone(DEFAULT_CONFIG));
+    } catch (error) {
+      this.recovery = recovery;
+      if (preserved) { try { unlinkSync(preserved); } catch {} }
+      throw error;
+    }
+    return { recovered: true, preserved, config: this.get() };
+  }
+
   replace(document) {
+    this.assertWritable();
     if (!isValidConfigPatch(document)) {
       const error = new Error('Config exceeds the size limit.');
       error.code = 'config_too_large';
       throw error;
     }
-    const temporary = `${this.path}.${process.pid}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(document, null, 2)}\n`);
-    renameSync(temporary, this.path);
+    // load() accepts a symlinked config.json, so write beside its target and keep the link. Sync before the rename:
+    // a power loss must not leave an empty config.json, which would land in the recovery hold.
+    let target = this.path;
+    try { target = realpathSync(this.path); } catch {}
+    const temporary = `${target}.${process.pid}.tmp`;
+    const fd = openSync(temporary, 'w', 0o600);
+    try {
+      writeFileSync(fd, `${JSON.stringify(document, null, 2)}\n`);
+      fsyncSync(fd);
+    } catch (error) {
+      closeSync(fd);
+      try { unlinkSync(temporary); } catch {}
+      throw error;
+    }
+    closeSync(fd);
+    try {
+      renameSync(temporary, target);
+    } catch (error) {
+      try { unlinkSync(temporary); } catch {}
+      throw error;
+    }
     this.document = clone(document);
     return this.get();
   }
@@ -234,4 +389,5 @@ module.exports = {
   isValidCommand,
   isValidProject,
   isValidConfigPatch,
+  recoveryMessage,
 };

@@ -1,4 +1,8 @@
 const { randomUUID } = require('crypto');
+const { readText } = require('./files');
+const networkGuard = require('./network-guard');
+const { pipeline: pipelineCallback } = require('stream');
+const { FRAME_ANCESTORS } = require('./fork/request-guard');
 const {
   createReadStream,
   createWriteStream,
@@ -22,6 +26,12 @@ const {
   resolve,
   sep,
 } = require('path');
+
+// Media types a browser shows without running anything; every other /content response is sandboxed (serveContent).
+const INERT_MIMES = new Set([
+  'image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video/mp4', 'video/webm',
+  'application/pdf', 'text/plain', 'application/json', 'text/csv',
+]);
 
 const CONTENT_TYPES = new Map([
   ['.png', { kind: 'image', mime: 'image/png' }],
@@ -153,6 +163,33 @@ async function resolveFilePath(filePath, kind) {
   return { path, name: basename(path), ...type };
 }
 
+// UTF-8 sniff for the text fallback: binary or oversized files are refused with the usual content errors.
+async function sniffText(path) {
+  try {
+    await readText(path);
+  } catch (readError) {
+    throw new ContentError(
+      readError.code || 'unsupported_type',
+      readError.message,
+      readError.code === 'too_large' ? 413 : 415,
+    );
+  }
+}
+
+// Fork, for the CLI: the path it will show, with the same text fallback as addFile for an unknown extension.
+async function resolveShownFile(filePath, kind) {
+  try { return await resolveFilePath(filePath, kind); }
+  catch (error) {
+    if (error.code !== 'unsupported_type' || requestedKind(kind)) throw error;
+    const content = await resolveFilePath(filePath, 'text');
+    await sniffText(content.path);
+    return { ...content, textFallback: true };
+  }
+}
+
+// Confinement is a convenience, not a security boundary: it keeps `clideck show` inside the session's working folder
+// by resolved path, so a hard link (or anything else the same user can create) to a file outside still reads. The agent
+// already runs as the same user and can read both files directly.
 async function resolveContentPath(cwd, filePath, kind) {
   validateFilePath(filePath);
   let root;
@@ -207,17 +244,28 @@ class ContentStore {
     if (this.assetsDir) mkdirSync(this.assetsDir, { recursive: true, mode: 0o700 });
   }
 
-  async add(sessionId, cwd, filePath, kind) {
-    return this.addFile(sessionId, cwd, filePath, kind);
-  }
-
   async addFile(sessionId, cwd, filePath, kind) {
-    const content = await resolveContentPath(cwd, filePath, kind);
+    let content;
+    try { content = await resolveContentPath(cwd, filePath, kind); }
+    catch (error) {
+      // Fork: an unknown extension shows as text when the file is UTF-8 (same check as addOpenFile), so
+      // `clideck show foo.py` works without --kind. An explicit --kind is never second-guessed.
+      if (error.code !== 'unsupported_type' || requestedKind(kind)) throw error;
+      content = await resolveContentPath(cwd, filePath, 'text');
+      await sniffText(content.path);
+    }
     return this.store(sessionId, { ...content, cwd, source: 'file' });
   }
 
   async addOpenFile(sessionId, filePath) {
-    const content = await resolveFilePath(filePath);
+    let content;
+    try { content = await resolveFilePath(filePath); }
+    catch (error) {
+      if (error.code !== 'unsupported_type') throw error;
+      content = await resolveFilePath(filePath, 'text');
+      // User-opened source/extensionless files may use the text viewer; reject binary/large fallbacks.
+      await sniffText(content.path);
+    }
     return this.store(sessionId, { ...content, source: 'file', scope: 'user' });
   }
 
@@ -538,18 +586,20 @@ class ContentStore {
     sessionNames.set(content.name, contentId);
   }
 
-  async getServable(contentId) {
+  // Fork: getServable's resolution, but throwing the ContentError (not_found, outside_scope, ...) instead of
+  // collapsing it to null, so src/fork/content-edit.js can say why a save was refused.
+  async servable(contentId) {
     const content = this.get(contentId);
-    if (!content) return null;
+    if (!content) throw new ContentError('not_found', 'Content was not found.', 404);
     if (content.source !== 'file') return content;
-    try {
-      const resolved = content.scope === 'user'
-        ? await resolveFilePath(content.path, content.kind)
-        : await resolveContentPath(content.cwd, content.path, content.kind);
-      return { ...content, path: resolved.path, mime: resolved.mime };
-    } catch {
-      return null;
-    }
+    const resolved = content.scope === 'user'
+      ? await resolveFilePath(content.path, content.kind)
+      : await resolveContentPath(content.cwd, content.path, content.kind);
+    return { ...content, path: resolved.path, mime: resolved.mime };
+  }
+
+  async getServable(contentId) {
+    try { return await this.servable(contentId); } catch { return null; }
   }
 
   async replay(sessionId) {
@@ -594,12 +644,20 @@ async function serveContent(req, res, content) {
     size = info.size;
   }
 
+  const offline = networkGuard.offline();
+  const inert = INERT_MIMES.has(String(served.mime || '').split(';')[0].trim().toLowerCase());
   const headers = {
     'Accept-Ranges': 'bytes',
     'Content-Type': served.mime,
     'X-Content-Type-Options': 'nosniff',
-    // Keep HTML isolated even when its asset URL is opened directly.
-    ...(served.mime === 'text/html' && { 'Content-Security-Policy': 'sandbox allow-scripts' }),
+    // Keep anything that can run script or markup isolated even when its asset URL is opened directly: only
+    // formats a browser renders inertly are served same-origin as they are. A plugin payload may carry any
+    // media type (SVG, XHTML, XML, JavaScript), and those get an opaque origin with scripts but nothing else.
+    // Fork: under CLIDECK_OFFLINE, previewed content (agent-written HTML, SVG) may only reach the engine.
+    'Content-Security-Policy': [
+      ...(inert ? [] : ['sandbox allow-scripts']),
+      ...(offline ? [served.mime === 'application/pdf' ? networkGuard.OFFLINE_PDF_CSP : networkGuard.OFFLINE_CSP] : [FRAME_ANCESTORS]),
+    ].join('; '),
   };
   let range = null;
   if (req.headers.range !== undefined) {
@@ -626,9 +684,8 @@ async function serveContent(req, res, content) {
     res.end(data.subarray(start, end + 1));
     return true;
   }
-  const stream = createReadStream(served.path, { start, end });
-  stream.on('error', () => res.destroy());
-  stream.pipe(res);
+  // pipeline closes the file when the client goes away; a bare pipe() would leave the descriptor open.
+  pipelineCallback(createReadStream(served.path, { start, end }), res, () => {});
   return true;
 }
 
@@ -640,5 +697,6 @@ module.exports = {
   MAX_RESOLVE_PATHS,
   MAX_SESSION_ASSETS,
   resolveFilePath,
+  resolveShownFile,
   serveContent,
 };

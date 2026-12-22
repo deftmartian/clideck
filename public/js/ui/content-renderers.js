@@ -13,6 +13,7 @@
 //   { "passed":int, "failed":int, "skipped"?:int, "duration"?:str, "suite"?:str,
 //     "tests":[ { "name":str, "status":"pass"|"fail"|"skip", "message"?:str }, … ] }
 import { h, esc } from "../util.js";
+import { parsePatch } from "../fork-diff-ui.js";   // fork: the patch parser shared with the Changes view
 
 const SVGNS = "http://www.w3.org/2000/svg";
 const svg = (tag, attrs) => { const n = document.createElementNS(SVGNS, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); return n; };
@@ -53,6 +54,8 @@ function jsonCode(pretty) {
   return code;
 }
 
+// JSON with the whitespace outside strings removed: two texts that squash equal differ only in layout.
+const squash = (text) => text.replace(/"(?:\\.|[^"\\])*"|\s+/g, (m) => (m[0] === '"' ? m : ""));
 // `onError(message)` (optional) hears a genuine failure to draw; what the person sees is unchanged.
 export function renderJson(value, { onError } = {}) {
   const source = typeof value === "string" ? value : JSON.stringify(value);
@@ -68,8 +71,12 @@ export function renderJson(value, { onError } = {}) {
     const raw = h("pre", "ct-json-raw"); raw.textContent = source;
     page.append(notice, raw); return shell;
   }
-  const pretty = JSON.stringify(parsed, null, 2);
-  const { shell, page } = docPage("json", "JSON · Formatted · " + lineCount(pretty) + (lineCount(pretty) === 1 ? " line" : " lines"));
+  // Reformatting must not change what the file says: a big integer, a duplicate key or `1.0` would come out
+  // different. When it would, show the text as written (still highlighted) and say so.
+  const reformatted = JSON.stringify(parsed, null, 2);
+  const asWritten = typeof value === "string" && squash(value) !== squash(reformatted);
+  const pretty = asWritten ? value : reformatted;
+  const { shell, page } = docPage("json", "JSON · " + (asWritten ? "As written" : "Formatted") + " · " + lineCount(pretty) + (lineCount(pretty) === 1 ? " line" : " lines"));
   const scroll = h("div", "ct-json-scroll"); scroll.appendChild(jsonCode(pretty)); page.appendChild(scroll);
   return shell;
 }
@@ -80,6 +87,8 @@ const LIST_RE = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
 const HR_RE = /^\s*([-*_])\1{2,}\s*$/;
 const TABLE_RE = /^\s*\|(.+)\|\s*$/;
 const BLANK_RE = /^\s*$/;
+// A delimiter row: cells of dashes with optional alignment colons. Whitespace alone is not one.
+const TABLE_SEP_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 // The one predicate for "this line opens a block of its own", so a line can never be swallowed as continuation
 // text — of a paragraph OR of a list item. Both callers agree by construction rather than by two regexes that
 // drift apart (the old paragraph rule missed `---`, so a rule after a paragraph was absorbed into it).
@@ -164,33 +173,44 @@ function buildList(lines, start, seen) {
   }
   return { node: list, next: i };
 }
-// Heading anchor: stable, readable, de-duplicated within one document.
+// Heading anchor: stable, readable, de-duplicated within one document. `seen` also carries the document's
+// scope (set by renderMarkdown), which keeps two documents open in different tabs from sharing ids.
 function slugId(text, seen) {
-  const base = "md-" + (text.toLowerCase().replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-") || "section");
+  const base = "md-" + (seen.scope ? seen.scope + "-" : "") + (text.toLowerCase().replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-") || "section");
   let id = base, n = 2;
   while (seen.has(id)) id = base + "-" + n++;
   seen.add(id);
   return id;
 }
 
+// Inline markdown. Code spans, images and links become placeholders (\u0001n\u0001) before the emphasis
+// and autolink passes run, so generated markup can never land inside an attribute value: backticks in an
+// image's alt text or `*` in a link's href used to inject tags there and break out of the attribute.
 export function inlineMd(t) {
-  let s = esc(t);
-  s = s.replace(/`([^`]+)`/g, (_m, c) => "<code>" + c + "</code>");
-  s = s.replace(/\*\*([^*]+)\*\*/g, (_m, b) => "<strong>" + b + "</strong>");
-  s = s.replace(/(^|[^*])\*(?!\s)([^*]+?)\*/g, (_m, p, i) => p + "<em>" + i + "</em>");
+  const slots = [];
+  const keep = (html) => "\u0001" + (slots.push(html) - 1) + "\u0001";
+  const restore = (x) => { let y = x, prev; do { prev = y; y = y.replace(/\u0001(\d+)\u0001/g, (_m, n) => slots[n]); } while (y !== prev); return y; };
+  // Text-only form, for attribute values and captions: placeholders become their tag-free text.
+  const plain = (x) => restore(x).replace(/<[^>]*>/g, "");
+  const emph = (x) => x
+    .replace(/\*\*([^*]+)\*\*/g, (_m, b) => "<strong>" + b + "</strong>")
+    .replace(/(^|[^*])\*(?!\s)([^*]+?)\*/g, (_m, p, i) => p + "<em>" + i + "</em>");
+  let s = esc(String(t == null ? "" : t).replace(/\u0001/g, ""));
+  s = s.replace(/`([^`]+)`/g, (_m, c) => keep("<code>" + c + "</code>"));
   // images BEFORE links, or ![alt](src) would match the link rule and lose its bang
-  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt, src) => {
-    const clean = src.replace(/"/g, "%22");
-    if (!SAFE_HREF.test(src)) return esc(alt);
-    const img = `<img class="md-img" src="${clean}" alt="${alt}" loading="lazy">`;
-    return alt ? `<figure class="md-figure">${img}<figcaption>${esc(alt)}</figcaption></figure>` : img;
+  s = s.replace(/!\[([^\]]*)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g, (_m, alt, src) => {
+    const text = plain(alt), url = plain(src);
+    if (!SAFE_HREF.test(url)) return text;
+    const img = `<img class="md-img" src="${url.replace(/"/g, "%22")}" alt="${text}" loading="lazy">`;
+    return keep(text ? `<figure class="md-figure">${img}<figcaption>${text}</figcaption></figure>` : img);
   });
-  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, txt, href) => {
-    const clean = href.replace(/"/g, "%22");
-    return SAFE_HREF.test(href) ? `<a href="${clean}" target="_blank" rel="noopener noreferrer">${txt}</a>` : txt;
+  s = s.replace(/\[([^\]]+)\]\(((?:[^()\s]|\([^()\s]*\))+)\)/g, (_m, txt, href) => {
+    const url = plain(href);
+    return SAFE_HREF.test(url) ? keep(`<a href="${url.replace(/"/g, "%22")}" target="_blank" rel="noopener noreferrer">${emph(txt)}</a>`) : txt;
   });
-  // Link plain web addresses, leaving generated tags, explicit links and code untouched.
-  return s.replace(/<a\b[^>]*>[\s\S]*?<\/a>|<code>[\s\S]*?<\/code>|<[^>]*>|https?:\/\/(?:(?!&(?:lt|gt|quot|#39);)[^\s<>"'])+/gi, (match) => {
+  s = emph(s);
+  // Link plain web addresses. Only <strong>/<em> tags and placeholders remain in s, and neither can hold a URL.
+  s = s.replace(/<[^>]*>|https?:\/\/(?:(?!&(?:lt|gt|quot|#39);)[^\s<>"'\u0000\u0001])+/gi, (match) => {
     if (!/^https?:\/\//i.test(match)) return match;
     let url = match;
     // Sentence punctuation and enclosing parentheses are prose; balanced URL parentheses stay.
@@ -204,10 +224,14 @@ export function inlineMd(t) {
     if (!/^https?:\/\/.+/i.test(url)) return match;
     return `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>` + match.slice(url.length);
   });
+  return restore(s);
 }
-export function renderMarkdown(src) {
+// `scope` (optional, e.g. the tab's content id) is put into every heading id, so ids stay unique across tabs.
+export function renderMarkdown(src, scope) {
   const root = h("div", "md");
-  parseBlocks(String(src == null ? "" : src).replace(/\r\n?/g, "\n").split("\n"), root, new Set());
+  const seen = new Set();
+  if (scope != null && String(scope)) seen.scope = String(scope).replace(/[^\w-]+/g, "-");
+  parseBlocks(String(src == null ? "" : src).replace(/\r\n?/g, "\n").split("\n"), root, seen);
   return root;
 }
 // The block loop, over any run of lines into any container. renderMarkdown is the document-level call; a list
@@ -257,8 +281,21 @@ function parseBlocks(lines, root, seen) {
       const qp = h("div", "md-callout-body"); qp.innerHTML = inlineMd(body); q.appendChild(qp);
       root.appendChild(q); continue;
     }
-    if (TABLE_RE.test(line) && /^\s*\|?[\s:|-]+\|?\s*$/.test(lines[i + 1] || "")) {   // table
-      const cells = (r) => r.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+    if (TABLE_RE.test(line) && TABLE_SEP_RE.test(lines[i + 1] || "")) {   // table
+      // Split on pipes that are not escaped (`\|`) and not inside a code span; `\|` becomes a plain pipe.
+      const cells = (r) => {
+        const out = []; let cur = "", tick = false;
+        const body = r.trim().replace(/^\|/, "").replace(/(^|[^\\])\|$/, "$1");
+        for (let k = 0; k < body.length; k++) {
+          const c = body[k];
+          if (c === "\\" && body[k + 1] === "|") { cur += "|"; k++; continue; }
+          if (c === "`") tick = !tick;
+          if (c === "|" && !tick) { out.push(cur.trim()); cur = ""; continue; }
+          cur += c;
+        }
+        out.push(cur.trim());
+        return out;
+      };
       const head = cells(line); i += 2; const body = [];
       for (; i < lines.length && /^\s*\|(.+)\|\s*$/.test(lines[i]); i++) body.push(cells(lines[i]));
       const tbl = h("table", "md-table"); const thead = h("thead"); const htr = h("tr");
@@ -336,39 +373,45 @@ function parseBlocks(lines, root, seen) {
   }
 }
 
-// ── unified-diff → side-by-side, add/del coloured ──
+// ── unified diff, add/del coloured ── (fork: parsed by hunk counts in fork-diff-ui.js, so a removed `-- x` line, binary
+// files, renames and `\ No newline` markers are handled; the Changes view draws the full file-section version)
 export function renderDiff(src) {
   const root = h("div", "diff");
   const grid = h("div", "diff-grid"); root.appendChild(grid);
-  const row = (cls, ln, ol, nl, text) => {
+  const row = (cls, ol, nl, text) => {
     const r = h("div", "diff-row " + cls);
     const g1 = h("span", "diff-gutter"); g1.textContent = ol || "";
     const g2 = h("span", "diff-gutter"); g2.textContent = nl || "";
     const c = h("span", "diff-code"); c.textContent = text;
     r.append(g1, g2, c); grid.appendChild(r);
   };
-  let oln = 0, nln = 0;
-  for (const raw of String(src == null ? "" : src).replace(/\r\n?/g, "\n").split("\n")) {
-    if (/^(diff |index |--- |\+\+\+ )/.test(raw)) continue;     // file headers — skip
-    const hunk = raw.match(/^@@\s*-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s*@@(.*)$/);
-    if (hunk) { oln = +hunk[1]; nln = +hunk[2]; const r = h("div", "diff-row hunk"); const c = h("span", "diff-code"); c.textContent = raw; const s1 = h("span", "diff-gutter"), s2 = h("span", "diff-gutter"); r.append(s1, s2, c); grid.appendChild(r); continue; }
-    if (raw[0] === "+") { row("add", 0, "", nln, raw.slice(1)); nln++; }
-    else if (raw[0] === "-") { row("del", 0, oln, "", raw.slice(1)); oln++; }
-    else { const t = raw[0] === " " ? raw.slice(1) : raw; row("ctx", 0, oln, nln, t); oln++; nln++; }
+  for (const file of parsePatch(src)) {
+    if (file.binary) row("hunk", "", "", (file.name || "file") + ": binary file differs");
+    else if (!file.hunks.length) row("hunk", "", "", (file.name || "file") + (file.status === "R" ? ": renamed from " + file.oldPath : file.status === "D" ? ": deleted" : ": no content change"));
+    for (const hunk of file.hunks) {
+      row("hunk", "", "", hunk.header);
+      for (const line of hunk.lines) {
+        row(line.kind, line.o, line.n, line.text);
+        if (line.noEol) row("ctx", "", "", "\u21b5 No newline at end of file");
+      }
+    }
   }
   return root;
 }
 
 // ── chart (hand-rolled SVG): bar (grouped) or line ──
+const MAX_CHART_SERIES = 24, MAX_CHART_POINTS = 500;
 export function renderChart(spec, { onError } = {}) {
   if (onError && (!spec || typeof spec !== "object" || Array.isArray(spec))) onError("The chart spec must be a JSON object.");
   spec = spec || {};
   const wrap = h("div", "chart");
   if (spec.title) { const t = h("div", "chart-title"); t.textContent = spec.title; wrap.appendChild(t); }
-  const series = Array.isArray(spec.series) ? spec.series.filter((s) => s && Array.isArray(s.values)) : [];
+  // A hostile or runaway spec must not freeze the tab: draw at most 24 series of 500 points.
+  const series = (Array.isArray(spec.series) ? spec.series.filter((s) => s && Array.isArray(s.values)) : [])
+    .slice(0, MAX_CHART_SERIES).map((s) => (s.values.length > MAX_CHART_POINTS ? { ...s, values: s.values.slice(0, MAX_CHART_POINTS) } : s));
   const n = series.reduce((m, s) => Math.max(m, s.values.length), 0);
   if (onError && !n && spec && typeof spec === "object" && !Array.isArray(spec)) onError("The chart has no series with values to draw.");
-  const xs = Array.isArray(spec.x) && spec.x.length ? spec.x : Array.from({ length: n }, (_, k) => String(k + 1));
+  const xs = Array.isArray(spec.x) && spec.x.length ? spec.x.slice(0, MAX_CHART_POINTS) : Array.from({ length: n }, (_, k) => String(k + 1));
   const PAL = ["#5b8def", "#e0894f", "#3fa06a", "#b366d9", "#d9556f", "#4bb3c4"];
   const W = 640, H = 300, P = { t: 16, r: 16, b: 34, l: 44 };
   const iw = W - P.l - P.r, ih = H - P.t - P.b;
@@ -427,9 +470,9 @@ export function renderTestResults(spec) {
   const tests = Array.isArray(spec.tests) ? spec.tests : [];
   if (tests.length) {
     const grid = h("div", "tr-grid");
-    tests.forEach((t) => { const cell = h("span", "tr-cell " + (t.status || "pass")); cell.title = (t.name || "") + (t.message ? " — " + t.message : ""); grid.appendChild(cell); });
+    tests.forEach((t) => { if (!t || typeof t !== "object") return; const cell = h("span", "tr-cell " + (t.status || "pass")); cell.title = (t.name || "") + (t.message ? " — " + t.message : ""); grid.appendChild(cell); });
     wrap.appendChild(grid);
-    const fails = tests.filter((t) => t.status === "fail");
+    const fails = tests.filter((t) => t && t.status === "fail");
     if (fails.length) { const fl = h("div", "tr-fails"); fails.forEach((t) => { const row = h("div", "tr-fail"); const nm = h("div", "tr-fail-name"); nm.textContent = t.name || "(unnamed)"; row.appendChild(nm); if (t.message) { const ms = h("pre", "tr-fail-msg"); ms.textContent = String(t.message); row.appendChild(ms); } fl.appendChild(row); }); wrap.appendChild(fl); }
   }
   return wrap;
@@ -441,6 +484,7 @@ export function renderTestResults(spec) {
 // back to loading the url directly when that cannot be done, and the sandbox is identical either way.
 export function htmlFrame(url) {
   const f = h("iframe", "ct-frame");
+  f.setAttribute("title", "HTML preview");
   f.setAttribute("sandbox", "allow-scripts");   // scripts run, but no same-origin / no top-nav / no forms escaping
   f.setAttribute("referrerpolicy", "no-referrer");
   if (url) f.src = url;
@@ -459,14 +503,14 @@ export function mermaidEl(text, { onError } = {}) {
   const pre = h("pre", "ct-mermaid-src"); pre.textContent = String(text == null ? "" : text); box.appendChild(pre);
   ensureMermaid().then((m) => {
     if (!m || typeof m.render !== "function") { failed("The Mermaid renderer couldn’t load, so only the diagram source is shown."); return; }
-    const id = "mmd-" + Math.abs(hashCode(text)).toString(36);
+    const id = "mmd-" + Math.abs(hashCode(text)).toString(36) + "-" + (++mermaidSeq);   // unique per drawing: two tabs can hold one diagram
     Promise.resolve(m.render(id, String(text))).then((out) => {
       const code = out && (out.svg || out); if (typeof code === "string") box.innerHTML = code;   // strict-mode SVG only
     }).catch((error) => failed("Mermaid couldn’t draw this diagram: " + (error && error.message || String(error))));
   }).catch(() => failed("The Mermaid renderer couldn’t load, so only the diagram source is shown."));
   return box;
 }
-let _mermaidP = null;
+let _mermaidP = null, mermaidSeq = 0;
 function ensureMermaid() {
   if (typeof window !== "undefined" && window.mermaid) return Promise.resolve(window.mermaid);
   if (_mermaidP) return _mermaidP;

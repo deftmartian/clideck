@@ -49,6 +49,15 @@ class Calls {
       fs.renameSync(temp, this.path);
     } catch { this.storageError = 'Cannot save call state. New calls are blocked; check the plugin data directory.'; throw Error(this.storageError); }
   }
+  // Finished calls make room for new ones: drop the oldest ended or failed rows, never an
+  // active or uncertain one, so history cannot block every future call.
+  prune(limit = 100) {
+    for (let index = 0; this.rows.length >= limit && index < this.rows.length;) {
+      const row = this.rows[index];
+      if (TERMINAL.has(row.state)) { this.rows.splice(index, 1); this.live.delete(row.id); }
+      else index++;
+    }
+  }
   summary(row) {
     return { id: row.id, sessionId: row.sessionId, destination: row.destination, state: row.state, createdAt: row.createdAt,
       error: row.error, providerId: row.providerId, maxSeconds: row.maxSeconds, finalized: row.finalized,
@@ -103,7 +112,8 @@ class Calls {
     if (duplicate) { if (duplicate.hash !== hash) throw Error('This requestId belongs to a different brief.'); return this.snapshot(duplicate); }
     if (this.rows.some(r => r.sessionId === sessionId && !TERMINAL.has(r.state))) throw Error('This session already has an active or uncertain call. Inspect voice-agent/status first.');
     if (this.rows.filter(r => !TERMINAL.has(r.state)).length >= 4) throw Error('Four calls are already active or uncertain.');
-    if (this.rows.length >= 100) throw Error('Call history is full. Archive the private call store before starting more calls.');
+    // Finished calls make room; unresolved ones are capped at four above, so history alone never refuses a call.
+    this.prune();
     const row = { id: randomUUID(), sessionId, requestId: value.requestId, hash, destination: value.destination,
       objective: value.objective, maxSeconds: value.maxSeconds, state: 'creating', createdAt: this.now(),
       providerId: '', error: '', finalized: false, usageSeconds: 0, transcript: [], delegations: [], controls: [],
@@ -210,15 +220,24 @@ class Calls {
     this.usage.end(row.id);
     const run = this.live.get(row.id); if (!run) return;
     clearTimeout(run.deadline); clearTimeout(run.flush); clearTimeout(run.finalize);
+    // A finished call keeps no live state, so history pruning can drop it later.
+    if (TERMINAL.has(row.state)) this.live.delete(row.id);
     for (const p of [...run.pending.values()]) p.finish(Error('Call ended before control was confirmed.'));
     run.connection?.close();
   }
-  async stop(row, reason = 'Hangup requested.') {
+  // A call whose creation was interrupted has no provider ID, so nothing can be hung up and stop
+  // alone would leave it uncertain forever (and counting against the active-call limit). After
+  // inspecting OpenAI/carrier history, `stop --acknowledge` records that no call is in progress.
+  async stop(row, reason = 'Hangup requested.', { acknowledge = false } = {}) {
     if (TERMINAL.has(row.state)) return this.snapshot(row);
     const run = this.runtime(row);
     run.controller.abort();
     if (!row.providerId) {
-      row.state = 'uncertain'; this.fault(row, 'No provider call ID is available. Creation may be in flight; inspect call history before retrying.'); this.changed(row); return this.snapshot(row);
+      if (acknowledge && row.state === 'uncertain') {
+        row.state = 'failed'; row.reason = 'Acknowledged after inspecting call history: no call is in progress.';
+        row.error = ''; this.cleanup(row); this.changed(row); return this.snapshot(row);
+      }
+      row.state = 'uncertain'; this.fault(row, 'No provider call ID is available. Creation may be in flight; inspect call history, then use voice-agent/stop <call-id> --acknowledge.'); this.changed(row); return this.snapshot(row);
     }
     if (run.stopPromise) return run.stopPromise;
     run.stopPromise = (async () => {

@@ -17,6 +17,7 @@ function isSessionWorking(session, coordinator) {
 
 function listSessionAgents(entries, sessions, coordinator, caller, projects = [], { all = false } = {}) {
   return entries.flatMap((entry) => {
+    if (entry.sideOf) return [];   // fork: side shells belong to their agent session, not to the team
     if (!all && !sameSessionScope(entry, caller.entry)) return [];
     const session = sessions.get(entry.id);
     const live = Boolean(session && !session.closed);
@@ -42,6 +43,8 @@ function listSessionAgents(entries, sessions, coordinator, caller, projects = []
       lastPreview: taskPreview(working ? currentTask : (live && session.latestUpdate) || entry.lastFinal),
       address: sessionAddress(entry, projects),
       caller: entry.id === caller.entry.id,
+      spawned: Boolean(entry.spawnedBySessionId),
+      spawnedBySessionId: entry.spawnedBySessionId || null,
     }];
   });
 }

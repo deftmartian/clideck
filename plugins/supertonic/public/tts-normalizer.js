@@ -194,7 +194,15 @@ function namedDateParts(text) {
   };
 }
 
+// "may 20" and "march 4" read as ordinary words: a lowercase May or March needs a year or an ordinal.
+function ambiguousMonth(part) {
+  if (!part) return false;
+  const month = part.match(MONTH_TOKEN)?.[0].replace(/\.$/, '');
+  return /^(?:may|march)$/.test(month || '') && !/\b\d{4}$/.test(part) && !/\d(?:st|nd|rd|th)\b/i.test(part);
+}
+
 function namedDateWords(original, first, last, firstDay, lastDate) {
+  if ([first, last, lastDate].some(ambiguousMonth)) return original;
   const start = namedDateParts(first || firstDay);
   const end = last || lastDate ? namedDateParts(last || lastDate) : null;
   if (!start.month) start.month = end.month;
@@ -326,14 +334,16 @@ export function normalizeEnglishPatterns(source, replace = replaceText) {
     (original, hourText, minuteText, secondText, meridiem) => {
       let hour = Number(hourText);
       if (meridiem && (hour < 1 || hour > 12)) return original;
-      if (meridiem) hour %= 12 || 12;
+      if (meridiem) hour = hour % 12 || 12;
       const minute = Number(minuteText);
       const minuteWords = minute === 0 ? "o'clock" : minute < 10 ? `oh ${cardinal(minute)}` : cardinal(minute);
       const seconds = secondText === undefined ? '' : ` and ${cardinal(Number(secondText))} seconds`;
       return `${cardinal(hour)} ${minuteWords}${seconds}${meridiem ? ` ${meridiem.toUpperCase()} M` : ''}`;
     });
-  text = replace(text, new RegExp(`\\b(${NUMBER}(?:\\.\\d+)?)[^\\S\\r\\n]*(ms|s|m|h|d|w)\\b`, 'g'),
-    (_original, value, unit) => durationWords(value, unit));
+  // "10s" and "250 ms" are durations. A spaced "m" is only minutes at the end of a
+  // phrase: "walk 5 m north" is a distance, so it is left alone.
+  text = replace(text, new RegExp(`\\b(${NUMBER}(?:\\.\\d+)?)(?:[^\\S\\r\\n]*(ms)|([smhdw])|[^\\S\\r\\n]+(?:([shdw])|(m)(?![^\\S\\r\\n]+\\p{L})))\\b`, 'gu'),
+    (_original, value, ms, attached, spaced, metres) => durationWords(value, ms || attached || spaced || metres));
   text = replace(text, new RegExp(`\\b(${NUMBER}(?:\\.\\d+)?)\\s*(milliseconds?|msecs?|seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|wks?)\\b`, 'giu'),
     (_original, value, unit) => durationWords(value, unit));
   text = replace(text, new RegExp(`(?<![\\p{L}\\p{N}_.,:/\\\\+−${CURRENCY_SYMBOLS}-])([+−-])(${NUMBER}(?:\\.\\d+)?)(?![\\p{L}\\p{N}_]|[.,:/\\\\-]\\d)`, 'gu'),

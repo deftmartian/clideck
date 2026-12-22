@@ -1,3 +1,4 @@
+const { workerMetadata } = require('./fork/worker-metadata');
 const {
   existsSync,
   mkdirSync,
@@ -5,6 +6,7 @@ const {
   readdirSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } = require('fs');
 const { homedir } = require('os');
@@ -71,6 +73,7 @@ function normalizeEntry(value) {
   if (!value.provider || !value.cwd) return null;
   const assets = normalizeAssets(value.assets);
   return {
+    ...workerMetadata(value),
     id: String(value.id),
     ...wakeSettings(validWakeSettings(value) ? value : {}),
     ...(value.wakeState && { wakeState: { ...value.wakeState } }),
@@ -85,12 +88,15 @@ function normalizeEntry(value) {
     ...(Object.keys(assets).length && { assets }),
     createdAt: value.createdAt || new Date().toISOString(),
     lastActive: value.lastActive || value.createdAt || new Date().toISOString(),
+    ...(value.historyTruncated === true && { historyTruncated: true }),
     ...(value.lastFinal && { lastFinal: String(value.lastFinal) }),
     ...(Number(value.lastAgentAt) > 0 && { lastAgentAt: Number(value.lastAgentAt) }),
     ...(Number(value.lastUserAt) > 0 && { lastUserAt: Number(value.lastUserAt) }),
     ...(value.resumeHandle && { resumeHandle: String(value.resumeHandle) }),
     ...(value.transcriptPath && { transcriptPath: String(value.transcriptPath) }),
     ...(value.commandId && { commandId: String(value.commandId) }),
+    ...(value.shellCwd && { shellCwd: String(value.shellCwd) }),
+    ...(value.resumeOnStart === true && { resumeOnStart: true }),
     ...(value.commandLabel && { commandLabel: String(value.commandLabel) }),
     ...(Object.prototype.hasOwnProperty.call(value, 'projectId') && {
       projectId: value.projectId ? String(value.projectId) : null,
@@ -115,32 +121,54 @@ function writeRegistry(path, text) {
   renameSync(temporary, path);
 }
 
+function retentionMessage(state, limit) {
+  const cap = `${Math.round(limit / 1024 / 1024 * 10) / 10} MiB`;
+  if (state === 'truncated') {
+    return `Only the latest ${cap} of terminal output is kept; older output was trimmed. The agent's conversation is unaffected.`;
+  }
+  if (state === 'uncertain') {
+    return `This terminal output is at the ${cap} cap; older output may have been trimmed. The agent's conversation is unaffected.`;
+  }
+  return '';
+}
+
 class ByteTail {
   constructor(limit, initial = Buffer.alloc(0)) {
     this.limit = limit;
     this.chunks = [];
     this.length = 0;
+    this.truncated = false;
     this.append(initial);
   }
 
   append(value) {
     let buffer = Buffer.isBuffer(value) ? value : Buffer.from(String(value || ''));
-    if (!buffer.length) return;
-    if (buffer.length >= this.limit) {
+    if (!buffer.length) return false;
+    let discarded = false;
+    if (buffer.length > this.limit) {
+      discarded = true;
       this.chunks = [Buffer.from(buffer.subarray(buffer.length - this.limit))];
       this.length = this.limit;
-      return;
-    }
-    this.chunks.push(buffer);
-    this.length += buffer.length;
-    while (this.chunks.length > 1 && this.length - this.chunks[0].length >= this.limit) {
-      this.length -= this.chunks.shift().length;
-    }
-    if (this.length > this.limit) {
-      const overflow = this.length - this.limit;
-      this.chunks[0] = Buffer.from(this.chunks[0].subarray(overflow));
+    } else if (buffer.length === this.limit) {
+      discarded = this.length > 0;
+      this.chunks = [buffer];
       this.length = this.limit;
+    } else {
+      this.chunks.push(buffer);
+      this.length += buffer.length;
+      while (this.chunks.length > 1 && this.length - this.chunks[0].length >= this.limit) {
+        this.length -= this.chunks.shift().length;
+        discarded = true;
+      }
+      if (this.length > this.limit) {
+        const overflow = this.length - this.limit;
+        this.chunks[0] = Buffer.from(this.chunks[0].subarray(overflow));
+        this.length = this.limit;
+        discarded = true;
+      }
     }
+    if (discarded) this.truncated = true;
+    return discarded;
   }
 
   buffer() {
@@ -167,7 +195,11 @@ class SessionPersistence {
     this.now = options.now || (() => new Date().toISOString());
     this.entries = new Map();
     this.history = new Map();
+    this.historyReadErrors = new Set();
     this.historyTimers = new Map();
+    // Fork: tails changed since their last write. Autosave rewrites only these; a closed or merely read
+    // tail is dropped from memory once it is on disk.
+    this.historyDirty = new Set();
     this.registryTimer = null;
     this.closed = false;
     ensurePrivateDataDir(this.dataDir);
@@ -231,7 +263,13 @@ class SessionPersistence {
   scheduleRegistry() {
     if (this.closed) return;
     clearTimeout(this.registryTimer);
-    this.registryTimer = setTimeout(() => this.saveRegistry(), this.debounceMs);
+    this.registryTimer = setTimeout(() => {
+      try {
+        this.saveRegistry();
+      } catch (error) {
+        console.warn(`CliDeck persistence: deferred registry save failed (${error.code || error.message || 'write error'}).`);
+      }
+    }, this.debounceMs);
     this.registryTimer.unref?.();
   }
 
@@ -253,6 +291,7 @@ class SessionPersistence {
   register(session) {
     const timestamp = this.now();
     const entry = {
+      ...workerMetadata(session),
       id: session.id,
       ...wakeSettings(session),
       provider: session.provider.id,
@@ -328,30 +367,86 @@ class SessionPersistence {
 
   readHistory(id) {
     const key = String(id);
-    if (this.history.has(key)) return this.history.get(key);
+    const pending = this.history.get(key);
+    if (pending && !this.historyReadErrors.has(key)) return pending;
     const path = this.historyPath(key);
     let buffer = Buffer.alloc(0);
     try {
-      if (path && existsSync(path)) buffer = readFileSync(path);
-    } catch {}
+      if (path) buffer = readFileSync(path);
+    } catch (error) {
+      if (error.code !== 'ENOENT') {
+        if (!this.historyReadErrors.has(key)) {
+          console.warn(`CliDeck history: cannot read ${path}; preserving the file until reading succeeds (${error.code || 'read error'}).`);
+        }
+        this.historyReadErrors.add(key);
+        const tail = pending || new ByteTail(this.historyLimit);
+        this.history.set(key, tail);
+        return tail;
+      }
+    }
     const tail = new ByteTail(this.historyLimit, buffer);
+    // Output received during a read failure must follow, never replace, the saved tail.
+    if (pending) {
+      tail.append(pending.buffer());
+      tail.truncated ||= pending.truncated;
+      if (tail.truncated && this.entries.get(key)?.historyTruncated !== true) {
+        this.update(key, { historyTruncated: true });
+      }
+    }
+    this.historyReadErrors.delete(key);
     this.history.set(key, tail);
     return tail;
   }
 
   historyTail(id) {
-    return this.readHistory(id).toString();
+    const text = this.readHistory(id).toString();
+    this.evictHistory(id);   // reading a dormant session's history must not pin up to 2 MiB for the engine's life
+    return text;
+  }
+
+  historyRetention(id) {
+    const key = String(id);
+    const entry = this.entries.get(key);
+    const tail = this.history.get(key);
+    let bytes = tail ? tail.length : 0;
+    if (!tail) {
+      const path = this.historyPath(key);
+      try {
+        if (path && existsSync(path)) bytes = statSync(path).size;
+      } catch { /* a missing history file is an empty tail */ }
+    }
+    const flagged = entry?.historyTruncated === true || tail?.truncated === true;
+    let state = 'full';
+    if (bytes > 0 && flagged) state = 'truncated';
+    else if (bytes >= this.historyLimit) state = 'uncertain';
+    const message = retentionMessage(state, this.historyLimit);
+    return {
+      state,
+      limit: this.historyLimit,
+      bytes,
+      ...(message && { message }),
+    };
   }
 
   appendHistory(id, data) {
-    if (this.closed || !this.entries.has(String(id))) return;
+    if (this.closed || !this.entries.has(String(id))) return false;
     const key = String(id);
-    this.readHistory(key).append(data);
-    this.touch(key);
+    const entry = this.entries.get(key);
+    const already = entry.historyTruncated === true;
+    const discarded = this.readHistory(key).append(data);
+    this.historyDirty.add(key);
+    this.touch(key, discarded ? { historyTruncated: true } : {});
     clearTimeout(this.historyTimers.get(key));
-    const timer = setTimeout(() => this.flushHistory(key), this.debounceMs);
+    const timer = setTimeout(() => {
+      try {
+        this.flushHistory(key);
+      } catch (error) {
+        console.warn(`CliDeck persistence: deferred history flush failed for ${key} (${error.code || error.message || 'write error'}).`);
+      }
+    }, this.debounceMs);
     timer.unref?.();
     this.historyTimers.set(key, timer);
+    return Boolean(discarded && !already);
   }
 
   flushHistory(id) {
@@ -360,20 +455,28 @@ class SessionPersistence {
     clearTimeout(this.historyTimers.get(key));
     this.historyTimers.delete(key);
     const path = this.historyPath(key);
-    const history = this.history.get(key);
-    if (!path || !history) return;
+    const history = this.historyReadErrors.has(key) ? this.readHistory(key) : this.history.get(key);
+    if (!path || !history || this.historyReadErrors.has(key)) return;
     const temporary = `${path}.${process.pid}.tmp`;
-    writeFileSync(temporary, history.buffer());
+    writeFileSync(temporary, history.buffer(), { mode: 0o600 });
     renameSync(temporary, path);
+    this.historyDirty.delete(key);
   }
 
   markClosed(session) {
+    // Shutdown records dimensions only. lastActive stays at the last real
+    // input or output so a restart does not look like new activity.
     this.update(session.id, {
       cols: session.cols,
       rows: session.rows,
-      lastActive: this.now(),
     }, true);
     this.flushHistory(session.id);
+    this.evictHistory(session.id);
+  }
+
+  evictHistory(id) {
+    const key = String(id);
+    if (!this.historyDirty.has(key) && !this.historyReadErrors.has(key)) this.history.delete(key);
   }
 
   remove(id) {
@@ -383,6 +486,8 @@ class SessionPersistence {
     clearTimeout(this.historyTimers.get(key));
     this.historyTimers.delete(key);
     this.history.delete(key);
+    this.historyDirty.delete(key);
+    this.historyReadErrors.delete(key);
     const path = this.historyPath(key);
     if (path) rmSync(path, { force: true });
     this.saveRegistry();
@@ -392,7 +497,10 @@ class SessionPersistence {
   flush() {
     if (this.closed) return;
     this.saveRegistry();
-    for (const id of this.history.keys()) this.flushHistory(id);
+    // A tail that failed to read is retried by flushHistory, so it counts as pending too.
+    for (const id of this.history.keys()) {
+      if (this.historyDirty.has(id) || this.historyReadErrors.has(id)) this.flushHistory(id);
+    }
   }
 
   close() {

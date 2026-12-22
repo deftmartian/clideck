@@ -18,5 +18,4 @@ export function initTitle() {
   apply();
   store.on("active", apply);                                   // selection changed (or cleared)
   store.on("session:update", (id) => { if (id === store.activeId) apply(); });   // active session renamed / moved project
-  store.on("reset", apply);                                    // reconnect wipe → back to plain 'CliDeck' until re-selected
 }

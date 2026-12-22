@@ -2,7 +2,12 @@ const { randomUUID } = require('crypto');
 
 // An agent's speak request waits for ONE browser to read it to the end (the CLI allows an hour).
 // The reading browser checks in every 20 s, so a closed or reloaded window fails fast instead.
-const CLAIM_MS = 5_000;
+// How long an agent's request waits for a browser to claim it. The environment variable exists so
+// tests can shorten the window; a missing or out-of-range value keeps the default.
+const CLAIM_DEFAULT_MS = 5_000;
+const claimOverride = Number(process.env.CLIDECK_SUPERTONIC_CLAIM_MS);
+const CLAIM_MS = Number.isFinite(claimOverride) && claimOverride >= 10 && claimOverride <= 60_000
+  ? claimOverride : CLAIM_DEFAULT_MS;
 const IDLE_MS = 90_000;
 const DEADLINE_MS = 55 * 60_000;
 const MAX_MESSAGE = 300;

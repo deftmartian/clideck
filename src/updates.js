@@ -1,14 +1,18 @@
 const { getUpdateStatus } = require('./update-check');
+const packageInfo = require('../package.json');
 const { createUpdateInstaller } = require('./update-install');
 
 const CHECK_INTERVAL = 6 * 60 * 60 * 1000;
 const RETRY_INTERVAL = 5 * 60 * 1000;
 
 class Updates {
-  constructor({ currentVersion = require('../package.json').version, check = getUpdateStatus,
+  constructor({ currentVersion = packageInfo.version,
+    upstreamVersion = currentVersion === packageInfo.version && packageInfo.clideckUpdatePolicy === 'local'
+      ? packageInfo.clideckUpstreamVersion : undefined, check = getUpdateStatus,
     installer = createUpdateInstaller(), onChange = () => {}, now = Date.now,
-    schedule = setTimeout, cancel = clearTimeout } = {}) {
+    schedule = setTimeout, cancel = clearTimeout, offline = () => require('./network-guard').offline() } = {}) {
     this.currentVersion = currentVersion;
+    this.comparisonVersion = upstreamVersion || currentVersion;
     this.checkRegistry = check;
     this.installer = installer;
     this.onChange = onChange;
@@ -21,6 +25,7 @@ class Updates {
     this.timer = null;
     this.lastCheck = -Infinity;
     this.closed = false;
+    this.offline = offline;
   }
 
   snapshot() { return { ...this.state }; }
@@ -37,11 +42,14 @@ class Updates {
     if (this.now() - this.lastCheck < 10_000) return Promise.resolve(this.snapshot());
     this.lastCheck = this.now();
     this.cancel(this.timer);
+    // Fork: no registry traffic at all under CLIDECK_OFFLINE, and no retry timer.
+    if (this.offline()) return Promise.resolve(this.publish({ canInstall: false, state: 'offline',
+      error: 'Offline mode (CLIDECK_OFFLINE): CliDeck does not check for updates. Agent sessions keep their network access.' }));
     this.publish({ ...this.state, state: 'checking', error: undefined });
     this.checking = Promise.resolve().then(async () => {
       try {
         const [result, capability] = await Promise.all([
-          this.checkRegistry({ currentVersion: this.currentVersion }), this.installer.capability(),
+          this.checkRegistry({ currentVersion: this.comparisonVersion }), this.installer.capability(),
         ]);
         this.publish({ ...capability, ...result });
       } catch {

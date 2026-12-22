@@ -1,6 +1,6 @@
 const { createHash, randomUUID } = require('node:crypto');
 const { createWriteStream } = require('node:fs');
-const { mkdir, lstat, access, chmod, rename, rm } = require('node:fs/promises');
+const { mkdir, lstat, stat, access, chmod, rename, rm } = require('node:fs/promises');
 const { constants } = require('node:fs');
 const { join } = require('node:path');
 const { release, homedir } = require('node:os');
@@ -40,7 +40,16 @@ async function download(build, path, { signal, fetchImpl = fetch, onProgress = (
   if (bytes !== build.bytes || hash.digest('hex') !== build.sha256) throw Error('gog download failed checksum verification. Nothing was installed; refresh to retry.');
 }
 
-function createInstaller({ dataDir, locate = findGog, fetchImpl = fetch, build: suppliedBuild, platform = process.platform,
+// The argument filtering in server.js was checked against one gog release. A different gog may
+// add commands or flags it does not know, so an unknown version is never used silently.
+async function gogVersion(path, env) {
+  try {
+    const result = await promisify(execFile)(path, ['--version'], { env, timeout: 10_000, maxBuffer: 64 * 1024 });
+    return result.stdout.trim().split(/\s/)[0];
+  } catch { return ''; }
+}
+
+function createInstaller({ dataDir, locate = findGog, versionOf = gogVersion, fetchImpl = fetch, build: suppliedBuild, platform = process.platform,
   arch = process.arch, osRelease = release(), env = process.env, home = homedir(), onProgress = () => {}, timeoutMs = 150_000 } = {}) {
   const controller = new AbortController(), runFile = promisify(execFile);
   let pending = null, state = { state: 'checking', source: null, message: 'Preparing your Google connection…' };
@@ -79,17 +88,42 @@ function createInstaller({ dataDir, locate = findGog, fetchImpl = fetch, build: 
       return ready(binary, 'managed');
     } finally { await rm(staging, { recursive: true, force: true }); }
   }
+  // Every Google command asks for the executable, so the version probe is remembered per file.
+  const versions = new Map();
+  let skipped = '';
+  async function cachedVersion(path) {
+    let key = '';
+    try { const info = await stat(path); key = `${info.mtimeMs}:${info.size}`; } catch { /* a stand-in path: just ask */ }
+    const known = versions.get(path);
+    if (key && known?.key === key) return known.version;
+    const version = await versionOf(path, env);
+    if (key) versions.set(path, { key, version });
+    return version;
+  }
   async function ensure(configured = '') {
+    skipped = '';
     try {
       controller.signal.throwIfAborted();
-      try { const path = await locate(configured, env, home); controller.signal.throwIfAborted(); return ready(path, configured ? 'custom' : 'system'); }
-      catch (error) { if (configured || error.code !== 'GOG_NOT_FOUND') throw error; }
+      const wanted = `v${suppliedBuild?.version || VERSION}`;
+      try {
+        const path = await locate(configured, env, home);
+        controller.signal.throwIfAborted();
+        const found = await cachedVersion(path);
+        controller.signal.throwIfAborted();
+        if (found === wanted) return ready(path, configured ? 'custom' : 'system');
+        if (configured) {
+          throw Error(`The gog at ${path} reports ${found || 'no version'}, but CliDeck's command filtering was checked against ${wanted}. Use ${wanted}, or clear this setting and let CliDeck install it.`);
+        }
+        // A different gog found on PATH is ignored: CliDeck installs and uses its own verified copy.
+        skipped = `Found gog ${found || 'with no version'} at ${path}, which was skipped; CliDeck needs ${wanted}.`;
+      } catch (error) { if (configured || error.code !== 'GOG_NOT_FOUND') throw error; }
       controller.signal.throwIfAborted();
       if (!pending) pending = install().finally(() => { pending = null; });
       return await pending;
     } catch (error) {
       const message = controller.signal.aborted ? 'Google Workspace was disabled during gog installation.'
-        : error.name === 'TimeoutError' || error.name === 'AbortError' ? 'gog installation took too long. Refresh to retry.' : error.message;
+        : error.name === 'TimeoutError' || error.name === 'AbortError' ? 'gog installation took too long. Refresh to retry.'
+          : skipped ? `${error.message} ${skipped}` : error.message;
       update({ state: 'error', source: state.source, message }); throw Error(message);
     }
   }

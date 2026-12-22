@@ -1,12 +1,16 @@
+const { workerMetadata } = require('./fork/worker-metadata');
 const { EventEmitter } = require('events');
 const { randomUUID } = require('crypto');
 const { delimiter, join } = require('path');
 const pty = require('./pty');
+const { desktopEnvironment } = require('./desktop-env');
 const { Screen } = require('./screen');
-const { migrateLegacyHooks } = require('./legacy-hooks');
 const { hasNonemptyFile, waitForNonemptyFile } = require('./transcript-file');
 const { augmentedPath } = require('./custom-command');
 const { nativeProfile } = require('./session-archive');
+const lifecycle = require('./fork/lifecycle');
+const { pasteSafe } = require('./fork/prompt-text');
+const { clampTerminalSize } = require('./fork/terminal-size');
 const { wakeSettings, betweenWakes, autoClearAt, firstMessage } = require('./session-wake');
 const { resetBeforeWake } = require('./wake-reset');
 const { taskPreview } = require('./task-preview');
@@ -15,22 +19,28 @@ const BRACKETED_PASTE_START = '\x1b[200~';
 const BRACKETED_PASTE_END = '\x1b[201~';
 const TRANSCRIPT_READY_TIMEOUT_MS = 5000;
 const CLOSE_GRACE_MS = 1500;
-const OUTPUT_BATCH_MS = 100;
+const OUTPUT_BATCH_MS = 16;
+// Fork: the browser wants 16 ms output frames, but screen parsing and provider analysis are 6x dearer
+// per flush than upstream's 100 ms cadence assumed. Output stays at 16 ms; analysis runs at most this often.
+const SCREEN_BATCH_MS = 100;
+// Only prompts still visible in the 2,000-line screen can match, and every flush builds a Set from them.
+const MAX_USER_PROMPTS = 64;
+const RESUME_OVERLAP = 512;
 const USER_ACTIVITY_GRACE_MS = 4000;
 // xterm sends focus/device/cursor/colour reports through the same onData path as
 // keystrokes. They still belong on the PTY, but cannot take ownership of a turn.
-const TERMINAL_REPORT = /^(?:\x1b\[(?:[IO]|\??\d+;\d+R|[?>][\d;]*c|0n|\?[\d;]+u)|\x1b\](?:4;\d+|10|11|12);rgb:[\da-f/]+(?:\x07|\x1b\\))+$/i;
+const TERMINAL_REPORT = /^(?:\x1b\[(?:[IO]|\??\d+;\d+R|[?>][\d;]*c|0n|\?[\d;]+u)|\x1b\](?:4;\d+|10|11|12);rgb:[\da-f/]+(?:\x07|\x1b\\)|\x1b_G[^\x1b]*\x1b\\)+$/i;
 const COLORFGBG_BY_THEME = {
   light: '0;15',
   dark: '15;0',
 };
 
-function normalizePaste(text) {
-  return text.replace(/\r\n?/g, '\n').replace(/\x1b/g, '\\x1b');
-}
+// Fork: drop every control character that could end the bracketed paste, not only ESC.
+const normalizePaste = pasteSafe;
 
 function sessionEnvironment(launchEnv, sessionId, port, colorfgbg, serverUrl = `http://127.0.0.1:${port}`) {
   return {
+    ...desktopEnvironment({ ...process.env, ...launchEnv }),
     ...process.env,
     ...launchEnv,
     PATH: [join(__dirname, 'bin'), augmentedPath(launchEnv?.PATH || process.env.PATH)].join(delimiter),
@@ -47,6 +57,7 @@ function sessionEnvironment(launchEnv, sessionId, port, colorfgbg, serverUrl = `
 class AgentSession extends EventEmitter {
   constructor(options) {
     super();
+    Object.assign(this, workerMetadata(options));
     this.provider = options.provider;
     if (!this.provider) throw new Error('provider is required');
     this.id = options.id || randomUUID();
@@ -58,8 +69,7 @@ class AgentSession extends EventEmitter {
       this.projectId = options.projectId || null;
     }
     this.cwd = options.cwd || process.cwd();
-    this.cols = Number(options.cols || 120);
-    this.rows = Number(options.rows || 40);
+    ({ cols: this.cols, rows: this.rows } = clampTerminalSize(options.cols || 120, options.rows || 40));
     this.port = options.port;
     this.serverUrl = options.serverUrl || `http://127.0.0.1:${this.port}`;
     this.muted = options.muted === true;
@@ -114,6 +124,10 @@ class AgentSession extends EventEmitter {
     this.closed = false;
     this.sessionStarted = !this.provider.requiresSessionStart;
     this.submitTimer = null;
+    this.inputSubmitTimer = null;
+    this.queuedInput = [];
+    this.queuedInputBytes = 0;
+    this.attachmentFrames = null;
     this.submitRetryTimer = null;
     this.promptSubmitDelay = options.promptSubmitDelay
       || ((length) => Math.min(1500, Math.max(250, 200 + Math.ceil(length / 100) * 75)));
@@ -127,7 +141,13 @@ class AgentSession extends EventEmitter {
     this.terminalModeTail = '';
     this.bracketedPasteMode = false;
     this.outputBatchMs = Number(options.outputBatchMs ?? OUTPUT_BATCH_MS);
+    this.screenBatchMs = Number(options.screenBatchMs ?? options.outputBatchMs ?? SCREEN_BATCH_MS);
+    this.lastScreenFlushAt = 0;
+    this.screenTimer = null;
     this.closeKillTimer = null;
+    this.forceKill = null;
+    this.killGraceMs = Number(options.killGraceMs ?? lifecycle.KILL_GRACE_MS);
+    this.killReapMs = Number(options.killReapMs ?? lifecycle.REAP_WAIT_MS);
     this.launchOptions = options.providerOptions || {};
     this.launchCleanup = () => {};
     this.terminal = null;
@@ -141,6 +161,8 @@ class AgentSession extends EventEmitter {
     this.activeHookTurn = '';
     this.observedCodexTurn = '';
     this.completedHookTurns = new Set();
+    this.grokActivePromptId = '';
+    this.grokSeenPromptIds = new Set();
     this.contextTranscriptPath = String(options.contextTranscriptPath || '');
     this.stopContextMonitor = () => {};
     this.resumeHandle = String(this.launchOptions.resumeHandle || '');
@@ -162,15 +184,20 @@ class AgentSession extends EventEmitter {
       sessionId: this.id,
       hookToken: this.hookToken,
     });
-    const extraArgs = Array.isArray(this.launchOptions.extraArgs)
-      ? this.launchOptions.extraArgs.filter((value) => typeof value === 'string')
+    const suppliedExtraArgs = launch.extraArgs ?? this.launchOptions.extraArgs;
+    const extraArgs = Array.isArray(suppliedExtraArgs)
+      ? suppliedExtraArgs.filter((value) => typeof value === 'string')
       : [];
+    if (launch.resumeHandle && !this.resumeHandle) {
+      this.resumeHandle = launch.resumeHandle;
+      this.emit('resume-metadata', { handle: launch.resumeHandle });
+    }
+    this.nativeScroll = launch.nativeScroll === true;
     this.launchCleanup = launch.cleanup || (() => {});
     const env = sessionEnvironment(launch.env, this.id, this.port, this.colorfgbg, this.serverUrl);
     // Keep only the transcript boundary, never the environment/credentials.
     const args = [...extraArgs, ...(launch.args || [])];
     this.archiveProfileRoot = nativeProfile(this.provider.id, env, this.cwd, args);
-    migrateLegacyHooks(this.provider.id, env, this.cwd);
     try {
       this.terminal = pty.spawn(launch.command, args, {
         name: 'xterm-256color',
@@ -178,6 +205,7 @@ class AgentSession extends EventEmitter {
         rows: this.rows,
         cwd: this.cwd,
         env,
+        keepEnv: Object.keys(launch.env || {}),
       });
     } catch (error) {
       this.launchCleanup();
@@ -201,12 +229,14 @@ class AgentSession extends EventEmitter {
       modelOverride: this.modelOverride,
       live: true,
       bracketedPaste: this.bracketedPasteMode,
+      nativeScroll: this.nativeScroll === true,
       projectId: this.projectId ?? null,
       awaitingFirstReply: this.awaitingFirstReply,
       ...(this.lastAgentAt && { lastAgentAt: this.lastAgentAt }),
       ...(this.lastUserAt && { lastUserAt: this.lastUserAt }),
       ...(this.contextUsage !== undefined && { contextUsage: this.contextUsage }),
       ...(this.commandId && { commandId: this.commandId, label: this.commandLabel }),
+      ...(this.sideOf && { sideOf: this.sideOf }),
       ...createdFields,
     });
   }
@@ -321,18 +351,20 @@ class AgentSession extends EventEmitter {
     if (this.outputTimer) return;
     const delay = this.outputBatchMs - (Date.now() - this.lastOutputFlushAt);
     if (delay <= 0) {
-      this.flushPending();
+      this.flushPending(false);
       return;
     }
-    this.outputTimer = setTimeout(() => this.flushPending(), delay);
+    this.outputTimer = setTimeout(() => this.flushPending(false), delay);
     this.outputTimer.unref?.();
   }
 
-  flushPending() {
+  // `force` (the default) also analyses the screen now; the output timer passes false so analysis is throttled.
+  flushPending(force = true) {
     const hadOutput = Boolean(this.outputBuffer);
     this.flushOutput();
     this.flushTerminalModes();
-    this.flushScreen();
+    if (force || !this.screenBuffer || Date.now() - this.lastScreenFlushAt >= this.screenBatchMs) this.flushScreen();
+    else this.scheduleScreenFlush();
     if (hadOutput) this.lastOutputFlushAt = Date.now();
   }
 
@@ -345,8 +377,21 @@ class AgentSession extends EventEmitter {
     this.emit('event', { type: 'output', sessionId: this.id, data });
   }
 
+  scheduleScreenFlush() {
+    if (this.screenTimer) return;
+    const delay = Math.max(0, this.screenBatchMs - (Date.now() - this.lastScreenFlushAt));
+    this.screenTimer = setTimeout(() => {
+      this.screenTimer = null;
+      if (!this.closed) this.flushScreen();
+    }, delay);
+    this.screenTimer.unref?.();
+  }
+
   flushScreen() {
     if (!this.screenBuffer) return;
+    clearTimeout(this.screenTimer);
+    this.screenTimer = null;
+    this.lastScreenFlushAt = Date.now();
     const data = this.screenBuffer;
     this.screenBuffer = '';
     if (this.restarting) return;
@@ -429,7 +474,8 @@ class AgentSession extends EventEmitter {
     const stop = this.provider.watchContextUsage(
       value,
       (usage) => this.setContextUsage(usage),
-      { onReset: () => { this.observedCodexTurn = ''; }, onTurn: (event) => {
+      { onModel: (model) => this.setModel(model),
+        onReset: () => { this.observedCodexTurn = ''; }, onTurn: (event) => {
         if (!this.closed && !this.closeRequested && this.contextTranscriptPathActive === value) {
           this.handleCodexTurn(event);
         }
@@ -491,7 +537,9 @@ class AgentSession extends EventEmitter {
     }
 
     // Antigravity draws its prompt while still signing in. Its native idle status marks it ready.
-    if (this.sessionStarted && this.status === null && !this.awaitingNativeIdle && hasInputPrompt(lines)) {
+    // Fork: providers may read the faint-free view (Claude: its "Try …" placeholder is not input);
+    // others ignore the second argument, since their idle markers can themselves be faint.
+    if (this.sessionStarted && this.status === null && !this.awaitingNativeIdle && hasInputPrompt(lines, this.screen.linesWithoutFaint?.())) {
       this.setStatus('idle');
     }
 
@@ -505,24 +553,32 @@ class AgentSession extends EventEmitter {
   }
 
   handleOutput(data) {
+    if (this.closed) return;
     this.queueOutput(data, Boolean(this.provider.screen));
     if (this.restarting) return;
-    if (!this.resumeHandle && this.provider.captureResumeHandle) {
-      this.resumeOutput = `${this.resumeOutput}${data}`.slice(-64 * 1024);
+    // Fork: scan each new chunk plus a short overlap (a handle split across chunks), not the last 64 KiB. A
+    // command that never prints a handle then costs one pass over its output, for its whole life, and a resume
+    // line printed on exit is still found however much came before it.
+    if (!this.resumeHandle && this.provider.captureResumeHandle && this.provider.canResume !== false) {
+      this.resumeOutput = `${this.resumeOutput}${data}`;
       const handle = this.provider.captureResumeHandle(this.resumeOutput);
+      this.resumeOutput = this.resumeOutput.slice(-RESUME_OVERLAP);
       if (handle) {
         this.resumeHandle = handle;
         this.emit('resume-metadata', { handle });
       }
     }
-    if (this.provider.statusFromActivity) {
+    if (this.provider.statusFromActivity && !this.closeRequested) {
       this.setStatus('working');
       clearTimeout(this.activityTimer);
       this.activityTimer = setTimeout(() => {
+        this.activityTimer = null;
+        if (this.closed || this.closeRequested) return;
         this.flushPending();
         if (this.provider.finalizeOnActivityIdle && !this.menu.length) this.finalizeTurn();
         this.setStatus('idle');
       }, this.provider.activityIdleMs);
+      this.activityTimer.unref?.();
       return;
     }
     if (this.closeRequested) this.flushScreen();
@@ -549,13 +605,14 @@ class AgentSession extends EventEmitter {
     if (preview) this.currentTask = preview;
   }
 
-  finalizeTurn() {
+  finalizeTurn({ reportUnsuccessful = true } = {}) {
     if (!this.turnOpen) return;
     let replied = false;
     const hasCanonicalFinal = Boolean(this.pendingFinalText);
     const candidate = this.pendingFinalText
       || (this.provider.screenFinalFallback === false ? '' : this.currentCandidate());
-    if (candidate && (hasCanonicalFinal || candidate !== this.baselineCandidate)) {
+    const published = candidate && (hasCanonicalFinal || candidate !== this.baselineCandidate);
+    if (published) {
       if (candidate !== this.lastUpdate) {
         this.lastUpdate = candidate;
         this.emitAgentUpdate(candidate);
@@ -575,6 +632,8 @@ class AgentSession extends EventEmitter {
     this.baselineCandidate = candidate;
     this.lastUpdate = '';
     this.pendingFinalText = '';
+    this.releaseGrokPrompt();
+    if (!published && reportUnsuccessful) this.emitProtocol('turn.failed', { error: 'no_answer' });
     return replied;
   }
 
@@ -589,11 +648,14 @@ class AgentSession extends EventEmitter {
     this.pendingFinal = false;
     const started = this.turnStarted;
     this.turnStarted = false;
-    if (!this.finalizeTurn() && started) this.emit('turn-without-reply');
+    // Fork: a late idle notification can land between an ask's paste and Claude's start hook; that turn has not failed.
+    const reportUnsuccessful = started || this.provider.id !== 'claude-code';
+    if (!this.finalizeTurn({ reportUnsuccessful }) && started) this.emit('turn-without-reply');
     this.setStatus('idle');
   }
 
   cancelTurn() {
+    const active = this.turnOpen || this.pendingFinal;
     this.interrupted = !this.freshConversation;
     this.completedAt = this.interrupted ? this.now() : 0;
     this.saveWakeState();
@@ -602,20 +664,45 @@ class AgentSession extends EventEmitter {
     this.pendingFinal = false;
     this.pendingFinalText = '';
     this.turnOpen = false;
-    if (this.turnStarted) this.emit('turn-without-reply');
+    const started = this.turnStarted;
     this.turnStarted = false;
     this.currentTask = '';
     this.lastUpdate = '';
+    this.releaseGrokPrompt();
     this.setStatus('idle');
+    // The coded event goes first: an ask reports it, and 'turn-without-reply' is the backstop.
+    if (active) this.emitProtocol('turn.cancelled', { error: 'cancelled' });
+    if (started) this.emit('turn-without-reply');
+  }
+
+  failTurn(error) {
+    const active = this.turnOpen || this.pendingFinal;
+    this.interrupted = !this.freshConversation;
+    this.completedAt = this.interrupted ? this.now() : 0;
+    this.saveWakeState();
+    this.endReply('The agent failed before answering.');
+    this.pendingPromptEchoes = [];
+    this.pendingFinal = false;
+    this.pendingFinalText = '';
+    this.turnOpen = false;
+    const started = this.turnStarted;
+    this.turnStarted = false;
+    this.currentTask = '';
+    this.lastUpdate = '';
+    this.releaseGrokPrompt();
+    this.setStatus('idle');
+    if (active) this.emitProtocol('turn.failed', { error });
+    if (started) this.emit('turn-without-reply');
   }
 
   settlePendingFinal() {
-    if (!this.pendingFinal || !this.provider.screen.hasSettledPrompt(this.screen.lines())) return;
+    if (!this.pendingFinal || !this.provider.screen.hasSettledPrompt(this.screen.lines(), this.screen.linesWithoutFaint?.())) return;
     this.finishTurn(true);
   }
 
   handleHook(route, payload = {}) {
     this.flushScreen();
+    if (this.grokHookIgnored(route, payload)) return;
     const turnId = this.provider.id === 'codex' && typeof payload.turn_id === 'string' ? payload.turn_id : '';
     // Once a native continuation identifies the current turn, an untagged late
     // hook cannot safely finish it. The matching rollout completion still can.
@@ -641,7 +728,8 @@ class AgentSession extends EventEmitter {
       if (!this.provider.userText) this.updateTask(payload.prompt);
     }
     if (turnId && route === 'start' && turnId === this.activeHookTurn) return;
-    if (turnId && (route === 'stop' || route === 'idle') && this.activeHookTurn && turnId !== this.activeHookTurn) return;
+    const codexEnding = route === 'stop' || route === 'idle' || route === 'stop-failure' || route === 'stop-cancelled';
+    if (turnId && codexEnding && this.activeHookTurn && turnId !== this.activeHookTurn) return;
     this.setModel(this.provider.model?.(payload));
     if (route === 'context') {
       if (this.provider.id === 'antigravity') {
@@ -678,6 +766,13 @@ class AgentSession extends EventEmitter {
       this.queuedPrompt = false;
       if (this.provider.id === 'gemini') this.wakeTokens = payload.wakeTokens ?? null;
       this.completeHookTurn(turnId);
+      const reason = String(payload.reason || '');
+      // A Grok session-end Stop is observe-only. Its text is not the answer.
+      if (this.provider.id === 'grok' && reason && reason !== 'end_turn') {
+        this.analyzeScreen();
+        this.failTurn('no_answer');
+        return;
+      }
       this.pendingFinalText = this.provider.finalText?.(payload) || '';
       this.analyzeScreen();
       if (this.provider.finalizeOnStop) {
@@ -686,6 +781,24 @@ class AgentSession extends EventEmitter {
       }
       this.pendingFinal = true;
       this.settlePendingFinal();
+      return;
+    }
+    if (route === 'stop-failure') {
+      this.completeHookTurn(turnId);
+      this.analyzeScreen();
+      this.failTurn('provider_error');
+      return;
+    }
+    if (route === 'stop-cancelled') {
+      this.completeHookTurn(turnId);
+      this.analyzeScreen();
+      this.cancelTurn();
+      return;
+    }
+    if (route === 'idle' && this.provider.id === 'codex') {
+      this.completeHookTurn(turnId);
+      this.analyzeScreen();
+      this.cancelTurn();
       return;
     }
     if (route === 'idle' || route === 'session-end') {
@@ -722,6 +835,7 @@ class AgentSession extends EventEmitter {
   }
 
   completeHookTurn(turnId) {
+    turnId ||= this.activeHookTurn;
     if (!turnId) return;
     this.completedHookTurns.add(turnId);
     if (this.completedHookTurns.size > 32) this.completedHookTurns.delete(this.completedHookTurns.values().next().value);
@@ -817,7 +931,7 @@ class AgentSession extends EventEmitter {
 
   sendPrompt(text, { fromUser = false, requireIdle = false, origin = 'agent', requestId = randomUUID() } = {}) {
     const prompt = String(text || '').trim();
-    if (!prompt || !this.terminal || this.closed) return false;
+    if (!prompt || !this.terminal || this.closed || this.attachmentFrames) return false;
     this.flushScreen();
     const options = { origin: fromUser ? 'desktop' : origin, requestId };
     const deliver = () => {
@@ -862,7 +976,7 @@ class AgentSession extends EventEmitter {
 
   steerPrompt(text) {
     const prompt = String(text || '').trim();
-    if (!prompt || !this.terminal || this.closed || this.isUserTyping() || this.isSubmitting()) return false;
+    if (!prompt || !this.terminal || this.closed || this.attachmentFrames || this.isUserTyping() || this.isSubmitting()) return false;
     this.flushScreen();
     if (this.menu.length) return false;
     this.endReply('Another request was steered into this turn. Check the conversation in CliDeck.');
@@ -883,6 +997,7 @@ class AgentSession extends EventEmitter {
     const pending = { completion, resolve, prompt, echo, submitted: false, newTurn: retryWhenIdle };
     this.pendingSubmission = pending;
     this.userPrompts.push(prompt);
+    if (this.userPrompts.length > MAX_USER_PROMPTS) this.userPrompts.splice(0, this.userPrompts.length - MAX_USER_PROMPTS);
     if (this.provider.userText) {
       this.pendingPromptEchoes.push(echo);
       if (this.pendingPromptEchoes.length > 32) this.pendingPromptEchoes.shift();
@@ -893,7 +1008,9 @@ class AgentSession extends EventEmitter {
     clearTimeout(this.submitTimer);
     clearTimeout(this.submitRetryTimer);
     this.submitTimer = this.submitRetryTimer = null;
+    this.clearPendingInput();
     clearTimeout(this.activityTimer);
+    this.activityTimer = null;
     this.submitTimer = setTimeout(() => {
       this.submitTimer = null;
       if (!this.closed && this.pendingSubmission === pending) {
@@ -920,11 +1037,13 @@ class AgentSession extends EventEmitter {
     }
   }
 
-  writeInput(data, { fromUser = false } = {}) {
+  // `replay` marks input CliDeck already accepted (paced attachment frames, queued
+  // keystrokes): its origin was recorded when it arrived, so it is not re-attributed.
+  writeInput(data, { fromUser = false, replay = false } = {}) {
     if (!this.terminal || this.closed) return;
     this.flushScreen();
     const input = String(data || '');
-    if (input && !this.menu.length && !TERMINAL_REPORT.test(input)) {
+    if (!replay && input && !this.menu.length && !TERMINAL_REPORT.test(input)) {
       if (fromUser && this.pendingSubmission?.nativeInput) {
         if (input === '\x03' || input === '\x1b') this.abortWakeReset('You interrupted the clear. Type your next message in the terminal.');
         else {
@@ -933,7 +1052,7 @@ class AgentSession extends EventEmitter {
           return keys.length === 1 ? this.pendingSubmission.completion : undefined;
         }
       }
-      if (fromUser && betweenWakes(this) && !this.hasDraft() && autoClearAt(this) <= this.now()
+      if (fromUser && betweenWakes(this) && !this.hasDraft() && !this.attachmentFrames && autoClearAt(this) <= this.now()
           && (/^[^\x00-\x1f\x7f/]/u.test(input) || input.startsWith(BRACKETED_PASTE_START))) {
         return this.resetWithNativeInput([input]).completion;
       }
@@ -947,6 +1066,29 @@ class AgentSession extends EventEmitter {
       if (fromUser) this.stagedPrefix = '';
       this.rawInputOrigin = fromUser ? 'desktop' : 'agent';
       if (input !== this.provider.interruptInput) this.endReply('Input changed in CliDeck. Check the conversation there.');
+    }
+    if (this.inputSubmitTimer) {
+      // Explicit cancellation must never be followed by a delayed Enter.
+      if (input === '\x03' || input === '\x1b') {
+        this.clearPendingInput();
+      } else {
+        const bytes = Buffer.byteLength(input);
+        if (this.queuedInputBytes + bytes <= 256 * 1024) {
+          this.queuedInput.push(input); this.queuedInputBytes += bytes; return true;
+        }
+        if (this.attachmentFrames) return false;
+        // Bound memory even if another client floods this short submission window.
+        this.flushInputSubmit();
+        return this.writeInput(input, { replay: true });
+      }
+    }
+    // Codex's paste burst detector can swallow Enter in the same PTY write.
+    // Keep the delay in the live session, independent of browser focus/lifetime.
+    if (this.provider.id === 'codex' && input.startsWith(BRACKETED_PASTE_START)
+      && input.endsWith(BRACKETED_PASTE_END + '\r')) {
+      this.terminal.write(input.slice(0, -1));
+      this.inputSubmitTimer = setTimeout(() => this.flushInputSubmit(), this.promptSubmitDelay(input.length));
+      return true;
     }
     // Codex delays its native clear hook until the next prompt. Invalidate the
     // old reading on submission; only a native hook may bind the new rollout.
@@ -980,8 +1122,7 @@ class AgentSession extends EventEmitter {
   resize(cols, rows) {
     if (!this.terminal || this.closed) return;
     this.flushScreen();
-    const nextCols = Math.max(20, Number(cols || this.cols));
-    const nextRows = Math.max(5, Number(rows || this.rows));
+    const { cols: nextCols, rows: nextRows } = clampTerminalSize(cols || this.cols, rows || this.rows);
     // Even an unchanged PTY resize can make Codex clear its scrollback.
     if (nextCols === this.cols && nextRows === this.rows) return;
     this.cols = nextCols;
@@ -1008,12 +1149,14 @@ class AgentSession extends EventEmitter {
       live: true,
       model: this.model,
       bracketedPaste: this.bracketedPasteMode,
+      nativeScroll: this.nativeScroll === true,
       projectId: this.projectId ?? null,
       awaitingFirstReply: this.awaitingFirstReply,
       ...(this.lastAgentAt && { lastAgentAt: this.lastAgentAt }),
       ...(this.lastUserAt && { lastUserAt: this.lastUserAt }),
       ...(this.contextUsage !== undefined && { contextUsage: this.contextUsage }),
       ...(this.commandId && { commandId: this.commandId, label: this.commandLabel }),
+      ...(this.sideOf && { sideOf: this.sideOf }),
     };
   }
 
@@ -1056,6 +1199,7 @@ class AgentSession extends EventEmitter {
     }
     try {
       this.terminal.kill();
+      lifecycle.armForceKill(this, this.killGraceMs, this.killReapMs);
     } catch {
       this.handleExit(null, null);
     }
@@ -1068,6 +1212,9 @@ class AgentSession extends EventEmitter {
     this.pendingSubmission = null;
     clearTimeout(this.submitTimer);
     clearTimeout(this.submitRetryTimer);
+    this.clearPendingInput();
+    clearTimeout(this.activityTimer);
+    this.activityTimer = null;
     const pendingTranscript = this.provider.requiresResumeTranscript
       && this.userPrompts.length > 0
       && this.resumeTranscriptPath
@@ -1091,7 +1238,9 @@ class AgentSession extends EventEmitter {
     this.pendingSubmission = null;
     clearTimeout(this.submitTimer);
     clearTimeout(this.submitRetryTimer);
+    this.clearPendingInput();
     clearTimeout(this.activityTimer);
+    this.activityTimer = null;
     this.killTerminal();
     return this.closedPromise;
   }
@@ -1112,14 +1261,19 @@ class AgentSession extends EventEmitter {
     this.recordedPromptIds.clear();
     clearTimeout(this.outputTimer);
     this.outputTimer = null;
+    clearTimeout(this.screenTimer);
+    this.screenTimer = null;
     clearTimeout(this.submitTimer);
     clearTimeout(this.submitRetryTimer);
+    this.clearPendingInput();
     clearTimeout(this.activityTimer);
+    this.activityTimer = null;
     clearTimeout(this.closeKillTimer);
     this.closeKillTimer = null;
+    lifecycle.clearForceKill(this);
     this.stopContextMonitor();
     this.stopContextMonitor = () => {};
-    if (!this.restarting) this.finalizeTurn();
+    if (!this.restarting) this.finalizeTurn({ reportUnsuccessful: false });
     this.launchCleanup();
     this.emitProtocol('session.closed', {
       exitCode,
@@ -1129,5 +1283,8 @@ class AgentSession extends EventEmitter {
     this.resolveClosed();
   }
 }
+
+// Fork-only AgentSession methods (Grok prompt ids, paced attachment drafts) live in src/fork/session-methods.js.
+Object.assign(AgentSession.prototype, require('./fork/session-methods'));
 
 module.exports = { AgentSession, sessionEnvironment };

@@ -1,4 +1,5 @@
-// Sandboxed client runtime. Plugin client.js is imported here—never into the CliDeck window. Contributions
+// Plugin client runtime: DOM-isolated, not a sandbox. Plugin client.js is imported into this Worker, never into
+// the CliDeck window, but the Worker is same-origin and can still use fetch and cookies as the page does. Contributions
 // are declarative messages; callbacks remain in this Worker and are invoked through bounded RPC.
 
 const params = new URL(self.location.href).searchParams;

@@ -4,9 +4,10 @@
 import { store } from "../store.js";
 import { esc } from "../util.js";
 import { resolvedTheme } from "../theme.js";
+import { dialogA11y } from "../fork-a11y.js";   // fork
 import { allThemes, getTheme, appliedThemeId, defaultThemeId, isPolarityFlip, setSessionTheme, setDefaultTheme, restartWithTheme } from "../terminal-themes.js";
 
-let overlay = null, els = null, offConfig = null, sid = null;
+let overlay = null, els = null, offConfig = null, sid = null, releaseDialog = null;
 
 function node(tag, cls, text) { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; }
 
@@ -38,6 +39,7 @@ function build() {
   modal.append(head, body, footer);
   overlay.appendChild(modal);
   document.body.appendChild(overlay);
+  releaseDialog = dialogA11y(overlay, modal, "Terminal theme");
   els = { modal, body, footer };
 }
 
@@ -123,4 +125,5 @@ function close() {
   overlay = null; els = null; sid = null;
   ov.classList.remove("show");
   setTimeout(() => ov.remove(), 180);
+  if (releaseDialog) { releaseDialog(); releaseDialog = null; }
 }

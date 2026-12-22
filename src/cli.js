@@ -4,7 +4,7 @@ const { open, readFile } = require('fs/promises');
 const { existsSync } = require('fs');
 const { resolve } = require('path');
 const { setTimeout: delay } = require('timers/promises');
-const { MAX_CONTENT_BYTES, resolveFilePath } = require('./content-store');
+const { MAX_CONTENT_BYTES, resolveShownFile } = require('./content-store');
 const { readPluginManifest } = require('./plugin-manifest');
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
@@ -19,16 +19,23 @@ function usage(pluginCommands = []) {
     '  clideck pulse [--since <id>] [--before <id>] [--json]',
     '  clideck pulse post <DECISION|BLOCKED|DONE|ALERT> "<message>"',
     '  clideck ask status [--all] [--json] [--url <url>]',
-    '  clideck ask <target> <message> [--timeout 10m] [--url <url>]',
+    '  clideck ask <target> <message> [--timeout 10m] [--interrupt-existing] [--url <url>]',
     '  clideck ask <target> <message> --steer [--timeout 10m] [--url <url>]',
+    '  clideck spawn --project <name|id> --name <name> --prompt <text> --wait [--worktree] [--command-id <id> | --preset <provider>]',
+    '  clideck worker list [--json] [--url <url>]',
+    '  clideck worker <status|wait|cancel> <session-id> [--timeout 10m]',
+    '  clideck worker worktrees [--prune [--all]] [--json] [--url <url>]',
+    '  clideck config <status|recover> [--json] [--url <url>]',
     '  clideck monitor add --run <command> [--every 5m] [--wake <session>] [--resume-session]',
     '  clideck monitor list|read|pause|resume|remove|check|acknowledge [id] [--json]',
     '  clideck monitor --help',
     '  clideck errors [list | acknowledge <id>] [--json] [--url <url>]',
     '  cat message.txt | clideck ask <target> [--timeout 10m]',
-    '  clideck show <path> [--kind <kind>] [--url <url>]',
+    '  clideck show <path> [--kind <kind>] [--split] [--url <url>]',
     '  clideck show --template > report.html',
-    '  cat output | clideck show --stdin --kind <kind> --name <name>',
+    '  clideck changes [--scope <scope> | --base <ref> | --commit <rev> | --range <a>..<b>] [--repo <path>] [--file <path>] [--split]',
+    '  cat output | clideck show --stdin --kind <kind> --name <name> [--split]',
+    '  clideck prompt "<question>" [--options "a,b,c"] [--timeout 10m]',
     '  clideck annotate <image-file> [--timeout 10m]',
     '  clideck plugins [--all] [--json] [--url <url>]',
     '  clideck plugin info|enable|disable <id> [--json]',
@@ -41,11 +48,13 @@ function usage(pluginCommands = []) {
     'Running clideck starts the local engine on port 4000; --port, CLIDECK_PORT, or PORT overrides it.',
     'Agents lists current-project sessions, including dormant (stopped) ones; --all groups every project.',
     'Use current addresses from agents, not old handoffs. last-active is recorded activity, not a shutdown time.',
+    'worker list shows workers this caller spawned: parent, age, state, and whether this engine can collect a result. A timed-out worker stays listed. worker worktrees lists the git worktrees --worktree workers left for review and why each could or could not be removed; --prune removes only your own finished, clean ones whose commits are all on another ref. After a restart, collection is unavailable and the saved conversation remains. Listing does not stop workers or reuse user sessions.',
+    'config status reports a settings file that could not be loaded. config recover archives the original bytes, then writes a new default config. Recovery is never automatic.',
     'Normal asks require an idle target and wait for its answer.',
     'If the target is working, --steer injects guidance immediately and returns without waiting.',
     'While the user types, keep the same ask or steer command running. It retries until its timeout.',
     'Example: clideck ask "@project/agent" "Use the new constraint" --steer',
-    'Show supports text, JSON, CSV, markdown, HTML, PDF, Mermaid, diff, image, and video files.',
+    'Show supports text, JSON, CSV, markdown, HTML, PDF, Mermaid, diff, image, and video files. --split asks to show it beside the terminal.',
   ];
   if (pluginCommands.length) {
     lines.push('', 'Installed plugin commands:');
@@ -77,6 +86,7 @@ function parseOptions(
     allowSteer = false,
     allowAll = false,
     allowCursor = false,
+    allowPromptOptions = false,
   } = {},
 ) {
   const options = {
@@ -89,6 +99,8 @@ function parseOptions(
     name: '',
     steer: false,
     all: false,
+    split: false,
+    promptOptions: null,
   };
   const positional = [];
   for (let index = 0; index < args.length; index += 1) {
@@ -108,6 +120,8 @@ function parseOptions(
       if (!options.timeoutMs) throw new Error('Invalid timeout. Use values such as 30s, 10m, or 1h.');
     } else if (allowContent && argument === '--stdin') {
       options.stdin = true;
+    } else if (allowContent && argument === '--split') {
+      options.split = true;
     } else if (allowContent && argument === '--template') {
       options.template = true;
     } else if (allowContent && argument === '--kind') {
@@ -116,6 +130,11 @@ function parseOptions(
     } else if (allowContent && argument === '--name') {
       options.name = args[++index];
       if (!options.name) throw new Error('--name requires a value.');
+    } else if (allowPromptOptions && argument === '--options') {
+      options.promptOptions = args[++index];
+      if (!options.promptOptions) throw new Error('--options requires a value.');
+    } else if (allowSteer && argument === '--interrupt-existing') {
+      options.interruptExisting = true;
     } else if (allowSteer && argument === '--steer') {
       options.steer = true;
     } else if (argument === '--help' || argument === '-h') options.help = true;
@@ -141,10 +160,11 @@ function oneLine(value, max = 160) {
 }
 
 function friendlyError(body, status, pathname) {
-  if (body.error === 'cancelled' && pathname === '/annotate') {
+  if (body.error === 'cancelled' && (pathname === '/prompt' || pathname === '/annotate')) {
     return 'User dismissed the question without answering. No option was selected.';
   }
-  if (body.error === 'timeout' && pathname === '/annotate') {
+  if (body.error === 'timeout' && body.message && ['/api/session/spawn', '/api/session/worker'].includes(pathname)) return body.message;
+  if (body.error === 'timeout' && (pathname === '/prompt' || pathname === '/annotate')) {
     return 'Timed out waiting for the user. Hint: the question is closed; ask again only if an answer is still needed.';
   }
   const messages = {
@@ -158,6 +178,9 @@ function friendlyError(body, status, pathname) {
     timeout: 'Timed out waiting for the target session.',
     unsupported_target: 'This session does not support ask.',
     target_closed: 'Target session stopped before answering.',
+    cancelled: 'The turn was cancelled before it answered.',
+    provider_error: 'The agent failed before it answered.',
+    no_answer: 'The turn ended without an answer.',
     no_reply: 'The agent was interrupted or finished without a reply.',
   };
   const hints = {
@@ -173,11 +196,15 @@ function friendlyError(body, status, pathname) {
     timeout: 'Use clideck ask status to check progress. The work may still be running; do not resend it blindly.',
     unsupported_target: 'Run clideck agents and choose an idle agent without the no-ask marker.',
     target_closed: 'Run clideck agents again and choose a current peer.',
+    cancelled: 'The reservation is released. Send a new ask only if the work is still needed.',
+    provider_error: 'The reservation is released. Check the session before sending the work again.',
+    no_answer: 'The reservation is released. The turn ended without a canonical answer.',
     no_reply: 'Part of the work may be done. Check its state before asking again.',
     missing_caller: 'Run this command inside a live CliDeck session.',
     unknown_caller: 'Run this command from the current CliDeck terminal, not a saved session id.',
     unavailable: 'Refresh with clideck agents before retrying; the session may be closing.',
     invalid_target: 'Use an address from clideck agents --all: @project/session.',
+    existing_session_protected: 'Spawn a worker with clideck spawn, or re-run with --interrupt-existing only when the user explicitly names this session.',
   };
   if (body.lateReply) hints.timeout = 'The agent is still working. Its reply will be sent to this session automatically. Do not resend the ask.';
   const message = body.message || messages[body.error] || body.error || `CliDeck request failed (${status}).`;
@@ -451,6 +478,8 @@ async function runErrors(args, env, io) {
   const result = await requestJson(options.url, '/api/session/errors' + (action === 'list' ? `?callerSessionId=${encodeURIComponent(callerId)}` : ''),
     action === 'list' ? {} : { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, id, callerSessionId: callerId }) });
+  // Fork: a broken notice store arrives as storeError beside the notices; an `error` field would hide them.
+  if (result.storeError) io.stderr.write(`Notice store problem: ${String(result.storeError).slice(0, 500)}\n`);
   if (options.json) return io.stdout.write(JSON.stringify(result.notices, null, 2) + '\n');
   const safe = value => String(value).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, char => `\\x${char.charCodeAt(0).toString(16).padStart(2, '0')}`);
   io.stdout.write(result.notices.length ? result.notices.map(row => safe(`${row.id} | ${row.operation} | ${row.state}\n${row.message}\n${row.details}`)).join('\n\n') + '\n' : 'No error notices for this session.\n');
@@ -574,6 +603,7 @@ async function runAsk(args, env, io) {
       text: message,
       timeoutMs,
       ...(options.steer && { steer: true }),
+      ...(options.interruptExisting && { interruptExisting: true }),
     }),
     timeoutMs: options.steer ? 5000 : timeoutMs + 5000,
   });
@@ -604,9 +634,12 @@ async function runAsk(args, env, io) {
 async function runShow(args, env, io) {
   const options = parseOptions(args, env, { allowContent: true });
   if (options.help) return io.stdout.write([
-    'clideck show <path> [--kind <kind>]',
-    'cat output | clideck show --stdin --kind <kind> --name <name>',
+    'clideck show <path> [--kind <kind>] [--split]',
+    'cat output | clideck show --stdin --kind <kind> --name <name> [--split]',
     'clideck show --template > report.html',
+    '',
+    '--split asks to open the preview beside the terminal instead of covering it. On a narrow',
+    'screen it opens as a tab. The pane layout belongs to the user.',
     '',
     'The HTML starter follows the viewing browser\'s CliDeck theme, including live changes.',
     'Edit its body and keep data-clideck-theme="auto" on <html> and the embedded CSS.',
@@ -615,10 +648,10 @@ async function runShow(args, env, io) {
     '',
   ].join('\n'));
   if (options.template) {
-    if (options.stdin || options.kind || options.name || options.positional.length) {
-      throw new Error('--template writes an HTML starter to stdout; use it without a path, --stdin, --kind or --name.');
+    if (options.stdin || options.kind || options.name || options.split || options.positional.length) {
+      throw new Error('--template writes an HTML starter to stdout; use it without a path, --stdin, --kind, --name or --split.');
     }
-    const css = await readFile(resolve(__dirname, '../public/css/preview.css'), 'utf8');
+    const css = await readFile(require('./static').publicFile('/css/preview.css'), 'utf8');
     return io.stdout.write(`<!doctype html>
 <html lang="en" data-clideck-theme="auto">
 <head>
@@ -642,7 +675,7 @@ ${css.trim()}
   const post = (content) => requestJson(options.url, '/show', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ sessionId, ...content }),
+    body: JSON.stringify({ sessionId, ...content, ...(options.split && { split: true }) }),   // fork: older engines ignore split
   });
   let content, shown;
   if (options.stdin) {
@@ -657,13 +690,13 @@ ${css.trim()}
     shown = await post(content);
   } else {
     if (options.positional.length !== 1 || options.name) throw new Error(usage());
-    const { path } = await resolveFilePath(resolve(options.positional[0]), options.kind);
+    const { path, textFallback } = await resolveShownFile(resolve(options.positional[0]), options.kind);
     content = { path, ...(options.kind && { kind: options.kind }) };
     const file = await open(path, 'r');
     try {
       shown = await post({ ...content, canUpload: true });
       if (shown.upload) {
-        const query = new URLSearchParams({ sessionId, ...content });
+        const query = new URLSearchParams({ sessionId, ...content, ...(textFallback && { kind: 'text' }), ...(options.split && { split: 'true' }) });
         shown = await requestJson(options.url, `/show?${query}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream' },
@@ -691,6 +724,30 @@ ${css.trim()}
       io.stderr.write('To follow CliDeck\'s theme, start with: clideck show --template > report.html\n');
     }
   }
+}
+
+async function runPrompt(args, env, io) {
+  const options = parseOptions(args, env, {
+    allowTimeout: true,
+    allowPromptOptions: true,
+  });
+  if (options.help) return io.stdout.write(`${usage()}\n`);
+  const question = options.positional.join(' ').trim();
+  if (!question) throw new Error(usage());
+  const body = await requestJson(options.url, '/prompt', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      sessionId: requireCaller(env),
+      question,
+      ...(options.promptOptions !== null && {
+        options: options.promptOptions.split(',').map((value) => value.trim()),
+      }),
+      timeoutMs: options.timeoutMs,
+    }),
+    timeoutMs: options.timeoutMs + 5000,
+  });
+  io.stdout.write(String(body.value ?? ''));
 }
 
 async function runAnnotate(args, env, io) {
@@ -728,7 +785,10 @@ async function run(args, env = process.env, io = process) {
   const [command, ...rest] = commandArgs;
   if (command === 'agents') return runAgents(rest, commandEnv, io);
   if (command === 'pulse') return runPulse(rest, commandEnv, io);
+  if (command === 'prompt') return runPrompt(rest, commandEnv, io);
   if (command === 'ask') return runAsk(rest, commandEnv, io);
+  // Fork: spawn, worker, config and changes live in src/fork/cli.js and borrow this module's helpers.
+  if (['spawn', 'worker', 'config', 'changes'].includes(command)) return require('./fork/cli').run(command, rest, commandEnv, io, { DEFAULT_TIMEOUT_MS, defaultUrl, oneLine, parseDuration, parseOptions, readStdin, requestJson, requireCaller, usage });
   if (command === 'monitor') return require('./monitor-cli').runMonitorCli(rest, commandEnv, io, requestJson);
   if (command === 'errors') return runErrors(rest, commandEnv, io);
   if (command === 'notify') return runNotify(rest, commandEnv, io);

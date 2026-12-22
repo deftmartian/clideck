@@ -1,6 +1,7 @@
 const { existsSync } = require('fs');
 const { isValidConfigPatch, isValidProject } = require('./config-store');
 const { validateSettingValue } = require('./plugin-manifest');
+const { isSafeResumeHandle } = require('./fork/resume-handle');
 
 const MAX_BACKUP_BYTES = 8 * 1024 * 1024;
 const SECTIONS = {
@@ -36,9 +37,20 @@ function safeJson(value) {
     return v;
   });
 }
+// Fork preferences that are plain flags or short enums, each checked below. Per-session tab-group layouts are
+// not here on purpose: they name documents, and documents are not restored.
+const FLAG_PREFS = ['clideck.codeWrap', 'clideck.changesWrap', 'clideck.changesFileTree', 'clideck.filesDock.hidden'];
+// The Trim & Copy chord: empty means cleared; otherwise the shape the shortcut recorder can produce (the client's
+// isValidChord): a function key, or a key with Ctrl or Alt.
+function validChord(combo) {
+  const parts = combo.split('+');
+  const key = parts.pop();
+  if (!key || !/^(Key[A-Z]|Digit\d|F([1-9]|1[0-9]|2[0-4])|[A-Z][A-Za-z0-9]*)$/.test(key) || parts.some((m) => !['Ctrl', 'Alt', 'Shift'].includes(m))) return false;
+  return /^F([1-9]|1[0-9]|2[0-4])$/.test(key) || parts.includes('Ctrl') || parts.includes('Alt');
+}
 function browserSection(key) {
-  if (key === 'clideck.ctrlVPaste') return 'behavior';
-  if (['clideck.theme', 'clideck.sidebarW', 'clideck.collapsed'].includes(key)) return 'appearance';
+  if (key === 'clideck.ctrlVPaste' || key === 'clideck.readAlong' || key === 'clideck.tasks.sort' || key === 'clideck.trimCopyShortcut') return 'behavior';
+  if (['clideck.theme', 'clideck.sidebarW', 'clideck.collapsed', 'clideck.previewPlacement', 'clideck.changesMode', ...FLAG_PREFS].includes(key)) return 'appearance';
   if (key === 'clideck.mru-provider') return 'agents';
   if (/^clideck\.picker\.[a-z][a-z0-9-]{0,62}\.[a-z][a-z0-9-]{0,62}\.recent$/.test(key)) return 'plugins';
   return '';
@@ -51,6 +63,16 @@ function browserPrefs(value = {}) {
     requireValid(text(v, 32 * 1024), 'Invalid browser preference in backup.');
     if (key === 'clideck.ctrlVPaste') requireValid(['true', 'false'].includes(v), 'Invalid browser preference in backup.');
     else if (key === 'clideck.theme') requireValid(['auto', 'dark', 'light'].includes(v));
+    else if (FLAG_PREFS.includes(key)) requireValid(['0', '1'].includes(v), 'Invalid browser preference in backup.');
+    else if (key === 'clideck.previewPlacement') requireValid(['beside', 'tab'].includes(v), 'Invalid browser preference in backup.');
+    else if (key === 'clideck.changesMode') requireValid(['split', 'unified'].includes(v), 'Invalid browser preference in backup.');
+    else if (key === 'clideck.trimCopyShortcut') requireValid(v === '' || validChord(v), 'Invalid browser preference in backup.');
+    else if (key === 'clideck.readAlong') requireValid(v === 'off', 'Invalid browser preference in backup.');
+    else if (key === 'clideck.tasks.sort') {
+      let parsed;
+      try { parsed = JSON.parse(v); } catch { throw new Error('Invalid browser preference in backup.'); }
+      requireValid(object(parsed) && text(parsed.key, 40) && ['asc', 'desc'].includes(parsed.dir), 'Invalid browser preference in backup.');
+    }
     else if (key === 'clideck.sidebarW') requireValid(Number.isFinite(Number(v)) && Number(v) > 0 && Number(v) <= 10000);
     else if (key === 'clideck.collapsed' || key.endsWith('.recent')) {
       let parsed;
@@ -82,13 +104,14 @@ function sessionDefinition(v) {
     if (Number.isSafeInteger(state.userActiveAt) && state.userActiveAt >= 0) out.wakeState.userActiveAt = state.userActiveAt;
     if (typeof state.awaitingFirstReply === 'boolean') out.wakeState.awaitingFirstReply = state.awaitingFirstReply;
   }
+  if (v.resumeHandle !== undefined) requireValid(text(v.resumeHandle) && (v.resumeHandle === '' || isSafeResumeHandle(v.resumeHandle)), 'Invalid session in backup.');
   for (const key of ['name', 'resumeHandle', 'transcriptPath', 'commandLabel', 'createdAt', 'lastActive']) {
     if (v[key] !== undefined) {
       requireValid(text(v[key]));
       out[key] = v[key];
     }
   }
-  for (const key of ['commandId', 'projectId']) {
+  for (const key of ['commandId', 'projectId', 'spawnedBySessionId']) {
     if (v[key] !== undefined && v[key] !== null) requireValid(id(v[key]));
     if (v[key] !== undefined) out[key] = v[key];
   }
@@ -156,7 +179,7 @@ function createBackup(server, browser = {}) {
   }]));
   const backup = {
     format: 'clideck-backup', version: 1, createdAt: new Date().toISOString(), settings,
-    projects: config.projects || [], sessions: server.persistence.list().map(sessionDefinition),
+    projects: config.projects || [], sessions: server.persistence.list().filter((entry) => !entry.sideOf).map(sessionDefinition),   // fork: side shells are not portable
     sessionThemes: config.sessionThemes || {},
   };
   parseBackup(backup); // Never offer a file that our restore cannot read.
@@ -181,7 +204,7 @@ function parseBackup(input) {
   requireValid(object(sessionThemes) && Object.entries(sessionThemes).every(([key, value]) => id(key) && text(value, 100)));
   return {
     createdAt: text(input.createdAt, 100) ? input.createdAt : '', settings,
-    projects: copy(input.projects), sessions: input.sessions.map(sessionDefinition), sessionThemes: copy(sessionThemes),
+    projects: copy(input.projects), sessions: input.sessions.filter((s) => !s.sideOf).map(sessionDefinition), sessionThemes: copy(sessionThemes),
   };
 }
 

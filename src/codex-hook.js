@@ -9,6 +9,9 @@ const port = Number(legacy ? process.argv[2] : process.env.CLIDECK_PORT);
 const route = process.argv[legacy ? 3 : 2];
 const hookToken = legacy ? process.argv[4] : process.env.CLIDECK_HOOK_TOKEN;
 const sessionId = process.env.CLIDECK_NEXT_SESSION_ID;
+// Fork: a provider whose hooks are global files (Grok, Antigravity) names itself after the route, so the server can
+// drop its hooks when the agent runs inside another provider's session, which exports the same session variables.
+const provider = !legacy && /^[a-z][a-z-]{0,30}$/.test(process.argv[3] || '') ? process.argv[3] : '';
 if (!port || !route || !sessionId) process.exit(0);
 
 let input = '';
@@ -24,6 +27,7 @@ process.stdin.on('end', () => {
       'Content-Type': 'application/json',
       'Content-Length': Buffer.byteLength(input || '{}'),
       'X-Clideck-Launch': hookToken || '',
+      ...(provider && { 'X-Clideck-Provider': provider }),
     },
     timeout: 2000,
   });

@@ -1,13 +1,15 @@
 import { providerInstallButton } from "./provider-install.js";
 import { updateControls } from "./updates.js";
+import { dialogA11y } from "../fork-a11y.js";   // fork
 // The Settings surface (§M) — a full-screen overlay opened from the sidebar-footer gear. A left category nav
-// (General / CLI Agents / Notifications / Appearance) + a content pane + a version footer. Built structurally
+// (General / CLI Agents / Plugins / Notifications / Appearance, plus Desktop app in the desktop shell) + a
+// content pane + a version footer. Built structurally
 // (createElement) so it's introspectable. Config keys ride the store's config projections; custom-agent edits
 // save 500ms-debounced (no config.update flood); availability drives the per-agent health.
 import { store } from "../store.js";
 import { h, esc } from "../util.js";
 import { updateConfig, checkAvailability, refreshPlugins, installPlugin, removePlugin, openPluginFolder, setPluginEnabled, updatePluginSettings } from "../ws.js";
-import { openFolderPicker } from "./folder-picker.js";
+import { openFolderPicker, isFolderPickerOpen } from "./folder-picker.js";
 import { openMenu, closeMenu, isMenuOpen } from "./menu.js";
 import { commandIcon, providerOf, PROVIDER_LIST } from "../providers-ui.js";
 import { AGENT_PRESETS, providerHealth } from "../agent-presets.js";
@@ -21,7 +23,10 @@ import { actionIcon, isNamedIcon } from "./action-icon.js";
 import { realtimeMediaOwner } from "./plugin-media.js";
 import { backupControls, isRestoreOpen, isBackupBusy } from "./backup-restore.js";
 import { isDesktop, desktop, desktopState } from "./desktop.js";
+import { getTouchUiMode, setTouchUiMode } from "../touch-ui.js";
+import { setTrimCopyShortcut, trimCopyShortcut, TRIM_COPY_DEFAULT, FIXED_CHORDS, chordLabel } from "../fork-keys.js";   // fork
 import { hotkeyComboFromEvent, hotkeyConflict, hotkeyCodeFromEvent, isFunctionKey, ctrlVPasteEnabled } from "./hotkeys.js";
+import { placementSettingRow } from "../fork-groups.js";
 
 const CLOSE = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
 const FOLDER = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
@@ -57,6 +62,7 @@ export function openSettings() {
   offs.push(() => { window.removeEventListener("blur", stopPluginPreview); document.removeEventListener("visibilitychange", stopHiddenPreview); });
   offs.push(store.on("archive.status", paintArchiveStatus), store.on("connection", () => { settingsSection("archive")?._syncArchive?.(); paintArchiveStatus(); }));
   offs.push(store.on("engine.update", renderFooter), store.on("connection", renderFooter));
+  offs.push(store.on("connection", (connected) => { if (!connected) releaseLostPluginRequests(); }));
   offs.push(store.on("availability", () => { if (cat === "agents") renderBody(); }));
   offs.push(store.on("plugins", () => {
     if (cat !== "plugins") return;
@@ -98,6 +104,7 @@ export function isSettingsOpen() { return !!overlay; }
 // The element for a tagged section, or null when Settings is shut or that pane is not rendered.
 export function settingsSection(key) { return overlay ? overlay.querySelector('[data-sec="' + key + '"]') : null; }
 
+let releaseDialog = null;
 function build() {
   overlay = h("div", "set-overlay");
   overlay.addEventListener("mousedown", (e) => { if (e.target === overlay) close(); });
@@ -117,6 +124,7 @@ function build() {
   modal.append(nav, main);
   overlay.appendChild(modal);
   document.body.appendChild(overlay);
+  releaseDialog = dialogA11y(overlay, modal, "Settings");
   els = { navList, footer, title, body };
 }
 
@@ -165,7 +173,9 @@ function switchEl(on, onToggle) {
 function toggleRow(title, sub, on, onToggle) {
   const r = h("div", "set-row");
   const lbl = h("div", "set-row-lbl"); lbl.append(h("div", "set-row-t", title)); if (sub) lbl.append(h("div", "set-row-s", sub));
-  r.append(lbl, switchEl(on, onToggle));
+  const sw = switchEl(on, onToggle);
+  sw.setAttribute("aria-label", title);   // the switch is a bare button; its row text is not its name
+  r.append(lbl, sw);
   return r;
 }
 // `key` is a STABLE handle on the section, independent of its wording — the tour spotlights regions by key, and
@@ -220,10 +230,11 @@ function renderGeneral() {
 
   const sec = section("Defaults", "defaults");
   const field = h("div", "set-field");
-  field.append(h("label", "set-field-l", "Default working directory"));
+  const cwdLabel = h("label", "set-field-l", "Default working directory"); field.append(cwdLabel);
   const row = h("div", "set-path-row");
   const input = h("input", "set-input mono"); input.value = cwdDraft == null ? (store.defaultCwd || "") : cwdDraft; input.placeholder = "/Users/you/projects — blank = engine default"; input.spellcheck = false; input.autocomplete = "off";
   const browse = h("button", "set-browse", FOLDER); browse.type = "button"; browse.title = "Browse folders"; browse.setAttribute("aria-label", "Browse folders");
+  cwdLabel.htmlFor = input.id = "set-default-cwd";
   input.addEventListener("input", () => { cwdDraft = input.value; clearTimeout(cwdTimer); cwdTimer = setTimeout(flushCwd, 500); });
   browse.addEventListener("click", () => openFolderPicker(input.value.trim(), (p) => { input.value = p; cwdDraft = p; flushCwd(); }));
   row.append(input, browse); field.append(row);
@@ -244,6 +255,14 @@ function renderGeneral() {
   });
   paste.querySelector("[role=switch]").setAttribute("aria-label", "Paste with Ctrl+V");
   beh.append(paste);
+  // Fork: Trim & Copy is a core binding, remappable here (stored per browser, like Ctrl+V paste).
+  const trimRow = h("div", "plg-setting"), trimLabel = h("label", "plg-setting-label");
+  trimLabel.append(h("span", null, "Trim & Copy shortcut"), h("small", null, "Copies the terminal selection without its padding. Default " + shortcutText(TRIM_COPY_DEFAULT) + "."));
+  trimRow.append(trimLabel, shortcutControl({ id: "trim-copy" }, { label: "Trim & Copy" }, trimCopyShortcut(), (next) => {
+    if (!setTrimCopyShortcut(next)) import("./toast.js").then(({ toast }) => toast("Could not save this browser setting."));
+  }));
+  beh.append(trimRow);
+  beh.append(placementSettingRow());   // fork: where agent previews open (tab groups)
   els.body.append(beh);
 
   // Say what is in the file, in the row. A backup nobody understands the scope of is a backup nobody trusts.
@@ -261,7 +280,7 @@ function renderGeneral() {
   const started = section("Getting started", "started");
   started.append(buttonRow("Take the tour",
     "A short tour of CliDeck. Tips you have already dismissed stay dismissed.",
-    "Start", () => import("./tour.js").then(({ startTour }) => startTour({ replay: true }))));
+    "Start", () => import("./tour.js").then(({ startTour }) => startTour())));
   els.body.append(started);
 }
 
@@ -330,15 +349,15 @@ function renderAboutMe() {
   const saveAbout = () => { clearTimeout(aboutTimer); aboutTimer = setTimeout(saveAboutNow, 500); };
 
   const nameField = h("div", "set-field");
-  nameField.append(h("label", "set-field-l", "Preferred name"));
-  const name = h("input", "set-input"); name.value = shown("name");
+  const nameLabel = h("label", "set-field-l", "Preferred name"); nameField.append(nameLabel);
+  const name = h("input", "set-input"); name.value = shown("name"); nameLabel.htmlFor = name.id = "set-about-name";
   name.placeholder = "How agents should address you"; name.maxLength = ABOUT_NAME_MAX; name.autocomplete = "off"; name.spellcheck = false;
   name.addEventListener("input", () => { touch("name", name.value); saveAbout(); });
   nameField.append(name); fields.name = name;
 
   const zoneField = h("div", "set-field");
-  zoneField.append(h("label", "set-field-l", "Time zone"));
-  const zone = h("select", "set-select set-wide");
+  const zoneFieldLabel = h("label", "set-field-l", "Time zone"); zoneField.append(zoneFieldLabel);
+  const zone = h("select", "set-select set-wide"); zoneFieldLabel.htmlFor = zone.id = "set-about-zone";
   const current = shown("timeZone");
   const zones = supportedZones();
   const list = (current && !zones.includes(current) ? [current, ...zones] : zones).slice().sort(byCity);   // keep an unknown stored zone selectable
@@ -352,10 +371,11 @@ function renderAboutMe() {
 
   const notesField = h("div", "set-field");
   const notesHead = h("div", "set-field-head");
-  notesHead.append(h("label", "set-field-l", "Anything else worth knowing"));
+  const notesLabel = h("label", "set-field-l", "Anything else worth knowing");
+  notesHead.append(notesLabel);
   const count = h("span", "set-count");
   notesHead.append(count);
-  const notes = h("textarea", "set-input set-textarea");
+  const notes = h("textarea", "set-input set-textarea"); notesLabel.htmlFor = notes.id = "set-about-notes";
   notes.value = shown("notes");
   notes.placeholder = "How you like to work, the stack you are on, a house style to follow…";
   notes.maxLength = ABOUT_NOTES_MAX; notes.rows = 1; notes.spellcheck = true;
@@ -582,7 +602,12 @@ function agentCard(c, i, avail) {
   if (entry) card.append(commandHealth(entry));
   return card;
 }
-function labeled(label, control) { const f = h("div", "set-field"); f.append(h("label", "set-field-l", label), control); return f; }
+let labeledSeq = 0;
+function labeled(label, control) {
+  const f = h("div", "set-field"), l = h("label", "set-field-l", label);
+  l.htmlFor = control.id = control.id || "set-labeled-" + (++labeledSeq);
+  f.append(l, control); return f;
+}
 function commandHealth(entry) {
   const c = h("div", "set-card-health");
   if (entry.available === false) { c.className += " miss"; c.textContent = entry.error || "Not installed"; }
@@ -823,6 +848,15 @@ function actionButton(label, cls, icon, fn) {
   if (icon) button.innerHTML = icon + "<span>" + esc(label) + "</span>"; else button.textContent = label;
   button.addEventListener("click", fn); return button;
 }
+// A plugin reply that was in flight when the socket dropped will never come. Without this the plugin controls
+// stay disabled until Settings is closed, and a backup waits 8 s on a setting that is not still saving.
+function releaseLostPluginRequests() {
+  quietSettingRequests.clear();
+  if (!pluginBusy) return;
+  pluginBusy = null;
+  pluginNotice = { ok: false, text: "The connection dropped before the plugin operation finished. Check the plugin's state, then try again." };
+  if (cat === "plugins") renderBody();
+}
 function setPluginBusy(operation, requestId, pluginId) { pluginBusy = { operation, requestId, pluginId: pluginId || "" }; pluginNotice = null; renderBody(); }
 function savePluginSetting(pluginId, key, value) {
   // Setting edits save quietly: replacing the whole detail form on each debounced keystroke would move focus.
@@ -977,9 +1011,7 @@ function renderPluginSettingFields(plugin) {
       group = h("details", "plg-setting-group");
       const key = plugin.id + ":" + definition.group;
       group.open = pluginSettingGroups.has(key);
-      group.style.cssText = "border-top:1px solid var(--border);padding:14px 0 4px;margin-top:10px";
-      const title = h("summary", ""); title.textContent = definition.group;
-      title.style.cssText = "cursor:pointer;color:var(--dim);font-size:13px;font-weight:550;padding:4px 0 12px";
+      const title = h("summary", "plg-setting-group-title"); title.textContent = definition.group;
       group.append(title); group.addEventListener("toggle", () => { if (group.open) pluginSettingGroups.add(key); else pluginSettingGroups.delete(key); });
       groups.set(definition.group, group);
     }
@@ -996,9 +1028,9 @@ function pluginSetting(plugin, definition) {
   const save = (next) => savePluginSetting(plugin.id, definition.key, next);
   let input;
   if (definition.type === "toggle") {
-    input = switchEl(!!value, save); input.setAttribute("aria-label", definition.label); label.setAttribute("for", ""); row.append(label, input); return row;
+    input = switchEl(!!value, save); input.setAttribute("aria-label", definition.label); row.append(label, input); return row;
   }
-  if (definition.type === "shortcut") { label.setAttribute("for", ""); row.append(label, shortcutControl(plugin, definition, value, save)); return row; }
+  if (definition.type === "shortcut") { row.append(label, shortcutControl(plugin, definition, value, save)); return row; }
   if (definition.type === "textarea") { input = h("textarea", "set-input plg-textarea"); input.rows = 4; input.value = String(value == null ? "" : value); }
   else if (definition.type === "select" || definition.type === "dynamic-select") {
     input = h("select", "set-select plg-select"); for (const option of definition.options || []) { const op = h("option"); op.value = option.value; op.textContent = option.label; op.selected = option.value === value; input.append(op); } input.value = String(value == null ? "" : value);
@@ -1031,15 +1063,7 @@ function pluginSetting(plugin, definition) {
   row.append(label, input); return row;
 }
 
-function shortcutText(combo) {
-  if (!combo) return "Not set";
-  return String(combo).split("+").map((part) => {
-    if (part === "Ctrl") return IS_MAC ? "⌘" : "Ctrl";
-    if (part === "Alt") return IS_MAC ? "⌥" : "Alt";
-    if (part === "Shift") return IS_MAC ? "⇧" : "Shift";
-    return part.replace(/^Key/, "").replace(/^Digit/, "").replace(/^Arrow/, "");
-  }).join(IS_MAC ? "" : " + ");
-}
+const shortcutText = (combo) => chordLabel(combo) || "Not set";
 function shortcutControl(plugin, definition, initial, save) {
   let value = String(initial || ""), recording = false;
   const wrap = h("div", "plg-shortcut");
@@ -1060,12 +1084,14 @@ function shortcutControl(plugin, definition, initial, save) {
     event.preventDefault(); event.stopPropagation();
     if (event.code === "Escape") { recording = false; paint("Recording cancelled"); return; }
     if (/^(?:Control|Meta|Alt|Shift)(?:Left|Right)$/.test(event.code || "")) return;
+    if (event.metaKey && !IS_MAC) { paint("Super is reserved by the desktop; use Control or Alt", true); return; }   // fork
     const hasModifier = event.ctrlKey || event.metaKey || event.altKey;
     // A bare FUNCTION key is allowed; anything else needs a modifier, or the shortcut would swallow ordinary
     // typing. The set and the spelling both come from hotkeys.js, which is what the dispatcher keys the
     // registry on — a recorder with its own idea of either would save a shortcut that never fires.
     if (!hasModifier && !isFunctionKey(hotkeyCodeFromEvent(event))) { paint("Add Control, Command, or Alt", true); return; }
     const next = hotkeyComboFromEvent(event), conflict = hotkeyConflict(next, plugin.id);
+    if (Object.values(FIXED_CHORDS).includes(next)) { paint("Already used by CliDeck", true); return; }   // fork: the window-level chords always win
     if (conflict) { paint("Already used by " + conflict.pluginId, true); return; }
     value = next; recording = false; paint(); save(value);
   });
@@ -1098,7 +1124,7 @@ function selectRow(label, opts, keyField, cur, onChange, onPreview) {
   const r = h("div", "set-row");
   r.append(h("div", "set-row-lbl", label));
   const wrap = h("div", "set-sel-wrap");
-  const sel = h("select", "set-select");
+  const sel = h("select", "set-select"); sel.setAttribute("aria-label", label);
   for (const o of opts) { const op = h("option"); op.value = String(o[keyField]); op.textContent = o.label; if (String(o[keyField]) === String(cur)) op.selected = true; sel.appendChild(op); }
   sel.addEventListener("change", () => onChange(sel.value));
   wrap.append(sel);
@@ -1108,7 +1134,20 @@ function selectRow(label, opts, keyField, cur, onChange, onPreview) {
 }
 
 // ── Appearance ──────────────────────────────────────────────────────────────
+const LAYOUT_CHOICES = [["auto", "Auto"], ["touch", "Phone"], ["desktop", "Desktop"]];
 function renderAppearance() {
+  // Layout: Auto follows the device (a touch screen gets the phone layout), Phone and Desktop force one.
+  const layout = section("Layout", "layout");
+  const layoutSeg = h("div", "set-seg"); layoutSeg.setAttribute("role", "group"); layoutSeg.setAttribute("aria-label", "Layout");
+  for (const [value, label] of LAYOUT_CHOICES) {
+    const b = h("button", "set-seg-b" + (getTouchUiMode() === value ? " on" : "")); b.type = "button"; b.textContent = label; b.dataset.layout = value;
+    b.setAttribute("aria-pressed", String(getTouchUiMode() === value));
+    b.addEventListener("click", () => { setTouchUiMode(value); renderBody(); });
+    layoutSeg.append(b);
+  }
+  layout.append(layoutSeg, h("div", "set-hint", "Auto uses the phone layout on a touch screen or a narrow window. Phone and Desktop force one. In the phone layout this choice is also in the header's ••• menu."));
+  els.body.append(layout);
+
   const mode = section("App mode");
   const seg = h("div", "set-seg");
   for (const p of THEME_PREFS) {
@@ -1138,7 +1177,7 @@ function renderAppearance() {
 function paintBig(el, id) { const t = getTheme(id); el.innerHTML = '<div class="set-theme-preview" style="background:' + t.theme.background + ';color:' + t.theme.foreground + '">' + previewHtml(t.theme) + '</div><div class="set-theme-cur">Current: <b>' + esc(t.name) + "</b></div>"; }
 
 // ── lifecycle ────────────────────────────────────────────────────────────────
-function onKey(e) { if (e.key === "Escape") { if (isRestoreOpen()) return; const recorder = e.target && e.target.closest && e.target.closest("[data-hotkey-recorder]"); if ((recorder && recorder.getAttribute("aria-pressed") === "true") || isMenuOpen() || document.body.classList.contains("tour-active")) return; close(); } }   // an active recorder/sub-menu/tour owns Escape before Settings
+function onKey(e) { if (e.key === "Escape") { if (isRestoreOpen() || isFolderPickerOpen()) return; const recorder = e.target && e.target.closest && e.target.closest("[data-hotkey-recorder]"); if ((recorder && recorder.getAttribute("aria-pressed") === "true") || isMenuOpen() || document.body.classList.contains("tour-active")) return; close(); } }   // an active recorder/sub-menu/tour owns Escape before Settings
 function close() {
   if (!overlay) return;
   stopPluginPreview();
@@ -1152,6 +1191,7 @@ function close() {
   aboutDirty = {};
   ov.classList.remove("show");
   setTimeout(() => ov.remove(), 160);
+  if (releaseDialog) { releaseDialog(); releaseDialog = null; }
 }
 
 export function openPluginSettings(pluginId) {

@@ -1,5 +1,6 @@
 const { isValidConfigPatch } = require('./config-store');
 const { MAX_RESOLVE_PATHS } = require('./content-store');
+const { MAX_COLS, MAX_ROWS, MIN_COLS, MIN_ROWS } = require('./fork/terminal-size');
 
 const { validWakeSettings } = require('./session-wake');
 const { validModel } = require('./session-model');
@@ -11,6 +12,8 @@ const CONTROL_TYPES = new Set([
   'engine.update.check',
   'engine.update.install',
   'session.create',
+  'session.history.get',
+  'session.subscribe', 'session.unsubscribe', 'session.ack', 'transcript.cache.get',
   'session.update',
   'prompt',
   'prompt.answer',
@@ -84,6 +87,21 @@ function hasValidControlFields(message) {
   }
   if (message.type === 'config.get') return hasValidRequestId(message);
   if (message.type === 'checkAvailability') return true;
+  if (message.type === 'transcript.cache.get') return true;
+  if (['session.subscribe', 'session.unsubscribe', 'session.ack'].includes(message.type)) {
+    if (!isString(message.id, 200)) return false;
+    if (message.slot !== undefined && !isString(message.slot, 16)) return false;
+    if (message.type === 'session.subscribe') return isDimension(message.cols, MIN_COLS, MAX_COLS)
+      && isDimension(message.rows, MIN_ROWS, MAX_ROWS)
+      && (message.claimResize === undefined || typeof message.claimResize === 'boolean')
+      && (message.strategy === undefined || ['auto', 'snapshot'].includes(message.strategy))
+      && (message.cursor === undefined || (message.cursor && isString(message.cursor.generation, 200)
+        && Number.isSafeInteger(message.cursor.seq) && message.cursor.seq >= 0));
+    if (message.type === 'session.ack') return Number.isSafeInteger(message.streamId) && message.streamId >= 0
+      && isString(message.generation, 200)
+      && ((Number.isSafeInteger(message.seq) && message.seq >= 0) || (Number.isSafeInteger(message.part) && message.part >= 0));
+    return true;
+  }
   if (message.type === 'provider.install') return isString(message.provider, 100);
   if (message.type === 'plugins.refresh' || message.type === 'plugin.openFolder') {
     return hasValidRequestId(message);
@@ -124,15 +142,19 @@ function hasValidControlFields(message) {
   if (message.type === 'dirs.mkdir') {
     return isString(message.parent, 4096) && isString(message.name, 255, true);
   }
+  if (message.type === 'session.history.get') return isString(message.sessionId, MAX_SESSION_ID)
+    && isString(message.requestId, 100);
   if (message.type === 'session.create') {
+    if (message.touchUi !== undefined && typeof message.touchUi !== 'boolean') return false;
     return validWakeSettings(message) && (message.provider === undefined || isString(message.provider, 100))
       && (message.commandId === undefined || isString(message.commandId, 100))
       && (message.name === undefined || isString(message.name, 200, true))
       && (message.cwd === undefined || isString(message.cwd, 4096))
-      && (message.cols === undefined || isDimension(message.cols, 20, 1000))
-      && (message.rows === undefined || isDimension(message.rows, 5, 500))
+      && (message.cols === undefined || isDimension(message.cols, MIN_COLS, MAX_COLS))
+      && (message.rows === undefined || isDimension(message.rows, MIN_ROWS, MAX_ROWS))
       && (message.theme === undefined || isTheme(message.theme))
-      && (message.projectId === undefined || isProjectId(message.projectId));
+      && (message.projectId === undefined || isProjectId(message.projectId))
+      && (message.sideOf === undefined || isString(message.sideOf, MAX_SESSION_ID));
   }
   if (!isString(message.sessionId, MAX_SESSION_ID)) return false;
   if (message.type === 'session.update') return validWakeSettings(message)
@@ -148,8 +170,9 @@ function hasValidControlFields(message) {
   }
   if (message.type === 'content.open') {
     const path = isString(message.path, 4096)
-      && message.name === undefined && message.kind === undefined && message.data === undefined;
-    const payload = message.path === undefined
+      && message.name === undefined && message.kind === undefined && message.data === undefined
+      && (message.split === undefined || typeof message.split === 'boolean');   // fork: a Files click opens beside the terminal
+    const payload = message.path === undefined && message.split === undefined
       && isString(message.name, 255)
       && isString(message.kind, 32)
       && typeof message.data === 'string'
@@ -163,20 +186,29 @@ function hasValidControlFields(message) {
   if (message.type === 'content.close') return isString(message.contentId, MAX_SESSION_ID);
   if (message.type === 'prompt') return isString(message.text, MAX_CONTROL_TEXT) && hasValidRequestId(message);
   if (message.type === 'input') {
-    return typeof message.data === 'string' && message.data.length <= MAX_CONTROL_TEXT
+    const data = typeof message.data === 'string' && message.data.length <= MAX_CONTROL_TEXT;
+    const frames = Array.isArray(message.frames) && message.frames.length > 0 && message.frames.length <= 33
+      && typeof message.submit === 'boolean'
+      && message.frames.every(frame => typeof frame === 'string' && frame.startsWith('\x1b[200~') && frame.endsWith('\x1b[201~'))
+      && message.frames.reduce((bytes, frame) => bytes + Buffer.byteLength(frame), 0) <= 66 * 1024;
+    const paths = message.paths === undefined || (Array.isArray(message.paths) && message.paths.length <= 32
+      && message.paths.every(path => isString(path, 8192)) && isString(message.requestId, 100));
+    return hasValidRequestId(message) && paths && (data || frames)
       && (message.userActivity === undefined || typeof message.userActivity === 'boolean');
   }
   if (message.type === 'resize') {
-    return isDimension(message.cols, 20, 1000) && isDimension(message.rows, 5, 500);
+    return isDimension(message.cols, MIN_COLS, MAX_COLS) && isDimension(message.rows, MIN_ROWS, MAX_ROWS);
   }
   if (message.type === 'session.rename') return isString(message.name, 200, true);
   if (message.type === 'session.resume') {
-    return message.theme === undefined || isTheme(message.theme);
+    return (message.theme === undefined || isTheme(message.theme))
+      && (message.touchUi === undefined || typeof message.touchUi === 'boolean');
   }
   if (message.type === 'session.restart') {
     return (message.theme === undefined || isTheme(message.theme))
-      && (message.cols === undefined || isDimension(message.cols, 20, 1000))
-      && (message.rows === undefined || isDimension(message.rows, 5, 500));
+      && (message.touchUi === undefined || typeof message.touchUi === 'boolean')
+      && (message.cols === undefined || isDimension(message.cols, MIN_COLS, MAX_COLS))
+      && (message.rows === undefined || isDimension(message.rows, MIN_ROWS, MAX_ROWS));
   }
   if (message.type === 'session.mute') return typeof message.muted === 'boolean';
   if (message.type === 'session.readAloud') return typeof message.enabled === 'boolean';

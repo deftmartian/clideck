@@ -15,6 +15,7 @@ const MAX_STEP = 18;        // px per frame at the very edge (and anywhere past 
 let listRef = null;         // the scrolling sidebar list
 let ds = null;              // active drag state (or a pending one below threshold)
 let suppressClick = false;  // set on a real drag end → the very next click is swallowed
+let suppressTimer = null;   // ...but only for a moment: a drag that ends with no click must not eat a later one
 
 // The sidebar's row/header click handlers call this first: true (once) right after a drag, so the drop
 // doesn't also select the row or toggle the group.
@@ -29,9 +30,16 @@ export function initDrag(listEl) {
   listEl.addEventListener("pointermove", onMove);
   listEl.addEventListener("pointerup", onUp);
   listEl.addEventListener("pointercancel", onCancel);
+  // A drag must end wherever the pointer is released or the gesture is lost (released outside the window, the
+  // row re-rendered away from under the capture, focus moved), or its ghost and drop line stay on screen.
+  window.addEventListener("pointerup", onUp, true);
+  window.addEventListener("pointercancel", onCancel, true);
+  window.addEventListener("lostpointercapture", onCancel, true);
+  window.addEventListener("blur", onCancel);
 }
 
 function onDown(e) {
+  if (ds) { if (ds.active) cleanup(); ds = null; }   // a stale drag whose end was never seen
   if (e.button !== 0) return;
   if (e.target.closest("button") || e.target.closest("input")) return;   // controls never start a drag
 
@@ -174,6 +182,7 @@ function updateProjectDropTarget(y) {
 function endDrag() {
   const target = ds.dropTarget;
   suppressClick = true;
+  clearTimeout(suppressTimer); suppressTimer = setTimeout(() => { suppressClick = false; }, 350);
   cleanup();
   if (!target) return;
   if (ds.mode === "session") {

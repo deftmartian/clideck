@@ -41,8 +41,9 @@ outside session history, agent instructions and CliDeck backups.
   Notifications remain available in CliDeck; this plugin also delivers them
   when away and Phone is on. Successful phone delivery marks that notice read.
 - `clideck telegram/away auto|here|away` controls away routing. Auto checks Mac
-  input idle time (10 minutes) and available lock state; use Here/Away on other
-  platforms. A hidden browser tab alone does not mean away.
+  input idle time (10 minutes) and lock state, and on Linux the session's
+  IdleHint and LockedHint from systemd-logind (the desktop sets the idle delay,
+  and some desktops do not report it); use Here/Away on other platforms. A hidden browser tab alone does not mean away.
 - Phone off stops routing in both directions and keeps the topic/history.
   Private topics remain typeable in Telegram; messages receive an off notice.
   Turning Phone on reuses the same topic. Disabling the plugin removes its UI
@@ -57,3 +58,13 @@ outside session history, agent instructions and CliDeck backups.
 `clideck telegram/setup disconnect` forgets the bot token and pairing. Install
 and enable are separate from connecting an account; the plugin does not contact
 Telegram until configured.
+
+## Trust boundary: approval gates are advisory
+
+The plugin's approval steps (and the Configure window itself) are enforced inside the
+plugin, on messages that arrive from the CliDeck page. CliDeck does not tell those
+messages apart from ones sent by another local WebSocket client, so a process that can
+reach the engine's socket, including an agent running in a session, can send the same
+messages. CliDeck adds no confirmation prompt and no per-page token for this: the
+loopback-only listener, the Origin check and the operating-system user are the only
+boundary. In practice an agent could connect its own bot, pair it, and turn Phone on for a session, which opens a remote prompt channel. Keep the plugin disabled if you do not accept that.

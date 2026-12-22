@@ -5,6 +5,7 @@ const { AGENT_SESSION_GUIDE } = require('./agent-session-guide');
 const { claudeContextUsage } = require('./context-usage');
 const { DEFAULT_DATA_DIR } = require('./persistence');
 const screen = require('./claude-screen');
+const { hasFlag } = require('./custom-command');
 
 const antigravityProvider = {
   id: 'antigravity',
@@ -40,10 +41,10 @@ const antigravityProvider = {
     return route === 'context' || !session.resumeHandle || session.resumeHandle === id;
   },
   resumeMetadata(payload) {
-    const handle = payload.conversationId || payload.conversation_id;
-    return handle ? { handle, transcriptPath: payload.transcriptPath || payload.transcript_path || '' } : null;
+    const handle = String(payload.conversationId || payload.conversation_id || '').trim();
+    return /^[A-Za-z0-9-]{8,128}$/.test(handle) ? { handle, transcriptPath: payload.transcriptPath || payload.transcript_path || '' } : null;
   },
-  createLaunch({ command, resumeHandle, hookToken, agentGuide, dataDir = DEFAULT_DATA_DIR }) {
+  createLaunch({ command, resumeHandle, extraArgs = [], hookToken, agentGuide, dataDir = DEFAULT_DATA_DIR }) {
     // The hooks and guide must survive OS temp cleanup for the lifetime of the TUI.
     const root = join(dataDir, 'launches');
     mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -60,7 +61,7 @@ const antigravityProvider = {
       } }));
       const settings = { statusLine: { ...handler('context'), stack_with_default: true } };
       const args = ['--add-dir', directory, '--settings', JSON.stringify(settings)];
-      if (resumeHandle) args.push('--conversation', resumeHandle);
+      if (resumeHandle && !selectsConversation(command, extraArgs)) args.push('--conversation', resumeHandle);   // fork: a launcher's own pick wins
       return { command: command || this.command, args, env: { CLIDECK_HOOK_TOKEN: hookToken }, cleanup };
     } catch (error) {
       cleanup();
@@ -68,5 +69,10 @@ const antigravityProvider = {
     }
   },
 };
+
+// A launcher that already picks a conversation (-c, -r, --continue, --conversation, --resume) keeps its own choice.
+function selectsConversation(command, extraArgs = []) {
+  return hasFlag(command, extraArgs, /^(?:--(?:continue|conversation|resume)(?:=|$)|-[cr]$)/);
+}
 
 module.exports = { antigravityProvider };

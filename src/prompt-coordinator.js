@@ -12,6 +12,26 @@ function validTimeout(value) {
   return Number.isInteger(value) && value > 0 && value <= MAX_PROMPT_TIMEOUT_MS;
 }
 
+function parsePromptRequest(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || !validSessionId(value.sessionId)
+    || typeof value.question !== 'string' || !value.question.trim()
+    || value.question.length > 2000 || value.question.includes('\0')) return null;
+  const options = value.options === undefined ? [] : value.options;
+  const timeoutMs = value.timeoutMs === undefined
+    ? DEFAULT_PROMPT_TIMEOUT_MS : value.timeoutMs;
+  if (!Array.isArray(options) || options.length > 12
+    || options.some((option) => typeof option !== 'string' || !option.trim()
+      || option.length > 200 || option.includes('\0'))
+    || !validTimeout(timeoutMs)) return null;
+  return {
+    sessionId: value.sessionId.trim(),
+    question: value.question,
+    options: [...options],
+    timeoutMs,
+  };
+}
+
 function parseAnnotateRequest(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
     || !validSessionId(value.sessionId)
@@ -39,12 +59,16 @@ class PromptCoordinator {
     try { this.onEvent(event); } catch {}
   }
 
-  prompt(sessionId, fields, timeoutMs) {
+  // Fork: `caller` is the HTTP response of the asking CLI. If its connection ends before a reply is sent the
+  // question comes off the screen at once instead of waiting out the timeout for an answer nobody can read.
+  prompt(sessionId, fields, timeoutMs, caller = null) {
     const promptId = this.createId();
     return new Promise((resolve) => {
+      let gone = null;
       const finish = (result) => {
         const pending = this.active.get(promptId);
         if (!pending) return;
+        if (gone) caller.off('close', gone);
         clearTimeout(pending.timer);
         this.active.delete(promptId);
         const ids = this.bySession.get(sessionId);
@@ -54,6 +78,11 @@ class PromptCoordinator {
         resolve(result);
       };
       const timer = setTimeout(() => finish({ ok: false, error: 'timeout' }), timeoutMs);
+      timer.unref?.();
+      if (caller?.once) {
+        gone = () => { if (!caller.writableEnded) finish({ ok: false, error: 'cancelled' }); };
+        caller.once('close', gone);
+      }
       this.active.set(promptId, { sessionId, timer, finish });
       let ids = this.bySession.get(sessionId);
       if (!ids) {
@@ -93,4 +122,5 @@ module.exports = {
   MAX_PROMPT_TIMEOUT_MS,
   PromptCoordinator,
   parseAnnotateRequest,
+  parsePromptRequest,
 };

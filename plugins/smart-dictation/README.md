@@ -4,7 +4,7 @@ Private streaming English dictation for CliDeck, using
 [Nemotron 3.5 ASR streaming 0.6B](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b)
 through NVIDIA's [NeMo-Speech.cpp](https://github.com/NVIDIA/NeMo-Speech.cpp) native runtime.
 
-Disabled by default. Enable the plugin, then press **F4** or click its microphone action. Words appear
+Disabled by default. Enable the plugin, then press **Ctrl+Alt+M** or click its microphone action. Words appear
 in the dictation draft as you speak; final recognition can correct the partial
 text. Press the shortcut again to stop and paste the completed text into the
 original terminal without sending it. Change the shortcut in Settings → Plugins

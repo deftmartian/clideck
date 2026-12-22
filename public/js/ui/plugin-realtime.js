@@ -117,7 +117,7 @@ export function initPluginRealtime(onFocus) {
     const focus = activeSessionFocus(), signature = JSON.stringify(focus);
     if (signature !== previous) { previous = signature; onFocus(focus); }
   };
-  for (const event of ["active", "session:update", "session:remove", "connection", "reset"]) store.on(event, changed);
+  for (const event of ["active", "session:update", "session:remove", "connection"]) store.on(event, changed);
   for (const event of ["focus", "blur"]) window.addEventListener(event, changed);
   document.addEventListener("visibilitychange", changed);
   window.addEventListener("pagehide", () => { if (current) close(current); });

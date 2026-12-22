@@ -2,15 +2,18 @@ node_modules/
 *.log
 .DS_Store
 
-# Kept in the development checkout
-test/
-test-ui/
-tests/
-__tests__/
-*.test.*
-/parity/
-/smoke*.js
-/desktop/scripts/smoke*.cjs
+/dist/
+
+__pycache__/
+
+# The fork owns its test tree. Upstream's .gitignore hides these paths ("Kept in the development checkout"), so a
+# rebase that adopts it would make new fork tests invisible to git. Keep these negations (LOCAL-MAINTENANCE.md, Rebasing).
+!/test/
+!/test-ui/
+!/desktop/test/
+!*.test.*
+
+# Local working material
 /experimental/
 /.captures/
 /*HANDOFF*.md

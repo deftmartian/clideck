@@ -6,6 +6,7 @@
 import { store } from "../store.js";
 import { listDir, makeDir } from "../ws.js";
 import { h } from "../util.js";
+import { dialogA11y } from "../fork-a11y.js";   // fork
 
 const FOLDER = '<svg class="fp-ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
 const UP = '<svg class="fp-ic" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V6M5 12l7-7 7 7"/></svg>';
@@ -31,9 +32,11 @@ function parentOf(p) {
 let overlay = null, els = null;
 let onSelectCb = null, onCloseCb = null, offList = null, offMkdir = null;
 let currentPath = null, lastRequested = null, newRow = null, mkErrT = null;
+let releaseDialog = null;
 let showHidden = false;             // session-local (v1: module-level, not persisted)
 let lastBrowsed = null;             // remembered across opens this session
 
+export function isFolderPickerOpen() { return !!overlay; }   // fork: Settings leaves Escape to a picker opened over it
 export function openFolderPicker(startPath, onSelect, onClose) {
   if (overlay) close();
   onSelectCb = onSelect || null; onCloseCb = onClose || null;
@@ -69,6 +72,7 @@ function build() {
   overlay.addEventListener("mousedown", (e) => { e.stopPropagation(); if (e.target === overlay) close(); });
   overlay.addEventListener("click", (e) => e.stopPropagation());
   document.body.appendChild(overlay);
+  releaseDialog = dialogA11y(overlay, modal, "Choose a folder");
   els = { path, listing, hidden, select };
 }
 
@@ -83,7 +87,12 @@ function navigate(path) {
 
 function onList(res) {
   if (!overlay || res.path !== lastRequested) return;     // STALE-RESPONSE GUARD (closed, or navigated away)
-  if (!res.success) { els.listing.replaceChildren(h("div", "fp-error", res.error || "Couldn't read this folder.")); return; }
+  if (!res.success) {
+    // The engine's error quotes the path, which is attacker-controllable: text only, never markup.
+    const err = h("div", "fp-error"); err.textContent = res.error || "Couldn't read this folder.";
+    els.listing.replaceChildren(err);
+    return;
+  }
   currentPath = res.resolvedPath || res.path;
   lastBrowsed = currentPath;
   els.path.textContent = currentPath; els.path.title = currentPath;
@@ -102,7 +111,7 @@ function renderEntries(entries) {
 }
 
 function rowEl(label, path, isParent, hidden) {
-  const b = h("button", "fp-row" + (hidden ? " hidden" : "") + (isParent ? " parent" : ""));
+  const b = h("button", "fp-row" + (hidden ? " is-dot" : "") + (isParent ? " parent" : ""));
   b.type = "button"; b.tabIndex = -1;
   b.append(h("span", "fp-rowic", isParent ? UP : FOLDER));
   const name = h("span", "fp-name"); name.textContent = label; b.append(name);
@@ -150,6 +159,8 @@ function onMkdir(res) {
 }
 
 function onKey(e) {
+  // The new-folder field owns its own Escape, Enter and arrows; this capture listener runs first.
+  if (e.target && e.target.closest && e.target.closest(".fp-newrow")) return;
   if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); return; }
   if (e.key === "ArrowDown" || e.key === "ArrowUp") {
     const rows = [...els.listing.querySelectorAll(".fp-row")];
@@ -175,6 +186,7 @@ function close() {
   const node = overlay;
   overlay = null; els = null; newRow = null;
   currentPath = null; lastRequested = null;
+  if (releaseDialog) { releaseDialog(); releaseDialog = null; }
   node.classList.remove("show");                                  // animate out to match the other modals
   setTimeout(() => { node.remove(); if (!overlay) document.body.classList.remove("cd-modal-open"); }, 180);
   const cb = onCloseCb; onSelectCb = onCloseCb = null;

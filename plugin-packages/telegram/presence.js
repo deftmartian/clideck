@@ -17,8 +17,28 @@ async function macPresence() {
   return { supported: true, away: locked || Number(idle[1]) / 1e9 >= IDLE_SECONDS };
 }
 
+// Linux: systemd-logind keeps IdleHint and LockedHint for the user's graphical session. Desktops
+// that do not report them leave both "no", which reads as present, so a missing value is unsupported.
+async function linuxPresence(run = exec, env = process.env, uid = process.getuid?.()) {
+  // The user's graphical session first: an engine started from SSH or a tty has an XDG_SESSION_ID
+  // whose hints never say idle or locked.
+  let id = (await run('loginctl', ['show-user', String(uid), '--property=Display', '--value'], { timeout: 2000 }).catch(() => ({ stdout: '' }))).stdout.trim();
+  if (!id) id = String(env.XDG_SESSION_ID || '').trim();
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(id)) return { supported: false, away: false };
+  const { stdout } = await run('loginctl', ['show-session', id, '--property=IdleHint', '--property=LockedHint'], { timeout: 2000 });
+  const values = Object.fromEntries(stdout.split('\n').map(line => line.split('=')).filter(pair => pair.length === 2));
+  if (!values.IdleHint || !values.LockedHint) return { supported: false, away: false };
+  return { supported: true, away: values.LockedHint === 'yes' || values.IdleHint === 'yes' };
+}
+
+function systemPresence() {
+  if (process.platform === 'darwin') return macPresence();
+  if (process.platform === 'linux') return linuxPresence();
+  return Promise.resolve({ supported: false, away: false });
+}
+
 class Presence {
-  constructor({ mode = 'auto', probe = macPresence, onChange = () => {}, timers = { setTimeout, clearTimeout } } = {}) {
+  constructor({ mode = 'auto', probe = systemPresence, onChange = () => {}, timers = { setTimeout, clearTimeout } } = {}) {
     this.mode = mode; this.probe = probe; this.onChange = onChange; this.timers = timers;
     this.observed = { supported: false, away: false }; this.enabled = false; this.timer = null; this.checking = null;
   }
@@ -52,4 +72,4 @@ class Presence {
   close() { this.enable(false); return this.checking; }
 }
 
-module.exports = { Presence, macPresence, IDLE_SECONDS };
+module.exports = { Presence, macPresence, linuxPresence, IDLE_SECONDS };

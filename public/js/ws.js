@@ -1,12 +1,23 @@
+import { connectionStatus, diagnoseConnection } from './connection-status.js';
+import { FORK_PROTOCOL } from './terminal-shared.js';
+import { xhrUpload } from './xhr-upload.js';
+import { isTouchUiEnabled } from './touch-ui.js';
 // WebSocket transport. Connects back to whatever host:port served the page
 // (4100, or a side port like 4123), so it works wherever the engine runs.
+import { handleTerminalFrame, resumeTerminal, suspendTerminal, disconnectTerminalStream } from "./terminal-stream.js";
 import { providerOf } from "./providers-ui.js";
 import { store } from "./store.js";
 import { resolvedTheme } from "./theme.js";
 import { toast } from "./ui/toast.js";
 
+// Fork: one hook sees each engine event before the store (side shells take theirs).
+let eventInterceptor = null;
+export function setEventInterceptor(fn) { eventInterceptor = typeof fn === "function" ? fn : null; }
+
 let ws = null;
 let retry = null;
+let transcriptRequested = false;
+let diagnostic = null;
 
 // ── Offline send-queue (§U, v1 state.js:17-65) ──────────────────────────────────
 // While the socket is down for ORDINARY offline (not the stale-engine state — a stale engine 1003-closes our
@@ -28,24 +39,28 @@ const MAX_QUEUE = 200;
 let queue = [];            // offline actions, in issue order
 let queuedConfig = null;   // the single coalesced config.update entry (also referenced inside `queue`)
 let overflowed = false;
+let overflowToast = null;
 
+// Returns true when the action was queued, false when it was dropped.
 function enqueue(obj) {
   const t = obj && obj.type;
-  if (stale || !QUEUEABLE.has(t)) return;            // stale engine → drop (can't process); input/resize/unknown → drop
+  if (stale || !QUEUEABLE.has(t)) return false;      // stale engine → drop (can't process); input/resize/unknown → drop
   if (t === "config.update") {                        // coalesce to one entry, newest keys win, keep its slot
-    if (queuedConfig) { queuedConfig.config = { ...queuedConfig.config, ...(obj.config || {}) }; return; }
+    if (queuedConfig) { queuedConfig.config = { ...queuedConfig.config, ...(obj.config || {}) }; return true; }
     queuedConfig = { type: "config.update", config: { ...(obj.config || {}) } };
     queue.push(queuedConfig);
-    return;
+    return true;
   }
   if (queue.length >= MAX_QUEUE) {                     // sane cap — drop the newest + warn once
-    if (!overflowed) { overflowed = true; toast.warn({ id: "queue-full", title: "Too many offline changes", body: "Some queued actions were dropped — reconnect to sync.", duration: 0 }); }
-    return;
+    if (!overflowed) { overflowed = true; overflowToast = toast.warn({ id: "queue-full", title: "Too many offline changes", body: "Some queued actions were dropped — reconnect to sync.", duration: 0 }); }
+    return false;
   }
   queue.push(obj);
+  return true;
 }
 function flushQueue() {
   overflowed = false;
+  overflowToast?.dismiss(); overflowToast = null;   // the warning is sticky; it is stale once we are back
   if (!queue.length) return;
   const pending = queue; queue = []; queuedConfig = null;
   for (const m of pending) if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m));
@@ -54,8 +69,8 @@ function flushQueue() {
 export function pendingQueue() { return queue.map((m) => ({ ...m })); }
 
 // Stale-engine guard: an OUTDATED engine 1003-closes the socket the instant we send a control it doesn't
-// understand ('unknown control message'). Left alone that becomes a silent reset/reconnect CHURN (each open
-// resets the store → the UI flickers empty forever). So we watch socket lifetimes: HEALTHY_MS+ = a real
+// understand ('unknown control message'). Left alone that becomes a silent reconnect CHURN (each open
+// replays every session and asks for the config again, forever). So we watch socket lifetimes: HEALTHY_MS+ = a real
 // connection; several sub-HEALTHY_MS closes in a row = the engine is stale → stop churning, keep the last UI,
 // back off, and show a banner. A socket that survives >HEALTHY_MS clears it and a clean reconnect resumes.
 const HEALTHY_MS = 2000;
@@ -64,14 +79,27 @@ const RETRY_MS = 1500, STALE_RETRY_MS = 4000;
 const STALE_MSG = "Engine is outdated or unreachable — restart the engine (node src/server.js) and refresh.";
 let openedAt = 0, fastCloses = 0, stale = false, healthyT = null;
 
-export function send(obj) {
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
-  else enqueue(obj);   // offline → queue whitelisted actions, flushed in order on reconnect (input/resize dropped)
+const attachmentReceipts = new Map();
+let attachmentSequence = 0;
+export function sendAttachmentInput(message, onResult) {
+  const requestId = `attachment-${++attachmentSequence}`;
+  const timer = setTimeout(() => finish(false, 'Delivery is uncertain. Check the terminal before sending again.'),10000);
+  function finish(ok, error) { clearTimeout(timer); attachmentReceipts.delete(requestId); onResult(ok,error); }
+  attachmentReceipts.set(requestId,finish);
+  if (!send({...message,requestId})) { clearTimeout(timer); attachmentReceipts.delete(requestId); return false; }
+  return true;
 }
+
+// 'sent', 'queued' (offline action kept for the reconnect) or 'dropped'.
+function submit(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify(obj)); return "sent"; }
+  return enqueue(obj) ? "queued" : "dropped";   // offline → queue whitelisted actions, flushed in order on reconnect (input/resize dropped)
+}
+export function send(obj) { return submit(obj) === "sent"; }
 
 export function createSession(provider, cwd, name, projectId, commandId, wake) {
   // cols/rows are the PTY's initial size; the terminal refits + resizes on focus.
-  const msg = { type: "session.create", cols: 120, rows: 40 };
+  const msg = { type: "session.create", cols: 120, rows: 40, touchUi: isTouchUiEnabled() };
   if (commandId) msg.commandId = commandId; // spawn a custom command (engine resolves it; provider omitted)
   else if (provider) msg.provider = provider;   // omitted → engine default (claude-code)
   // Working dir: an explicit cwd wins; a blank cwd with NO project falls back to the configured Default working
@@ -85,8 +113,10 @@ export function createSession(provider, cwd, name, projectId, commandId, wake) {
   if (wake && typeof wake.autoClear === "boolean") msg.autoClear = wake.autoClear;
   if (wake && Number.isInteger(wake.autoClearMinTokens)) msg.autoClearMinTokens = wake.autoClearMinTokens;
   msg.theme = resolvedTheme();              // 'light'|'dark' — advertise UI theme so the agent renders to match
-  store.expectLocalCreate();                // adopt+focus the session THIS local action creates — never a remote/replayed session.created
-  send(msg);
+  // Adopt+focus the session THIS local action creates — never a remote/replayed session.created. Only armed when
+  // the request is on its way (sent, or queued for the reconnect); a dropped one would leave it armed for
+  // whichever session arrives next.
+  if (submit(msg) !== "dropped") store.expectLocalCreate();
 }
 
 export function closeSession(id) {
@@ -98,14 +128,14 @@ export function resumeSession(id) {
   // Valid only on dormant rows; the engine re-broadcasts session.created{live:true} for the
   // same id. Silently dropped on live/unknown ids, so double-clicks are harmless. Resume
   // respawns the PTY, so re-advertise the theme too so the fresh process renders to match.
-  send({ type: "session.resume", sessionId: id, theme: resolvedTheme() });
+  send({ type: "session.resume", sessionId: id, touchUi: isTouchUiEnabled(), theme: resolvedTheme() });
 }
 
 export function restartSession(id, theme) {
   // Re-spawn this session's PTY (engine `session.restart` lands in parallel). Carry a light/dark theme
   // (→ COLORFGBG, so the fresh process renders themed) + the current pane size. `theme` defaults to the app
   // mode; the theme picker passes the session's chosen theme polarity so a restart applies its color mode.
-  send({ type: "session.restart", sessionId: id, theme: theme === "light" || theme === "dark" ? theme : resolvedTheme(), cols: store.termCols, rows: store.termRows });
+  send({ type: "session.restart", sessionId: id, touchUi: isTouchUiEnabled(), theme: theme === "light" || theme === "dark" ? theme : resolvedTheme(), cols: store.termCols, rows: store.termRows });
 }
 
 // Clear this session's conversation (engine `session.clear` → requester-only session.clear.result). Resolves to
@@ -207,20 +237,10 @@ export function answerPrompt(promptId, value) { send({ type: "prompt.answer", pr
 // R2: raw file upload for a live session — PUT /upload?sessionId&name with the file as the body. Resolves to
 // {ok, path, name} (name may be suffixed on collision). onProgress(fraction 0..1) fires for big files. The
 // caller pastes the returned path into the terminal input (never auto-sent).
-export function uploadFile(sessionId, name, body, onProgress) {
-  return new Promise((resolve, reject) => {
-    const url = "/upload?sessionId=" + encodeURIComponent(sessionId) + "&name=" + encodeURIComponent(name);
-    const xhr = new XMLHttpRequest();
-    xhr.open("PUT", url);
-    if (xhr.upload && typeof onProgress === "function") xhr.upload.onprogress = (e) => { if (e.lengthComputable) onProgress(e.loaded / e.total); };
-    xhr.onload = () => {
-      let r = {}; try { r = JSON.parse(xhr.responseText || "{}"); } catch {}
-      if (xhr.status >= 200 && xhr.status < 300 && r.ok) resolve(r);
-      else reject(new Error(r.error || r.message || "Upload failed (" + xhr.status + ")"));
-    };
-    xhr.onerror = () => reject(new Error("Upload failed"));
-    xhr.send(body);
-  });
+export function uploadFile(sessionId, name, body, onProgress, directory, signal) {
+  const url = "/upload?sessionId=" + encodeURIComponent(sessionId) + "&name=" + encodeURIComponent(name)
+    + (directory ? "&directory=" + encodeURIComponent(directory) : "");
+  return xhrUpload("PUT", url, body, { onProgress, signal });
 }
 
 export function setSessionProject(id, projectId) {
@@ -260,49 +280,115 @@ export function requestTranscriptPage(sessionId, before, limit = 30, options = {
   send(message);
 }
 
+// Connection presentation. While the engine looks stale the engine banner already explains it, so the
+// connection banner stays out of the way instead of showing a second, overlapping message.
+const report = (state) => connectionStatus(stale ? 'stale' : state, reconnectWs);
+
 export function connectWs() {
   clearTimeout(retry);
-  try { ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}`); }
+  if (ws && ws.readyState <= WebSocket.OPEN) return;
+  diagnostic?.abort();
+  report(navigator.onLine === false ? "offline" : "connecting");
+  try { ws = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/?protocol=${FORK_PROTOCOL}`); }
   catch { scheduleReconnect(); return; }
 
+  const socket = ws;
   ws.onopen = () => {
+    if (ws !== socket) return;
+    report("connected");
     openedAt = Date.now();
     clearTimeout(healthyT);
     healthyT = setTimeout(onHealthy, HEALTHY_MS);   // survives this long → a real, working engine
-    if (!stale) { initConnection(); flushQueue(); }  // fresh connect: reset + replay + config, then flush offline actions
+    if (!stale) { initConnection(); flushQueue(); }  // fresh connect: replay + config, then flush offline actions
     else requestConfig();                            // stale probe: DON'T wipe the UI; a healthy engine replies + survives
   };
   ws.onmessage = (m) => {
+    if (ws !== socket) return;
     let ev; try { ev = JSON.parse(m.data); } catch { return; }
+    if (eventInterceptor && eventInterceptor(ev)) return;   // fork: side shells never reach the store
+    if (ev.type === 'input.rejected') { toast.warn({title:'Input not inserted',body:ev.error}); return; }
+    if (ev.type === 'input.accepted') { attachmentReceipts.get(ev.requestId)?.(ev.ok,ev.error); return; }
+    if (ev.type === 'sessions.inventory') {
+      if (!Array.isArray(ev.ids)) return;   // a frame we cannot reconcile against must not close every session
+      const present = new Set(ev.ids);
+      for (const id of store.sessions.keys()) if (!present.has(id)) store.applyEvent({ type: 'session.closed', sessionId: id });
+      store.applyEvent(ev);
+      resumeTerminal(ev); return;   // fork: the inventory carries the engine's transport features
+    }
     if (ev.type === "input.failed") toast.error({ title: "Terminal input interrupted", body: ev.message });
     if (ev.type === "provider.install.result") {
       const label = providerOf(ev.provider).label;
       toast[ev.success ? "success" : "error"]({ id: "install-" + ev.provider,
         title: ev.success ? label + " is ready" : "Could not install " + label, body: ev.error || "" });
     }
-    store.applyEvent(ev);
+    if (!handleTerminalFrame(ev)) store.applyEvent(ev);
   };
-  ws.onclose = () => {
-    clearTimeout(healthyT);
-    store.setConnected(false);
-    if (openedAt) fastCloses = Date.now() - openedAt < HEALTHY_MS ? fastCloses + 1 : 0;   // count only sockets that OPENED then died fast
-    openedAt = 0;
-    if (fastCloses >= STALE_AFTER && !stale) { stale = true; store.setStale(true, STALE_MSG); }   // the failure now explains itself
-    scheduleReconnect();
-  };
-  ws.onerror = () => { try { ws.close(); } catch {} };
+  ws.onclose = () => { if (ws === socket) socketClosed(true); };
+  ws.onerror = () => { if (ws === socket) { try { socket.close(); } catch {} } };
 }
 
+// Everything that follows a socket ending, whether it closed itself or we dropped it. `counted` is false when we
+// ended it ourselves: a deliberate reconnect says nothing about whether the engine is healthy.
+function socketClosed(counted) {
+  disconnectTerminalStream();
+  for (const finish of [...attachmentReceipts.values()]) {
+    finish(false, 'Connection closed. Delivery is uncertain. Check the terminal before sending again.');
+  }
+  diagnostic?.abort(); diagnostic = new AbortController();
+  const controller = diagnostic;
+  diagnoseConnection(controller.signal).then(status => {
+    if (diagnostic === controller && !controller.signal.aborted && !store.connected) report(status);
+  });
+  clearTimeout(healthyT);
+  store.setConnected(false);
+  if (counted && openedAt) fastCloses = Date.now() - openedAt < HEALTHY_MS ? fastCloses + 1 : 0;   // count only sockets that OPENED then died fast
+  openedAt = 0;
+  if (fastCloses >= STALE_AFTER && !stale) { stale = true; store.setStale(true, STALE_MSG); report("stale"); }   // the failure now explains itself
+  scheduleReconnect();
+}
+
+// End the current socket NOW. A half-dead connection (a phone back from the background, a network change) can
+// sit in CLOSING for its whole handshake timeout, and nothing may wait for its close event: its handlers are
+// detached, the cleanup runs here, and the next connection is the caller's to start.
+const CLOSED = 3;   // WebSocket.CLOSED
+function dropSocket() {
+  const old = ws;
+  if (!old) return;
+  ws = null;
+  old.onopen = old.onmessage = old.onclose = old.onerror = null;
+  const open = old.readyState !== CLOSED;   // a socket whose close event already ran has been cleaned up
+  try { old.close(); } catch {}
+  if (open) socketClosed(false);
+}
 function initConnection() {
-  store.reset();               // replay is the full truth of live sessions
-  store.setConnected(true);    // engine replays each live session on connect
+  transcriptRequested = false;
+  diagnostic?.abort();
+  store.setConnected(true);    // engine replays each live session on connect; the inventory reconciles the rest
   requestConfig();             // pull config (engine replies {type:'config'})
 }
 // A socket that survived HEALTHY_MS proves the engine works. If we'd gone stale, clear the banner and drop this
-// probe socket so a fresh reconnect runs the normal path (clean reset + full replay); otherwise just reset the counter.
+// probe socket so a fresh reconnect runs the normal path (full replay + inventory); otherwise just reset the counter.
 function onHealthy() {
   fastCloses = 0;
   if (stale) { stale = false; store.setStale(false, ""); try { ws.close(); } catch {} }
 }
 
 function scheduleReconnect() { clearTimeout(retry); retry = setTimeout(connectWs, stale ? STALE_RETRY_MS : RETRY_MS); }
+
+export function reconnectWs() {
+  clearTimeout(retry); diagnostic?.abort();
+  if (ws) { dropSocket(); }
+  connectWs();
+}
+window.addEventListener('online', reconnectWs);
+window.addEventListener('offline', () => { report('offline'); dropSocket(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') suspendTerminal();
+  else if (store.connected) resumeTerminal();
+  else reconnectWs();
+});
+store.on('filter', () => {
+  if (store.search && store.connected && !transcriptRequested) {
+    transcriptRequested = true; send({ type: 'transcript.cache.get' });
+  }
+});

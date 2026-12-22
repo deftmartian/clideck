@@ -1,6 +1,6 @@
 // Launch choices apply on the next start. Wake settings can also change in place.
 import { store } from "../store.js";
-import { PROVIDER_LIST, providerOf } from "../providers-ui.js";
+import { PROVIDER_LIST } from "../providers-ui.js";
 import { appliedThemeId, themeMode } from "../terminal-themes.js";
 import { h } from "../util.js";
 import { updateSession } from "../ws.js";
@@ -39,7 +39,7 @@ function launchSettings(s, onChange) {
   el.append(fields, custom, hint, warning);
 
   const original = s.provider, initialModel = s.modelOverride || "";
-  for (const p of [...PROVIDER_LIST, providerOf("gemini")]) {
+  for (const p of PROVIDER_LIST) {
     if (p.id === "shell" || (p.id !== original && store.hiddenProviders.includes(p.id))) continue;
     const item = option(p.id, p.label);
     if (p.id !== original && store.availability?.providers.get(p.id)?.available === false) {

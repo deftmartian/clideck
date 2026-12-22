@@ -5,6 +5,7 @@
 import { actionIcon } from "./action-icon.js";
 import { openMenu } from "./menu.js";
 import { store } from "../store.js";
+import { canAlertSession } from "../notify.js";
 import { closeSession, setMute, send, setSessionProject } from "../ws.js";
 import { copyText, askAddress } from "../util.js";
 import { openThemePicker } from "./theme-picker.js";
@@ -12,7 +13,7 @@ import { restartWithTheme } from "../terminal-themes.js";
 import { pastePayload } from "./paste.js";
 import { userInputFrame } from "./user-activity.js";
 import { openSessionSettings } from "./session-settings.js";
-import { hasWakeCaps } from "./wake-settings.js";
+import { isBuiltInAgent } from "./wake-settings.js";
 
 // THE TERMINAL'S MENU IS NOT THE SESSION'S MENU. On a row you right-click a SESSION, so the menu offers
 // session things — rename, theme, restart, delete. In the terminal you right-click TEXT, with a selection
@@ -97,10 +98,10 @@ function baseItems(id, opts) {
         c.replace(items, true);                                           // keepFocus: no jump during the flash
         setTimeout(() => c.close(), 850);
       } },
-    { label: opts.muted ? "Unmute" : "Mute", onSelect: (c) => { c.close(); setMute(id, !opts.muted); } },
+    ...(canAlertSession(s) ? [{ label: opts.muted ? "Unmute" : "Mute", onSelect: (c) => { c.close(); setMute(id, !opts.muted); } }] : []),
     { label: "Theme…", onSelect: (c) => { c.close(); openThemePicker(id); } },
     // Wake settings (saved prompts + auto-clear) — only for agents that have a turn to wake into.
-    ...(hasWakeCaps(s) ? [{ label: "Session settings…", onSelect: (c) => { c.close(); openSessionSettings(id); } }] : []),
+    ...(isBuiltInAgent(s) ? [{ label: "Session settings…", onSelect: (c) => { c.close(); openSessionSettings(id); } }] : []),
     { label: "Restart session", disabled: !live, onSelect: (c) => { c.close(); restartWithTheme(id); } },
     { separator: true },
     // Confirm-before-close is a General setting: when OFF, Delete closes immediately (skips the inline confirm).

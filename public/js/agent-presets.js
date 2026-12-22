@@ -1,8 +1,10 @@
-// Client display names and minimum supported versions for the built-in commands.
+// Commands and minimum supported versions for the built-in providers (Grok has no preset). Install commands come
+// from the engine availability check.
 export const AGENT_PRESETS = {
   "claude-code": { command: "claude",   minVersion: "2.1.90" },
   "antigravity": { command: "agy",      minVersion: "" },
   "codex":       { command: "codex",    minVersion: "0.118.0" },
+  "gemini":      { command: "gemini",   minVersion: "0.36.0" },
   "opencode":    { command: "opencode", minVersion: "1.2.26" },
   "pi":          { command: "pi",       minVersion: "0.79.3" },
   "shell":       { command: "",         minVersion: "" },

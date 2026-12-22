@@ -1,0 +1,7 @@
+/* The unsaved-text recovery window (recoverEditor in public/js/ui/files.js). The Files dock is fork-files-dock.css. */
+.files-toolbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.files-form-hint{flex:1 1 100%;color:var(--muted,var(--text));overflow-wrap:anywhere}.files-form-hint-row[hidden]{display:none}
+.files-recovery{position:fixed;inset:0;z-index:800;display:grid;place-items:center;padding:12px;background:color-mix(in srgb,var(--bg) 62%,transparent)}
+.files-recovery section{display:flex;flex-direction:column;gap:12px;width:min(700px,100%);max-height:90dvh;padding:16px;border:1px solid var(--border-strong);border-radius:12px;background:var(--surface-1);color:var(--text)}
+.files-recovery p{overflow-wrap:anywhere}.files-recovery textarea{width:100%;min-height:160px;flex:1;color:var(--text);background:var(--bg);font:14px var(--mono);padding:8px}
+.files-recovery button{min-height:44px;padding:6px 12px;color:var(--text);background:var(--surface-2);border:1px solid var(--border-strong);border-radius:6px}

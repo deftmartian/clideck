@@ -88,7 +88,9 @@ function wire() {
     }
   });
   store.on("session:remove", (id) => { cache.delete(id); pendingBySession.delete(id); });
-  store.on("reset", () => { cache.clear(); pendingBySession.clear(); });
+  // A probe sent while the socket was down is dropped, and one in flight when it died never gets a reply: either
+  // way its candidates would stay "pending" and never be asked again. Answered misses stay cached.
+  store.on("connection", (up) => { if (!up) pendingBySession.clear(); });
 }
 
 // test seam — the cache is module state and a test must be able to start from empty

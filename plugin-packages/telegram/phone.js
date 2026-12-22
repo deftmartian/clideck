@@ -100,7 +100,7 @@ class ChatApps {
       notices: s.notices.map(row => ({ ...row })) };
   }
 
-  changed() { try { this.onChange({ type: 'chat-apps.updated', ...this.snapshot() }); } catch {} }
+  changed() { try { this.onChange({ type: 'telegram.updated', ...this.snapshot() }); } catch {} }
   uncertainSubmission(sessionId) { return this.state.inbox.find(row => row.sessionId === sessionId && row.phase === 'uncertain'); }
   entry(id) { return this.entries().find(entry => entry.id === id); }
   title(id, enabled) { return clean(`${this.describe(id)}${enabled ? '' : ' · Off'}`, 128); }
@@ -218,10 +218,11 @@ class ChatApps {
     } else if (!topic.id) {
       topic.setup = 'creating'; topic.error = ''; this.save();
       try {
-        const result = await this.client.call('createForumTopic', { chat_id: this.state.paired.id, name: this.title(sessionId, true) }, { signal: this.connection.signal });
+        const createdAs = this.title(sessionId, true);
+        const result = await this.client.call('createForumTopic', { chat_id: this.state.paired.id, name: createdAs }, { signal: this.connection.signal });
         if (generation !== this.generation || this.state.topics[sessionId] !== topic) throw Error('Connection changed while creating the topic.');
         if (!Number.isSafeInteger(result?.message_thread_id) || result.message_thread_id <= 0) throw Error('Telegram did not return a topic ID.');
-        topic.id = result.message_thread_id; topic.setup = '';
+        topic.id = result.message_thread_id; topic.setup = ''; topic.name = createdAs;
       } catch (error) {
         if (generation === this.generation && this.state.topics[sessionId] === topic) {
           topic.enabled = false; topic.setup = error.uncertain ? 'uncertain' : '';
@@ -231,9 +232,12 @@ class ChatApps {
       }
     }
     if (topic.revision === revision) { topic.enabled = enabled; if (enabled) topic.enabledAt = this.now(); }
-    topic.error = ''; topic.name = this.title(sessionId, topic.enabled);
+    topic.error = '';
+    const name = this.title(sessionId, topic.enabled), renamed = name !== topic.name;
+    topic.name = name;
     if (topic.id) {
-      this.queue({ sessionId, revision: topic.revision, method: 'editForumTopic', body: { name: topic.name }, source: 'system', allowOff: true });
+      // Telegram rejects an edit that changes nothing, which would be reported as a failed delivery.
+      if (renamed) this.queue({ sessionId, revision: topic.revision, method: 'editForumTopic', body: { name }, source: 'system', allowOff: true });
       this.queueText(sessionId, topic.enabled ? `Write here to talk to ${this.describe(sessionId)}.` : 'Turned off in CliDeck. This thread keeps its history; messages here will not reach the session.', 'system', true);
     }
     this.save(); this.scheduleWork();
@@ -520,7 +524,7 @@ class ChatApps {
       if ((!error.uncertain && !error.retryAfter && error.code >= 400 && error.code < 500) || row.attempts >= 5) {
         this.state.outbox.splice(this.state.outbox.indexOf(row), 1);
         const topic = this.state.topics[row.sessionId]; if (topic) topic.error = clean(error.message);
-        this.localNotice(row.sessionId, `Telegram delivery failed: ${clean(error.message)}${row.body.text ? `\n\n${row.body.text}` : ''}`);
+        if (row.source !== 'system') this.localNotice(row.sessionId, `Telegram delivery failed: ${clean(error.message)}${row.body.text ? `\n\n${row.body.text}` : ''}`);
       } else row.nextAt = this.now() + Math.max(5000 * 2 ** Math.min(row.attempts - 1, 5), (error.retryAfter || 0) * 1000);
       this.save();
     }

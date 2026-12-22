@@ -26,7 +26,7 @@ let lastError = "";
 let returnFocus = null;
 let offPage = null;
 let offActive = null;
-let offRemove = null, offAppend = null, offConnection = null, offReset = null, offReplay = null;
+let offRemove = null, offAppend = null, offConnection = null, offReplay = null;
 let replaying = false;
 let search = null, clear = null, updates = null, query = "", searchTimer = null;
 let requestId = null, requestSequence = 0, interrupted = false;
@@ -119,8 +119,7 @@ function openHistory(focusTarget) {
   offPage = store.on("transcript:page", onPage);
   offActive = store.on("active", (id) => { if (!replaying && id !== sessionId) closeHistory(); });
   offRemove = store.on("session:remove", (id) => { if (id === sessionId) closeHistory(); });
-  offReset = store.on("reset", () => { replaying = true; });
-  offReplay = store.on("transcripts", () => { replaying = false; if (!store.sessions.has(sessionId)) closeHistory(); });
+    offReplay = store.on("transcripts", () => { replaying = false; if (!store.sessions.has(sessionId)) closeHistory(); });
   offAppend = store.on("transcript:append", (id) => { if (id === sessionId) showUpdates(); });
   offConnection = store.on("connection", (connected) => {
     if (!connected) { interrupted = interrupted || loading; requestId = null; loading = false; renderMore(); return; }
@@ -257,21 +256,26 @@ function turnElement(turn) {
 // ── whole-conversation export ──
 // Reads every saved turn (newest page first, then older), independent of what the list has loaded or matched.
 let exporting = false;
+const EXPORT_PAGE_TIMEOUT_MS = 15000;
 function fetchAllTurns(id) {
   return new Promise((resolve, reject) => {
     const pages = [], tag = "history-all-" + Date.now().toString(36) + "-";
-    let page = 0, before;
-    const disconnected = () => { cleanup(); reject(new Error("Offline — reconnect to export the conversation.")); };
+    let page = 0, before, timer = null;
+    // Every way out (done, error, socket loss, silence) releases the listeners and the timer, so a lost
+    // reply can never leave the export buttons locked.
+    const finish = (fn, value) => { clearTimeout(timer); off(); offConnection(); fn(value); };
+    const disconnected = () => finish(reject, new Error("Offline — reconnect to export the conversation."));
     const offConnection = store.on("connection", (connected) => { if (!connected) disconnected(); });
     const off = store.on("transcript:page", (result) => {
       if (result.sessionId !== id || typeof result.requestId !== "string" || result.requestId !== tag + page) return;
-      if (!result.success) { cleanup(); reject(new Error(result.error || "Couldn't read the saved conversation.")); return; }
-      pages.push(result.turns);
+      if (!result.success) { finish(reject, new Error(result.error || "Couldn't read the saved conversation.")); return; }
+      pages.push(Array.isArray(result.turns) ? result.turns : []);
       if (result.hasMore === true && Number.isSafeInteger(result.cursor)) { before = result.cursor; next(); }
-      else { cleanup(); resolve(pages.reverse().flat()); }
+      else finish(resolve, pages.reverse().flat());
     });
-    function cleanup() { off(); offConnection(); }
     const next = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => finish(reject, new Error("The engine didn't answer. Try the export again.")), EXPORT_PAGE_TIMEOUT_MS);
       page++; requestTranscriptPage(id, before, FULL_PAGE, { requestId: tag + page });
     };
     if (store.connected) next(); else disconnected();
@@ -339,8 +343,8 @@ function closeHistory(restore = true) {
   closeMenu();   // a Download menu must not outlive its dialog (session switch, removal, reconnect)
   document.removeEventListener("keydown", onKey, true);
   if (offPage) offPage(); if (offActive) offActive(); if (offRemove) offRemove();
-  offAppend?.(); offConnection?.(); offReset?.(); offReplay?.();
-  offAppend = offConnection = offReset = offReplay = null;
+  offAppend?.(); offConnection?.(); offReplay?.();
+  offAppend = offConnection = offReplay = null;
   clearTimeout(searchTimer); searchTimer = null; requestId = null;
   offPage = offActive = offRemove = null;
   const node = overlay;

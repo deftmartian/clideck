@@ -18,6 +18,24 @@ function runPs(args, maxBuffer = 8 * 1024 * 1024) {
   });
 }
 
+// Best effort only: a regex cannot know every secret, so the default view never shows arguments at all
+// (see programOf); this applies to the full line a person asks to see.
+function redact(command) {
+  return command.replace(/((?:--?)?(?:api[_-]?key|token|password|secret)\s*[=:]\s*|--(?:api-key|token|password|secret)\s+)\S+/gi, '$1[redacted]')
+    .replace(/(authorization\s*[=:]\s*)(?:(?:bearer|basic|token)\s+)?\S+/gi, '$1[redacted]')
+    .replace(/(\bbearer\s+)\S+/gi, '$1[redacted]');
+}
+
+// The program and a count of its arguments: all the Task Manager sends until a row is expanded. A macOS app
+// bundle path may hold spaces, so it runs through the executable name after /Contents/MacOS/.
+function programOf(command) {
+  const raw = String(command || '').trim(), bundle = raw.indexOf('/Contents/MacOS/');
+  const split = bundle > 0 ? raw.slice(bundle + 16).search(/\s/) : raw.search(/\s/);
+  if (split < 0) return { program: raw, argc: 0 };
+  const end = bundle > 0 ? bundle + 16 + split : split;
+  return { program: raw.slice(0, end), argc: raw.slice(end).trim().split(/\s+/).filter(Boolean).length };
+}
+
 function parseProcesses(text) {
   const rows = [], seen = new Set();
   for (const line of text.split('\n')) {
@@ -30,7 +48,7 @@ function parseProcesses(text) {
     rows.push({ pid, ppid: +m[2], uid: +m[3], pgid: +m[4], cpu: +m[5], memory: +m[6] * 1024,
       elapsed: m[7], started: m[8].replace(/\s+/g, ' '),
       commandHash: createHash('sha256').update(m[9]).digest('hex'),
-      command: m[9].replace(/((?:--?)?(?:api[_-]?key|token|password|secret|authorization)\s*[=:]\s*|--(?:api-key|token|password|secret)\s+)\S+/gi, '$1[redacted]').slice(0, 500) });
+      command: redact(m[9]).slice(0, 500) });
     if (rows.length > MAX_PROCESSES) throw new Error('Too many processes to display safely.');
   }
   if (!rows.length) throw new Error('No process information was available.');
@@ -160,7 +178,8 @@ class TaskManager {
       const token = oldTargets.get(signature(p))?.token || randomUUID();
       this.targets.set(token, { ...p, token, observedAt: started });
       const attempted = this.stopAttempts.get(signature(p));
-      return { pid: p.pid, ppid: p.ppid, token, command: p.command, cpu: p.cpu, memory: p.memory,
+      const { program, argc } = programOf(p.command);
+      return { pid: p.pid, ppid: p.ppid, token, command: program, argc, cpu: p.cpu, memory: p.memory,
         elapsed: p.elapsed, started: p.started, sessionId: owner?.id || null,
         session: owner?.name || (owner ? owner.id : ''), project: owner?.project || '',
         canStop: p.uid === this.uid && !protectedSet.has(p.pid),
@@ -169,6 +188,13 @@ class TaskManager {
     });
     return { processes, sampledAt: started, intervalMs: INTERVAL, scanMs: this.now() - started,
       cpuCount: cpus().length, totalMemory: totalmem(), platform: this.platform };
+  }
+
+  // The full (redacted) command line of a process in the latest snapshot, for a row the person expanded.
+  commandLine(token) {
+    const target = this.targets.get(token);
+    if (!target) throw new Error('Process information expired. Refresh and try again.');
+    return { command: redact(target.command) };
   }
 
   async stop(token, force = false) {
@@ -207,4 +233,4 @@ class TaskManager {
   }
 }
 
-module.exports = { TaskManager, parseProcesses, collectProcesses, readOwners, protectedPids, descendants };
+module.exports = { TaskManager, parseProcesses, programOf, collectProcesses, readOwners, protectedPids, descendants };

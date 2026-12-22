@@ -48,7 +48,8 @@ async function buildDiff(session, request, settings = {}) {
   const drivers = await probeFilterDrivers(folder);
   if (!drivers.ok || drivers.rejected.length) throw new Error('Cannot safely read this repository’s Git settings.');
   const git = makeGit(drivers.usable);
-  const repo = await resolveRepo(git, folder);
+  // The session's own folder was already resolved above; resolve again only for another worktree.
+  const repo = folder === homeRepo.repoRoot ? homeRepo : await resolveRepo(git, folder);
   if (!repo.ok) return { ...repo, error: repo.message };
   const scope = request.scope === 'base' ? 'base' : 'uncommitted';
   const base = await resolveBase(git, repo.repoRoot, scope, String(settings['base-branch'] || '').trim());

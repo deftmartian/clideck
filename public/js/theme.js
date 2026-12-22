@@ -8,7 +8,6 @@
 
 const KEY = "clideck.theme";
 const ORDER = ["auto", "light", "dark"];
-const GLYPH = { auto: "◐", light: "☀", dark: "☾" };
 const LABEL = { auto: "Auto (follows system)", light: "Light", dark: "Dark" };
 const mq = window.matchMedia("(prefers-color-scheme: dark)");
 const subs = new Set();       // fn(resolved) — notified on every resolved-theme change
@@ -16,7 +15,6 @@ const prefSubs = new Set();   // fn(pref) — notified on every preference chang
 
 export const THEME_PREFS = ORDER;      // ['auto','light','dark'] — for a settings segmented control
 export const THEME_LABELS = LABEL;
-export const THEME_GLYPHS = GLYPH;
 
 export function themePref() {
   const v = read();
@@ -43,15 +41,9 @@ function apply() {
 // OS theme flips only matter while following the system.
 mq.addEventListener("change", () => { if (themePref() === "auto") apply(); });
 
-// The one quiet control: cycles auto → light → dark. No coral spent on it.
+// Re-affirms the head pre-stamp and notifies subscribers once they are wired. The Settings Appearance panel and
+// the app menu own the preference controls.
 export function initTheme() {
-  const btn = document.getElementById("theme-btn");
-  if (btn) {
-    const paint = () => { const p = themePref(); btn.textContent = GLYPH[p]; btn.title = "Theme: " + LABEL[p]; btn.setAttribute("aria-label", "Theme: " + LABEL[p]); };
-    btn.onclick = () => setThemePref(ORDER[(ORDER.indexOf(themePref()) + 1) % ORDER.length]);
-    onThemePref(paint);   // repaint on any pref change (footer button OR the Appearance panel)
-    paint();
-  }
   apply();   // re-affirm the head pre-stamp + notify subscribers now that they're wired
 }
 

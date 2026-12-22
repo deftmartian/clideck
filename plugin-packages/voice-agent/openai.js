@@ -1,4 +1,4 @@
-const WebSocket = require('./vendor/ws');
+const WebSocket = require('ws');
 const { settings } = require('./clideck-plugin.json');
 
 const E164 = /^\+[1-9]\d{6,14}$/;

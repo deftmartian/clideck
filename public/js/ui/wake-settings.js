@@ -24,9 +24,12 @@ const escText = (t) => String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<":
 // Kept as a {prompts, autoClear} pair so a future agent can support one without the other.
 export function wakeCaps(target) {
   const t = target || {};
-  if (t.commandId || t.provider === "shell") return { prompts: false, autoClear: false };
+  // Fork: Grok has no reset command in the engine, so neither setting would ever apply to it.
+  if (t.commandId || t.provider === "shell" || t.provider === "grok") return { prompts: false, autoClear: false };
   return { prompts: true, autoClear: true };
 }
+// Fork: provider, model and restart apply to every built-in agent, wake settings or not (Grok).
+export function isBuiltInAgent(t) { return !!t && !t.commandId && t.provider !== "shell"; }
 export function hasWakeCaps(target) { const c = wakeCaps(target); return c.prompts || c.autoClear; }
 
 export function wakeSettingsOf(s) {
