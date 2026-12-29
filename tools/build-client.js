@@ -37,12 +37,12 @@ async function buildClient(output = resolve(__dirname, '../dist/public')) {
     ['xterm.css',resolve(dirname(xterm),'../css/xterm.css')],
     ['xterm-webgl.js',require.resolve('@xterm/addon-webgl')],['addon-unicode11.js',require.resolve('@xterm/addon-unicode11')],
   ]) cpSync(source,join(output,'vendor',name));
-  // Fork: mermaid goes through esbuild too. Its prebuilt dist/mermaid.min.js embeds its own DOMPurify (3.4.12 in
-  // mermaid 11.17), so the lockfile's copy never ran in the browser. Bundling the ESM entry ships the locked one.
+  // Fork: mermaid goes through esbuild too so the client loads a single self-contained /vendor/mermaid.js bundle
+  // without any node_modules runtime dependency. charset:'ascii' escapes non-ASCII regexes safely regardless of headers.
   // The client still loads /vendor/mermaid.js as a classic script that sets window.mermaid.
   await build({
     stdin:{ contents:"import mermaid from 'mermaid'; window.mermaid = mermaid;", resolveDir:root, sourcefile:'mermaid-entry.js' },
-    bundle:true, format:'iife', target:'es2020', minify:true, legalComments:'eof', outfile:join(output,'vendor','mermaid.js'),
+    bundle:true, format:'iife', target:'es2020', charset:'ascii', minify:true, legalComments:'eof', outfile:join(output,'vendor','mermaid.js'),
   });
   const result = await build({
     stdin:{ contents:"import { Terminal } from '@xterm/xterm'; window.Terminal = Terminal; import('./public/js/app.js');", resolveDir:resolve(__dirname,'..'), sourcefile:'client-entry.js' },
