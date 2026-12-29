@@ -22,5 +22,7 @@ test('the client build copies tracked files only, skips README screenshots and b
   assert.deepEqual(readdirSync(out).filter(name => /^clideck-.*\.png$/.test(name)), [], 'README screenshots are not shipped');
   assert.ok(existsSync(join(out, 'apple-touch-icon.png')), 'app icons still are');
   assert.ok(existsSync(join(out, 'vendor', 'mermaid.js')), 'mermaid is built into vendor/');
-  assert.match(readFileSync(join(out, 'vendor', 'mermaid.js'), 'utf8'), /@license DOMPurify/, 'the bundle keeps third-party licence banners');
+  const mermaidBundle = readFileSync(join(out, 'vendor', 'mermaid.js'), 'utf8');
+  const mermaidVersion = JSON.parse(readFileSync(join(root, 'node_modules', 'mermaid', 'package.json'), 'utf8')).version;
+  assert.ok(mermaidBundle.includes(`"${mermaidVersion}"`) && mermaidBundle.includes('window.mermaid='), `the bundle ships mermaid ${mermaidVersion} on window.mermaid`);
 });

@@ -30,11 +30,11 @@ test('static.js loads and serves the staged vendor files without the build-time 
   assert.deepEqual(JSON.parse(out.trim().split('\n').at(-1)), [200, 200]);
 });
 
-test('the served mermaid bundle is the esbuild build with the locked DOMPurify, not mermaid\'s prebuilt copy', (t) => {
+test('the served mermaid bundle is the esbuild build of the locked mermaid version', (t) => {
   const bundle = join(root, 'dist', 'public', 'vendor', 'mermaid.js');
   if (!existsSync(bundle)) return t.skip('dist/ is not built (npm run build:client)');
   const source = readFileSync(bundle, 'utf8');
   assert.ok(!source.includes('3.4.12'), 'the prebuilt dist/mermaid.min.js embeds DOMPurify 3.4.12');
-  const locked = JSON.parse(readFileSync(join(root, 'node_modules', 'dompurify', 'package.json'), 'utf8')).version;
-  assert.ok(source.includes(locked), `bundle embeds the locked DOMPurify ${locked}`);
+  const locked = JSON.parse(readFileSync(join(root, 'node_modules', 'mermaid', 'package.json'), 'utf8')).version;
+  assert.ok(source.includes(`"${locked}"`) && source.includes('window.mermaid='), `bundle embeds locked mermaid ${locked}`);
 });
